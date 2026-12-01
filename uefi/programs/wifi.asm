@@ -1,17 +1,20 @@
 ; =============================================================================
 ;  wifi.asm - Qualcomm Atheros AR9462 wireless adapter driver for AsmOS
 ;
-;  Stage 3: network scanner.
+;  Stage 4: network scanner that also transmits probe requests.
 ;      run wifi.bin          live scan of every 2.4 and 5 GHz channel the
 ;                            card supports, strongest networks first;
 ;                            press q to stop and page through the full list
-;      run wifi.bin test     the stage 2 receive test (channels 1, 6, 11
+;      run wifi.bin passive  the same without transmitting anything
+;      run wifi.bin test     receive/transmit test (channels 1, 6, 11
 ;                            with frame counts and diagnostics)
 ;  Finds and wakes the card, rebuilds its calibration data, then for each
 ;  channel runs the ath9k chip reset (register tables, board values, channel,
 ;  calibration, noise floor) and listens using the card's DMA, collecting
-;  beacons and probe responses (SSID, channel, signal, security). It only
-;  listens: nothing is transmitted. Long output pauses after each screen.
+;  beacons and probe responses (SSID, channel, signal, security). On
+;  2.4 GHz channels 1-11 and 5 GHz channels 36-48 it also sends a broadcast
+;  probe request (at most 15 dBm); replies addressed to us prove that the
+;  transmitter works. Long output pauses after each screen.
 ;
 ;  Build: nasm -f bin wifi.asm -o wifi.bin   (needs the three .inc files:
 ;  ar9462_regs.inc, ar9462_tables.inc, ar9300_templates.inc, generated from
@@ -117,6 +120,7 @@ N_CHAN      equ 39              ; channel (from the DS element)
 N_SIGNAL    equ 40              ; strongest signal in the latest sweep, dBm
 N_MAX       equ 41              ; strongest signal ever, dBm
 N_SEC       equ 42              ; security: SEC_*
+N_FLAGS     equ 43              ; bit 0: replied to our probe request
 N_SWEEP     equ 44              ; dword: sweep it was last heard in
 N_COUNT     equ 48              ; dword: frames heard
 SEC_OPEN    equ 0
@@ -233,6 +237,18 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
     test rax, rax
     jz .no_dma
     mov [dma_base], rax
+    mov rdi, 4096               ; transmit descriptor, frame, status ring
+    api ALLOC_DMA
+    test rax, rax
+    jz .no_dma
+    mov [tx_base], rax
+    mov byte [probing], 1
+    mov rsi, [args]
+    lea rdi, [w_passive]
+    call arg_is
+    jne .tx_on
+    mov byte [probing], 0
+.tx_on:
 
     ; ---- 5. scan (default) or the detailed receive test ----
     mov dword [net_count], 0
@@ -260,6 +276,7 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
     jc .reset_bad
     mov dword [dwell_ms], SCAN_DWELL_MS
     call rx_start
+    call send_probe
     call listen
     call rx_stop
     jmp .drawn
@@ -366,16 +383,23 @@ do_channel:
     call ps
 .cal_done:
     call pnl
+    call show_txpower
     mov dword [frames], 0
     mov dword [frames_ok], 0
     mov dword [frames_crc], 0
     mov dword [frames_phy], 0
     mov dword [frames_other], 0
     mov dword [beacons], 0
+    mov dword [probes_sent], 0
+    mov dword [tx_ok], 0
+    mov dword [tx_fail], 0
+    mov dword [replies], 0
     call rx_start
+    call send_probe
     call listen
     call rx_stop
     call show_stats
+    call show_txstats
     ret
 .reset_failed:
     lea rsi, [s_reset_failed]
@@ -437,6 +461,10 @@ hw_reset:
     lea rcx, [s_step_tables]
     call alive
     jc .fail
+    call set_txpower            ; (ath9k: apply_txpower in process_ini)
+    lea rcx, [s_step_power]
+    call alive
+    jc .fail
     mov eax, AR_PHY_MODE_DYNAMIC            ; set_rfmode: 2.4 GHz
     cmp byte [is5g], 0
     je .rfmode
@@ -454,6 +482,7 @@ hw_reset:
     lea rcx, [s_step_channel]
     call alive
     jc .fail
+    call tx_init
     SETB AR_STA_ID1, AR_STA_ID1_PRESERVE_SEQNUM
     mov edx, AR_USEC            ; init_global_settings: 44 MHz MAC clock
     call rd
@@ -787,7 +816,7 @@ set_dma:
     RMWF AR_RXBP_THRESH, AR_RXBP_THRESH_LP, 1
     WR AR_DATABUF_SIZE, (BUF_SIZE - RXS_LEN) & AR_DATABUF_SIZE_MASK
     WR AR_PCU_TXBUF_CTRL, AR_PCU_TXBUF_CTRL_USABLE_SIZE
-    ret
+    jmp tx_ring_reset
 
 ; =============================================================================
 ;  PCI configuration space
@@ -1941,6 +1970,13 @@ listen:
     lea rbp, [lp_head]
     mov r13d, AR_LP_RXDP
     call drain
+    call check_tx
+    mov eax, [dwell_ms]         ; a second probe half way through
+    shr eax, 1
+    cmp r14d, eax
+    jne .no_probe
+    call send_probe
+.no_probe:
     api KEY                     ; q stops; in the test any key skips ahead
     test eax, eax
     jz .wait
@@ -2040,6 +2076,19 @@ handle_frame:
     jne .ret
 .beacon:
     inc dword [beacons]
+    mov byte [reply_flag], 0
+    mov al, [rsi]               ; a probe response sent to us?
+    cmp al, 0x50
+    jne .not_reply
+    mov eax, [rsi + 4]
+    cmp eax, [caldata + 2]
+    jne .not_reply
+    mov ax, [rsi + 8]
+    cmp ax, [caldata + 6]
+    jne .not_reply
+    mov byte [reply_flag], 1
+    inc dword [replies]
+.not_reply:
     movsx r9d, byte [r12 + 23]  ; status5 bits 31:24: combined RSSI
     cmp r9d, -128
     jne .rssi_ok
@@ -2259,6 +2308,8 @@ add_network:
     mov al, [sec_code]
     mov [rsi + N_SEC], al
     inc dword [rsi + N_COUNT]
+    mov al, [reply_flag]        ; answered our probe request
+    or [rsi + N_FLAGS], al
     mov eax, [sweep]            ; signal: strongest in this sweep
     cmp eax, [rsi + N_SWEEP]
     je .same_sweep
@@ -2652,6 +2703,10 @@ print_net_row:
     push rbx
     push r12
     lea rsi, [s_indent4]
+    test byte [rbx + N_FLAGS], 1
+    jz .indent
+    lea rsi, [s_replied]        ; "  * ": it answered our probe request
+.indent:
     call ps
     movzx ecx, byte [rbx + 6]       ; SSID, or "(hidden)"
     xor edx, edx
@@ -2764,6 +2819,25 @@ draw_live:
     call pdec
     lea rsi, [s_live_nets]
     call ps
+    call probe_allowed_any
+    jc .no_tx_status
+    lea rsi, [s_live_probes]
+    call ps
+    mov eax, [probes_sent]
+    call pdec
+    lea rsi, [s_live_conf1]
+    call ps
+    mov eax, [tx_ok]
+    call pdec
+    lea rsi, [s_live_conf2]
+    call ps
+    lea rsi, [s_live_replies]
+    call ps
+    mov eax, [replies]
+    call pdec
+.no_tx_status:
+    lea rsi, [s_live_q]
+    call ps
     mov r12d, [page_rows]           ; rows left for the table: all but the
     sub r12d, 4                     ; title, status, heading, "+N more"
     cmp dword [resets_failed], 0
@@ -2829,7 +2903,7 @@ show_networks:
     xor r13d, r13d
 .l:
     cmp r13d, [net_count]
-    jae .ret
+    jae .legend
     lea rax, [order]
     movzx eax, byte [rax + r13]
     imul eax, eax, NET_SIZE
@@ -2838,6 +2912,11 @@ show_networks:
     call print_net_row
     inc r13d
     jmp .l
+.legend:
+    cmp dword [replies], 0
+    je .ret
+    lea rsi, [s_legend]
+    call ps
 .ret:
     ret
 
@@ -2926,6 +3005,694 @@ safe_quit:
     xor edi, edi
     api EXIT
 
+
+; =============================================================================
+;  Stage 4: transmitting (probe requests)
+;  ath9k: ar9003_set_txdesc, ath9k_hw_resettxqueue, the EDMA status ring and
+;  ath9k_hw_ar9300_set_txpower (target powers, open-loop power control)
+; =============================================================================
+TX_Q        equ 1               ; hardware queue (QCU/DCU) used
+TXS_COUNT   equ 32              ; transmit status ring entries
+TXS_SIZE    equ 36              ; struct ar9003_txs
+TX_FRAME_OFF equ 512            ; frame, after the 128-byte descriptor
+TXS_OFF     equ 2048            ; status ring, in the same page
+PWR_CAP     equ 30              ; at most 15 dBm (half-dB units), whatever
+                                ; the calibration data allows
+
+; ---- transmit power (after the register tables) ----
+set_txpower:
+    push rbx
+    call target_powers
+    jmp txpower_write
+
+; Target powers for 1 Mbps CCK and 6 Mbps OFDM at [freq] -> pwr_cck/ofdm
+target_powers:
+    push rbx
+    mov ebx, [freq]
+    lea rsi, [caldata + EEP_TGT_FBIN_2G]    ; OFDM 6-24 Mbps target power
+    lea rdi, [caldata + EEP_TGT_2G]
+    mov ecx, NUM_TGT_2G
+    cmp byte [is5g], 0
+    je .ofdm
+    lea rsi, [caldata + EEP_TGT_FBIN_5G]
+    lea rdi, [caldata + EEP_TGT_5G]
+    mov ecx, NUM_TGT_5G
+.ofdm:
+    mov r8d, TGT_LEGACY_SIZE
+    xor r9d, r9d
+    call load_points
+    call power_interp
+    call cap_power
+    mov [pwr_ofdm], eax
+    mov [pwr_cck], eax
+    cmp byte [is5g], 0
+    jne .done
+    lea rsi, [caldata + EEP_TGT_FBIN_CCK]   ; CCK 1 Mbps target power
+    lea rdi, [caldata + EEP_TGT_CCK]
+    mov ecx, NUM_TGT_CCK
+    call load_points
+    call power_interp
+    call cap_power
+    mov [pwr_cck], eax
+.done:
+    pop rbx
+    ret
+
+txpower_write:                  ; ar9003_hw_tx_power_regwrite (RBX pushed)
+    WR AR_PHY_TX_FORCED_GAIN, 0
+    mov r8d, [pwr_ofdm]
+    imul r8d, r8d, 0x01010101   ; the same power in all four bytes
+    mov r9d, [pwr_cck]
+    imul r9d, r9d, 0x01010101
+    xor ecx, ecx
+.rate:
+    mov eax, r8d                ; OFDM and HT rates
+    cmp ecx, 3
+    jne .not3
+    mov eax, r9d                ; 3: CCK 5.5/11
+.not3:
+    cmp ecx, 2
+    jne .not2
+    mov eax, r9d                ; 2: CCK 1L, (reserved), 2L, 2S
+    and eax, 0xFFFF00FF
+.not2:
+    cmp ecx, 8
+    jne .not8
+    mov eax, r8d                ; 8: cck, ofdm, cck, ofdm (duplicates)
+    and eax, 0xFF00FF00
+    mov edx, r9d
+    and edx, 0x00FF00FF
+    or eax, edx
+.not8:
+    lea edx, [rcx * 4 + AR_PHY_POWER_TX_RATE_0]
+    call wr
+    inc ecx
+    cmp ecx, 12
+    jb .rate
+    mov eax, [pwr_cck]          ; self-generated frames (ACK, CTS)
+    cmp byte [is5g], 0
+    je .selfgen
+    mov eax, [pwr_ofdm]
+.selfgen:
+    mov edx, eax
+    shl edx, AR_TPC_CTS_S
+    or eax, edx
+    or eax, (0x3F << AR_TPC_CHIRP_S) | (0x3F << AR_TPC_RPT_S)
+    mov edx, AR_TPC
+    call wr
+    WR AR_PHY_PWRTX_MAX, 0      ; per-packet power control off
+    mov ebx, [freq]
+    call cal_apply
+    pop rbx
+    ret
+
+cap_power:                      ; EAX = u8 target power -> capped
+    movzx eax, al
+    cmp eax, PWR_CAP
+    jbe .ok
+    mov eax, PWR_CAP
+.ok:
+    ret
+
+; ar9003_hw_calibration_apply + power_control_override (EBX = frequency)
+cal_apply:
+    call cal_values
+    mov ecx, [corr0]            ; REG_RMW: (reg & ~mask) | (correction << 16)
+    mov edx, AR_PHY_TPC_11_B0
+    call .olpc
+    test dword [txmask], 2
+    jz .est
+    mov ecx, [corr1]
+    mov edx, AR_PHY_TPC_11_B1
+    call .olpc
+.est:                           ; open-loop power control on
+    RMWF AR_PHY_TPC_6_B0, AR_PHY_TPC_6_ERROR_EST_MODE, 3
+    test dword [txmask], 2
+    jz .slope
+    RMWF AR_PHY_TPC_6_B1, AR_PHY_TPC_6_ERROR_EST_MODE, 3
+.slope:                         ; temperature compensation
+    RMWF AR_PHY_TPC_19, AR_PHY_TPC_19_ALPHA_THERM, [temp_slope]
+    RMWF AR_PHY_TPC_19_B1, AR_PHY_TPC_19_B1_ALPHA_THERM, [temp_slope]
+    RMWF AR_PHY_TPC_18, AR_PHY_TPC_18_THERM_CAL_VALUE, [therm_cal]
+    ret
+.olpc:
+    call rd
+    and eax, ~AR_PHY_TPC_OLPC_GAIN_DELTA
+    shl ecx, AR_PHY_TPC_OLPC_GAIN_DELTA_S
+    or eax, ecx
+    jmp wr
+
+; The calibration values for frequency EBX: corr0, corr1 (power correction
+; per chain), therm_cal (temperature at calibration), temp_slope
+cal_values:
+    push r12
+    xor r12d, r12d              ; chain 0
+    call cal_points
+    call cal_interp
+    mov [corr0], eax
+    add rdi, CAL_TEMP_MEAS - CAL_REF_POWER
+    xor r9d, r9d
+    call load_points
+    call cal_interp
+    mov [therm_cal], eax
+    mov r12d, 1                 ; chain 1
+    call cal_points
+    call cal_interp
+    mov [corr1], eax
+    mov rsi, [modal_ptr]        ; temperature slope
+    movsx eax, byte [rsi + M_TEMP_SLOPE]
+    cmp byte [is5g], 0
+    je .slope_set
+    test byte [caldata + EEP_MISC], 0x20
+    jz .slope_3
+    lea rsi, [caldata + EEP_CAL_PIER_5G]
+    lea rdi, [caldata + EXT1_TEMP_SLOPE_EXT]
+    mov ecx, 8
+    mov r8d, 1
+    mov r9d, 1
+    call load_points
+    call power_interp
+    jmp .slope_set
+.slope_3:
+    movsx edx, byte [caldata + EXT2_TEMP_SLOPE_LOW]
+    test edx, edx
+    jz .slope_set
+    mov dword [pi_f], 5180
+    mov [pi_v], edx
+    mov dword [pi_f + 4], 5500
+    mov [pi_v + 4], eax
+    mov dword [pi_f + 8], 5785
+    movsx edx, byte [caldata + EXT2_TEMP_SLOPE_HIGH]
+    mov [pi_v + 8], edx
+    mov ecx, 3
+    call power_interp
+.slope_set:
+    mov [temp_slope], eax
+    pop r12
+    ret
+
+; Calibration piers of chain R12D for this band -> pi_f/pi_v (refPower),
+; ECX = count; RDI is left at the chain's first pier
+cal_points:
+    lea rsi, [caldata + EEP_CAL_PIER_2G]
+    lea rdi, [caldata + EEP_CAL_DATA_2G + CAL_REF_POWER]
+    mov ecx, NUM_CAL_PIERS_2G
+    cmp byte [is5g], 0
+    je .band
+    lea rsi, [caldata + EEP_CAL_PIER_5G]
+    lea rdi, [caldata + EEP_CAL_DATA_5G + CAL_REF_POWER]
+    mov ecx, NUM_CAL_PIERS_5G
+.band:
+    imul eax, r12d, CAL_DATA_SIZE
+    imul eax, ecx
+    add rdi, rax
+    mov r8d, CAL_DATA_SIZE
+    mov r9d, 1                  ; refPower is signed
+    jmp load_points
+
+; ECX points: frequency bins at RSI (bytes), values at RDI every R8 bytes
+; (signed if R9D = 1) -> pi_f (MHz), pi_v
+load_points:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r10
+    lea r10, [pi_f]
+    lea rdx, [pi_v]
+.l:
+    movzx eax, byte [rsi]
+    call fbin2freq
+    mov [r10], eax
+    movzx eax, byte [rdi]
+    test r9d, r9d
+    jz .unsigned
+    movsx eax, byte [rdi]
+.unsigned:
+    mov [rdx], eax
+    inc rsi
+    add rdi, r8
+    add r10, 4
+    add rdx, 4
+    dec ecx
+    jnz .l
+    pop r10
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+fbin2freq:                      ; EAX = frequency bin -> MHz (ath9k_hw_fbin2freq)
+    cmp eax, 0xFF               ; unused
+    je .ret
+    cmp byte [is5g], 0
+    jne .five
+    add eax, 2300
+    ret
+.five:
+    imul eax, eax, 5
+    add eax, 4800
+.ret:
+    ret
+
+; The points either side of frequency EBX among ECX points in pi_f/pi_v:
+; R8D/R9D = lower point (MHz/value), R10D/R11D = higher; DL bit 0 = lower
+; found, bit 1 = higher found
+pick:
+    push rax
+    push rcx
+    push rsi
+    push rdi
+    push r12
+    lea rsi, [pi_f]
+    lea rdi, [pi_v]
+    xor edx, edx
+    xor r8d, r8d
+    xor r9d, r9d
+    mov r10d, 100000
+    xor r11d, r11d
+.l:
+    test ecx, ecx
+    jz .done
+    mov eax, ebx
+    sub eax, [rsi]              ; dx = x - px
+    jg .low_check
+    test dl, 2                  ; dx <= 0: a higher point
+    jz .take_high
+    mov r12d, ebx
+    sub r12d, r10d
+    cmp eax, r12d
+    jle .low_check
+.take_high:
+    mov r10d, [rsi]
+    mov r11d, [rdi]
+    or dl, 2
+.low_check:
+    test eax, eax
+    jl .next
+    test dl, 1                  ; dx >= 0: a lower point
+    jz .take_low
+    mov r12d, ebx
+    sub r12d, r8d
+    cmp eax, r12d
+    jge .next
+.take_low:
+    mov r8d, [rsi]
+    mov r9d, [rdi]
+    or dl, 1
+.next:
+    add rsi, 4
+    add rdi, 4
+    dec ecx
+    jmp .l
+.done:
+    pop r12
+    pop rdi
+    pop rsi
+    pop rcx
+    pop rax
+    ret
+
+; interpolate(EAX = x, R8D = xa, R10D = xb, R9D = ya, R11D = yb) -> EAX
+interp:
+    push rcx
+    push rdx
+    sub eax, r8d
+    mov ecx, r11d
+    sub ecx, r9d
+    add ecx, ecx
+    imul eax, ecx               ; 2 * (yb - ya) * (x - xa)
+    mov ecx, r10d
+    sub ecx, r8d
+    cdq
+    idiv ecx                    ; bf
+    mov ecx, 2
+    cdq
+    idiv ecx
+    add eax, edx                ; bf / 2 + bf % 2
+    add eax, r9d
+    pop rdx
+    pop rcx
+    ret
+
+; ar9003_hw_power_interpolate: EBX = x, ECX points -> EAX
+power_interp:
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    call pick
+    test dl, 1
+    jz .no_low
+    test dl, 2
+    jz .low
+    cmp r8d, r10d
+    je .low
+    mov eax, ebx
+    call interp
+    jmp .ret
+.low:
+    mov eax, r9d
+    jmp .ret
+.no_low:
+    mov eax, r11d
+    test dl, 2
+    jnz .ret
+    xor eax, eax
+.ret:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    ret
+
+; calibration_apply's choice: interpolate only within 1000 MHz
+cal_interp:
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    call pick
+    cmp r8d, r10d
+    je .low
+    mov eax, ebx
+    sub eax, r8d
+    cmp eax, 1000
+    jge .high
+    mov eax, r10d
+    sub eax, ebx
+    cmp eax, 1000
+    jge .low
+    mov eax, ebx
+    call interp
+    jmp .ret
+.high:
+    mov eax, r10d
+    sub eax, ebx
+    cmp eax, 1000
+    mov eax, r11d
+    jl .ret
+    xor eax, eax
+    jmp .ret
+.low:
+    mov eax, r9d
+.ret:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    ret
+
+; ---- queue (after the channel is set) ----
+; ath9k_hw_init_queues + resettxqueue for our queue, SIFS and slot time
+tx_init:
+    xor ecx, ecx                ; DCU n serves QCU n
+.mask:
+    lea edx, [rcx * 4 + AR_DQCUMASK_0]
+    mov eax, 1
+    shl eax, cl
+    call wr
+    inc ecx
+    cmp ecx, 10
+    jb .mask
+    WR AR_DLCL_IFS_1, (15 << AR_D_LCL_IFS_CWMIN_S) | (1023 << AR_D_LCL_IFS_CWMAX_S) | (2 << AR_D_LCL_IFS_AIFS_S)
+    WR AR_DRETRY_LIMIT_1, (32 << AR_D_RETRY_LIMIT_STA_SH_S) | (32 << AR_D_RETRY_LIMIT_STA_LG_S) | (10 << AR_D_RETRY_LIMIT_FR_SH_S)
+    WR AR_QMISC_1, AR_Q_MISC_DCU_EARLY_TERM_REQ
+    WR AR_DMISC_1, AR_D_MISC_CW_BKOFF_EN | AR_D_MISC_FRAG_WAIT_EN | 2
+    WR AR_DCHNTIME_1, 0
+    WR AR_Q_DESC_CRCCHK, AR_Q_DESC_CRCCHK_EN
+    mov eax, (10 - 2) * 44      ; SIFS 10 us (2.4 GHz) or 16 us, slot 20/9 us,
+    mov ecx, 20 * 44            ; in 44 MHz clocks
+    cmp byte [is5g], 0
+    je .ifs
+    mov eax, (16 - 2) * 44
+    mov ecx, 9 * 44
+.ifs:
+    mov edx, AR_D_GBL_IFS_SIFS
+    call wr
+    mov eax, ecx
+    mov edx, AR_D_GBL_IFS_SLOT
+    jmp wr
+
+; ath9k_hw_reset_txstatus_ring (from set_dma)
+tx_ring_reset:
+    mov rax, [tx_base]
+    test rax, rax
+    jz .ret
+    lea rdi, [rax + TXS_OFF]
+    push rdi
+    xor eax, eax
+    mov ecx, TXS_COUNT * TXS_SIZE / 4
+    rep stosd
+    pop rax
+    mov dword [txs_tail], 0
+    mov edx, AR_Q_STATUS_RING_START
+    call wr
+    add eax, TXS_COUNT * TXS_SIZE
+    mov edx, AR_Q_STATUS_RING_END
+    call wr
+.ret:
+    ret
+
+; Probes are only sent where every country allows it without radar
+; detection: 2.4 GHz channels 1-11, 5 GHz channels 36-48. CF=1: not here.
+probe_allowed:
+    cmp byte [probing], 0
+    je .no
+    cmp qword [tx_base], 0
+    je .no
+    mov eax, [chan_num]
+    cmp byte [is5g], 0
+    jne .five
+    cmp eax, 11
+    ja .no
+    clc
+    ret
+.five:
+    cmp eax, 48
+    ja .no
+    clc
+    ret
+.no:
+    stc
+    ret
+
+; Send a broadcast probe request (wildcard SSID) on the current channel
+send_probe:
+    call probe_allowed
+    jc .ret
+    push rbx
+    push rsi
+    push rdi
+    mov rbx, [tx_base]
+    lea rdi, [rbx + TX_FRAME_OFF]   ; ---- the frame ----
+    mov dword [rdi], 0x00000040     ; probe request, duration 0
+    mov dword [rdi + 4], 0xFFFFFFFF ; addr1: broadcast
+    mov word [rdi + 8], 0xFFFF
+    mov eax, [caldata + 2]          ; addr2: our MAC address
+    mov [rdi + 10], eax
+    mov ax, [caldata + 6]
+    mov [rdi + 14], ax
+    mov dword [rdi + 16], 0xFFFFFFFF ; addr3: broadcast
+    mov word [rdi + 20], 0xFFFF
+    mov eax, [tx_seq]               ; sequence number
+    inc dword [tx_seq]
+    shl eax, 4
+    mov [rdi + 22], ax
+    mov word [rdi + 24], 0          ; SSID element, empty = any network
+    lea rsi, [rates_2g]
+    mov ecx, rates_2g_len
+    cmp byte [is5g], 0
+    je .rates
+    lea rsi, [rates_5g]
+    mov ecx, rates_5g_len
+.rates:
+    push rcx
+    lea rdi, [rdi + 26]
+    rep movsb
+    pop rcx
+    lea r8d, [ecx + 26]             ; frame length without the FCS
+    lea rdi, [rbx]                  ; ---- the descriptor (ar9003_txc) ----
+    push rdi
+    xor eax, eax
+    mov ecx, 32
+    rep stosd
+    pop rdi
+    mov eax, (0x168C << 16) | 0xC000 | (TX_Q << 8) | 0x18
+    mov [rdi], eax                  ; info: id, tx, control, queue, 24 dwords
+    lea edx, [ebx + TX_FRAME_OFF]
+    mov [rdi + 8], edx              ; data0
+    add eax, edx
+    mov edx, r8d
+    shl edx, 16
+    mov [rdi + 12], edx             ; ctl3: buffer length
+    add eax, edx
+    mov edx, eax                    ; ctl10: pointer checksum
+    shr edx, 16
+    movzx eax, ax
+    add eax, edx
+    movzx eax, ax
+    mov [rdi + 40], eax
+    lea eax, [r8d + 4]              ; ctl11: frame length (with FCS), power,
+    mov edx, [pwr_cck]              ; clear the destination mask
+    cmp byte [is5g], 0
+    je .pwr
+    mov edx, [pwr_ofdm]
+.pwr:
+    shl edx, 16
+    or eax, edx
+    or eax, 0x01000000
+    mov [rdi + 44], eax
+    mov dword [rdi + 48], 0x01000000    ; ctl12: no ACK expected (broadcast)
+    mov dword [rdi + 52], 1 << 16       ; ctl13: one try at rate series 0
+    mov eax, 0x1B                       ; ctl14: 1 Mbps CCK (2.4 GHz)
+    cmp byte [is5g], 0
+    je .rate
+    mov eax, 0x0B                       ; or 6 Mbps OFDM (5 GHz)
+.rate:
+    mov [rdi + 56], eax
+    mov dword [rdi + 72], 1 << 2        ; ctl18: chain 0
+    mov dword [rdi + 76], 0x20000000    ; ctl19: not sounding
+    mov edx, AR_QTXDP_1                 ; hand it to queue 1 (EDMA FIFO)
+    mov eax, ebx
+    call wr
+    inc dword [probes_sent]
+    pop rdi
+    pop rsi
+    pop rbx
+.ret:
+    ret
+
+; Collect finished transmit status entries (non-blocking)
+check_tx:
+    mov rax, [tx_base]
+    test rax, rax
+    jz .ret
+    push rbx
+    push rcx
+    push rdi
+.l:
+    mov ebx, [txs_tail]
+    imul ebx, ebx, TXS_SIZE
+    lea rbx, [rax + rbx + TXS_OFF]
+    test dword [rbx + 32], 1        ; status8: TxDone
+    jz .done
+    mov ecx, [rbx]
+    shr ecx, 16
+    cmp ecx, 0x168C
+    jne .clear
+    mov ecx, [rbx + 12]             ; status3
+    test ecx, 1                     ; FrmXmitOK
+    jz .failed
+    inc dword [tx_ok]
+    jmp .clear
+.failed:
+    inc dword [tx_fail]
+    mov [last_txs3], ecx
+.clear:
+    push rax
+    mov rdi, rbx
+    xor eax, eax
+    mov ecx, TXS_SIZE / 4
+    rep stosd
+    pop rax
+    mov ecx, [txs_tail]
+    inc ecx
+    cmp ecx, TXS_COUNT
+    jb .tail
+    xor ecx, ecx
+.tail:
+    mov [txs_tail], ecx
+    jmp .l
+.done:
+    pop rdi
+    pop rcx
+    pop rbx
+.ret:
+    ret
+
+; Test mode: "    TX power: CCK 15 dBm, OFDM 14.5 dBm"
+show_txpower:
+    lea rsi, [s_txpwr]
+    call ps
+    cmp byte [is5g], 0
+    jne .ofdm
+    lea rsi, [s_cck]
+    call ps
+    mov eax, [pwr_cck]
+    call p_halfdb
+    lea rsi, [s_comma_ofdm]
+    call ps
+    jmp .o
+.ofdm:
+    lea rsi, [s_ofdm]
+    call ps
+.o:
+    mov eax, [pwr_ofdm]
+    call p_halfdb
+    lea rsi, [s_dbm]
+    call ps
+    jmp pnl
+
+p_halfdb:                       ; EAX = half-dB units
+    push rax
+    shr eax, 1
+    call pdec
+    pop rax
+    test eax, 1
+    jz .ret
+    lea rsi, [s_half]
+    call ps
+.ret:
+    ret
+
+; Test mode: "    Probe requests: sent 1, transmitted 1, failed 0; replies 2"
+show_txstats:
+    call probe_allowed
+    jc .ret
+    lea rsi, [s_tx_sent]
+    call ps
+    mov eax, [probes_sent]
+    call pdec
+    lea rsi, [s_tx_ok]
+    call ps
+    mov eax, [tx_ok]
+    call pdec
+    lea rsi, [s_tx_fail]
+    call ps
+    mov eax, [tx_fail]
+    call pdec
+    lea rsi, [s_tx_replies]
+    call ps
+    mov eax, [replies]
+    call pdec
+    cmp dword [tx_fail], 0
+    je .eol
+    lea rsi, [s_tx_status]
+    call ps
+    mov eax, [last_txs3]
+    mov ecx, 8
+    call phex0x
+.eol:
+    call pnl
+.ret:
+    ret
+
+probe_allowed_any:              ; CF=1 if transmitting is switched off
+    cmp byte [probing], 0
+    je .no
+    clc
+    ret
+.no:
+    stc
+    ret
 
 %ifdef SELFTEST
 ; Test build only: exercise the parts that need no hardware.
@@ -3064,9 +3831,261 @@ selftest:
     call show_bands
     call pnl
     call show_networks
+    ; transmit power values per template and frequency:
+    ; "template: freq cck/ofdm corr0/corr1/therm/slope ..."
+    mov r13d, 2
+.tp_tmpl:
+    mov eax, r13d
+    cmp eax, 7                  ; 7: template 4 with synthetic calibration
+    jb .tp_load
+    mov eax, 4
+.tp_load:
+    call load_template
+    cmp r13d, 7
+    jb .tp_loaded
+    lea rsi, [st_cal_patches]
+.tp_patch:
+    movzx eax, word [rsi]
+    cmp eax, 0xFFFF
+    je .tp_loaded
+    movzx ecx, byte [rsi + 2]
+    lea rdi, [caldata]
+    mov [rdi + rax], cl
+    add rsi, 3
+    jmp .tp_patch
+.tp_loaded:
+    mov eax, r13d
+    call pdec
+    mov rdi, ':'
+    api PUTC
+    lea rbx, [st_tp_freqs]
+.tp_freq:
+    movzx eax, word [rbx]
+    test eax, eax
+    jz .tp_next
+    mov [freq], eax
+    push rbx
+    call set_band
+    call target_powers
+    mov ebx, [freq]
+    call cal_values
+    pop rbx
+    mov rdi, ' '
+    api PUTC
+    mov eax, [pwr_cck]
+    call pdec
+    mov rdi, '/'
+    api PUTC
+    mov eax, [pwr_ofdm]
+    call pdec
+    mov rdi, ' '
+    api PUTC
+    movsx rax, dword [corr0]
+    call psdec
+    mov rdi, '/'
+    api PUTC
+    movsx rax, dword [corr1]
+    call psdec
+    mov rdi, '/'
+    api PUTC
+    movsx rax, dword [therm_cal]
+    call psdec
+    mov rdi, '/'
+    api PUTC
+    movsx rax, dword [temp_slope]
+    call psdec
+    add rbx, 2
+    lea rax, [st_tp_freqs + 10]     ; second line after 5 frequencies
+    cmp rbx, rax
+    jne .tp_freq
+    call pnl
+    mov rdi, ' '
+    api PUTC
+    api PUTC
+    jmp .tp_freq
+.tp_next:
+    call pnl
+    inc r13d
+    cmp r13d, 7
+    jbe .tp_tmpl
+    ; a probe request built into fake memory: descriptor words and frame
+    mov rdi, 0x20000            ; registers stand-in
+    api ALLOC_DMA
+    mov [bar0], rax
+    mov rdi, 4096
+    api ALLOC_DMA
+    mov [tx_base], rax
+    mov byte [probing], 1
+    mov dword [freq], 2412
+    mov dword [chan_num], 1
+    call set_band
+    mov dword [pwr_cck], 28
+    mov dword [caldata + 2], 0x44332211
+    mov word [caldata + 6], 0x6655
+    call send_probe
+    lea rsi, [st_desc]
+    call ps
+    mov rbx, [tx_base]
+    xor r12d, r12d
+.st_desc:
+    mov eax, [rbx + r12 * 4]
+    mov ecx, 8
+    call phex
+    mov rdi, ' '
+    api PUTC
+    inc r12d
+    cmp r12d, 10
+    jne .st_d1
+    call pnl
+    mov rdi, ' '
+    api PUTC
+    api PUTC
+.st_d1:
+    cmp r12d, 20
+    jb .st_desc
+    call pnl
+    lea rsi, [st_frame]
+    call ps
+    xor r12d, r12d
+.st_fr:
+    movzx eax, byte [rbx + TX_FRAME_OFF + r12]
+    mov ecx, 2
+    call phex
+    inc r12d
+    cmp r12d, 42
+    jb .st_fr
+    call pnl
+    mov rax, [bar0]             ; what was handed to queue 1
+    mov eax, [rax + AR_QTXDP_1]
+    sub eax, ebx
+    lea rsi, [st_qtxdp]
+    call ps
+    call pdec
+    call pnl
     xor eax, eax
     ret
 
+st_desc     db '  desc: ', 0
+st_frame    db '  frame: ', 0
+st_qtxdp    db '  QTXDP(1) - descriptor = ', 0
+
+st_tp_freqs dw 2412, 2442, 2472, 5180, 5240, 5320, 5500, 5785, 5825, 0
+st_cal_patches:
+    dw 214
+    db 26
+    dw 218
+    db 31
+    dw 222
+    db 35
+    dw 206
+    db 28
+    dw 210
+    db 33
+    dw 679
+    db 18
+    dw 683
+    db 20
+    dw 687
+    db 22
+    dw 691
+    db 24
+    dw 695
+    db 26
+    dw 699
+    db 28
+    dw 703
+    db 30
+    dw 707
+    db 32
+    dw 141
+    db 251
+    dw 143
+    db 100
+    dw 147
+    db 254
+    dw 149
+    db 105
+    dw 153
+    db 1
+    dw 155
+    db 110
+    dw 511
+    db 3
+    dw 513
+    db 90
+    dw 517
+    db 1
+    dw 519
+    db 93
+    dw 523
+    db 255
+    dw 525
+    db 96
+    dw 529
+    db 253
+    dw 531
+    db 99
+    dw 535
+    db 251
+    dw 537
+    db 102
+    dw 541
+    db 249
+    dw 543
+    db 105
+    dw 547
+    db 247
+    dw 549
+    db 108
+    dw 553
+    db 245
+    dw 555
+    db 111
+    dw 159
+    db 2
+    dw 161
+    db 100
+    dw 165
+    db 5
+    dw 167
+    db 105
+    dw 171
+    db 8
+    dw 173
+    db 110
+    dw 559
+    db 8
+    dw 561
+    db 90
+    dw 565
+    db 6
+    dw 567
+    db 93
+    dw 571
+    db 4
+    dw 573
+    db 96
+    dw 577
+    db 2
+    dw 579
+    db 99
+    dw 583
+    db 0
+    dw 585
+    db 102
+    dw 589
+    db 254
+    dw 591
+    db 105
+    dw 595
+    db 252
+    dw 597
+    db 108
+    dw 601
+    db 250
+    dw 603
+    db 111
+    dw 0xFFFF
 st_chansel5 db '  CHANSEL_5G(5180)/2: ', 0
 st_atten    db '  xatten 10/20/30 at 5000 5180 5300 5500 5600 5785 5825: ', 0
 st_chans    db '  channels: ', 0
@@ -3232,7 +4251,7 @@ p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 s_0x        db '0x', 0
-s_title     db 'AR9462 wireless adapter - stage 3: network scanner (v7)', 0
+s_title     db 'AR9462 wireless adapter - stage 4: scanner with probe requests (v8)', 0
 s_no_card   db '  No AR9462 (PCI ID 168C:0034) found.', 0
 s_found     db '  Found the card at PCI ', 0
 s_ids       db ' [168C:0034]', 0
@@ -3331,7 +4350,12 @@ s_live_sweep db '  Sweep ', 0
 s_live_chan db ', channel ', 0
 s_live_mhz  db ' MHz), ', 0
 s_live_frames db ' frames, ', 0
-s_live_nets db ' networks - press q to stop', 10, 0
+s_live_nets db ' networks', 0
+s_live_probes db ', probes sent ', 0
+s_live_conf1 db ' (', 0
+s_live_conf2 db ' transmitted)', 0
+s_live_replies db ', replies ', 0
+s_live_q    db ' - press q to stop', 10, 0
 s_live_fail1 db '  ', 0
 s_live_fail2 db ' channel resets failed (last: ', 0
 s_final     db 'AR9462 wireless adapter - scan results', 0
@@ -3341,6 +4365,25 @@ s_band_2    db '2.4 GHz', 0
 s_band_5    db '5 GHz', 0
 s_band_and  db ' + ', 0
 w_test      db 'test', 0
+w_passive   db 'passive', 0
+s_step_power db 'transmit power setup (card stopped answering)', 0
+s_replied   db '  * ', 0
+s_legend    db '  * = answered our probe request (the transmitter works)', 10, 0
+s_txpwr     db '    TX power: ', 0
+s_cck       db 'CCK ', 0
+s_comma_ofdm db ' dBm, OFDM ', 0
+s_ofdm      db 'OFDM ', 0
+s_half      db '.5', 0
+s_tx_sent   db '    Probe requests: sent ', 0
+s_tx_ok     db ', transmitted ', 0
+s_tx_fail   db ', failed ', 0
+s_tx_replies db '; replies to us ', 0
+s_tx_status db ' (last status ', 0
+rates_2g    db 1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24
+            db 50, 4, 0x30, 0x48, 0x60, 0x6C
+rates_2g_len equ $ - rates_2g
+rates_5g    db 1, 8, 0x8C, 0x12, 0x98, 0x24, 0xB0, 0x48, 0x60, 0x6C
+rates_5g_len equ $ - rates_5g
 sec_names:                      ; 16 bytes each, by SEC_* code
     db 'Open     ', 0, 0, 0, 0, 0, 0, 0
     db 'WEP      ', 0, 0, 0, 0, 0, 0, 0
@@ -3452,6 +4495,25 @@ rx_on       db 0
 is5g        db 0
 sec_flags   db 0
 sec_code    db 0
+probing     db 0
+reply_flag  db 0
+align 8
+tx_base     dq 0
+txs_tail    dd 0
+tx_seq      dd 0
+probes_sent dd 0
+tx_ok       dd 0
+tx_fail     dd 0
+last_txs3   dd 0
+replies     dd 0
+pwr_cck     dd 0
+pwr_ofdm    dd 0
+therm_cal   dd 0
+corr0       dd 0
+corr1       dd 0
+temp_slope  dd 0
+pi_f        times 8 dd 0
+pi_v        times 8 dd 0
 align 8
 chan_list   times (13 + 24 + 1) * 4 db 0
 order       times MAX_NETS db 0

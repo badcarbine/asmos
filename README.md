@@ -178,12 +178,12 @@ python3 uefi/test-uefi.py - out --disk=boot.img --disk=data.img "ls
 ### Wireless: AR9462 network scanner
 
 `uefi/programs/wifi.asm` is a driver for the Qualcomm Atheros AR9462
-(PCI ID `168C:0034`) and a passive Wi-Fi scanner that lists nearby networks
-without transmitting anything.
+(PCI ID `168C:0034`) and a Wi-Fi scanner that lists nearby networks.
 
 ```
-run wifi.bin          live scan, press q to stop
-run wifi.bin test     receive test with diagnostics (channels 1, 6, 11)
+run wifi.bin          live scan with probe requests, press q to stop
+run wifi.bin passive  live scan, receive only (transmits nothing)
+run wifi.bin test     receive/transmit test with diagnostics (channels 1, 6, 11)
 ```
 
 - **Stage 1 (works on a real AR9462 rev 2.0):** find the card, enable its
@@ -194,7 +194,7 @@ run wifi.bin test     receive test with diagnostics (channels 1, 6, 11)
   channel synthesizer, AGC and peak-detector calibration, noise floor), then
   receive DMA (EDMA FIFOs), frame counting and beacon decoding. Kept as
   `run wifi.bin test`.
-- **Stage 3 (new, awaiting a hardware test):** the scanner. It sweeps 2.4 GHz
+- **Stage 3 (works on real hardware, both bands):** the scanner. It sweeps 2.4 GHz
   channels 1-13 and the 5 GHz channels 36-64, 100-140 and 149-165 (only the
   bands the card's calibration data enables), about a quarter of a second
   per channel, over and over. A live table shows each network's SSID,
@@ -204,14 +204,26 @@ run wifi.bin test     receive test with diagnostics (channels 1, 6, 11)
   clock, the 5 GHz synthesizer setting and the 5 GHz calibration values
   (with attenuation interpolated between 5180, 5500 and 5785 MHz, as ath9k
   does).
+- **Stage 4 (new, awaiting a hardware test):** transmitting. Each channel
+  visit sends two broadcast probe requests (1 Mbps CCK on 2.4 GHz, 6 Mbps
+  OFDM on 5 GHz) through queue 1 with an AR9003 transmit descriptor and the
+  EDMA transmit status ring. Transmit power follows ath9k: target powers
+  interpolated from the calibration data, open-loop power control with the
+  per-chain correction, temperature slope and calibration temperature, and
+  capped at 15 dBm. Probes are only sent on 2.4 GHz channels 1-11 and 5 GHz
+  channels 36-48, which every region allows without radar detection; other
+  channels are listen-only. Networks that answer with a probe response
+  addressed to our MAC address are marked `*`: proof that frames really
+  went out over the air.
 - Long output pauses after each screen: `-- more: press a key (q to quit) --`.
 
 The register tables, calibration templates and register constants are
 generated from the Linux sources by `uefi/tools/gen-ar9462-tables.py` and
 `uefi/tools/gen-ar9462-consts.py`. `nasm -DSELFTEST` builds a version that
 checks the template, synthesizer (both bands), delta-slope, attenuation
-interpolation, beacon and security parsing and sorting code without the
-card, and `nasm -DDRYRUN` runs the whole reset/calibration/
+interpolation, beacon and security parsing, sorting, transmit power
+(against a Python port of the ath9k code) and probe descriptor code without
+the card, and `nasm -DDRYRUN` runs the whole reset/calibration/
 receive sequence against simulated registers in memory, so code paths that
 normally need the hardware can be checked for crashes in QEMU (add
 `-DPAGE_TEST` for 8-line pages to exercise the pager).

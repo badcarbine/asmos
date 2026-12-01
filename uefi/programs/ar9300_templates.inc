@@ -28,6 +28,19 @@ EXT2_XATTEN_DB_LOW       equ 491
 EXT2_XATTEN_MARGIN_LOW   equ 494
 EXT2_XATTEN_DB_HIGH      equ 497
 EXT2_XATTEN_MARGIN_HIGH  equ 500
+EEP_CAL_PIER_2G          equ 138
+EEP_CAL_DATA_2G          equ 141
+EEP_CAL_PIER_5G          equ 503
+EEP_CAL_DATA_5G          equ 511
+EEP_TGT_FBIN_CCK         equ 195
+EEP_TGT_CCK              equ 206
+EEP_TGT_FBIN_2G          equ 197
+EEP_TGT_2G               equ 214
+EEP_TGT_FBIN_5G          equ 655
+EEP_TGT_5G               equ 679
+EXT1_TEMP_SLOPE_EXT      equ 128
+EXT2_TEMP_SLOPE_LOW      equ 489
+EXT2_TEMP_SLOPE_HIGH     equ 490
 M_ANT_COMMON             equ 0
 M_ANT_COMMON2            equ 4
 M_ANT_CHAIN              equ 8
@@ -37,6 +50,16 @@ M_NF_THRESH              equ 27
 M_XPA_BIAS               equ 42
 M_TXEND_XPA_OFF          equ 49
 M_SWITCH_SPDT            equ 61
+M_TEMP_SLOPE             equ 20
+NUM_CAL_PIERS_2G         equ 3
+NUM_CAL_PIERS_5G         equ 8
+NUM_TGT_CCK              equ 2
+NUM_TGT_2G               equ 3
+NUM_TGT_5G               equ 8
+CAL_DATA_SIZE            equ 6
+CAL_REF_POWER            equ 0
+CAL_TEMP_MEAS            equ 2
+TGT_LEGACY_SIZE          equ 4
 EEP_SIZE           equ 1088
 
 eep_templates:                  ; template id, then the structure
