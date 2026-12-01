@@ -273,3 +273,6 @@ AR_TIME_OUT_ACK                              equ 0x00003FFF
 AR_TIME_OUT_ACK_S                            equ 0x00000000
 AR_TIME_OUT_CTS                              equ 0x3FFF0000
 AR_TIME_OUT_CTS_S                            equ 0x00000010
+AR_IER                                       equ 0x00000024
+AR_IMR                                       equ 0x000000A0
+AR_INTR_ASYNC_ENABLE                         equ 0x0000403C

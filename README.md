@@ -184,7 +184,7 @@ python3 uefi/test-uefi.py - out --disk=boot.img --disk=data.img "ls
 run wifi.bin          live scan with probe requests, press q to stop
 run wifi.bin passive  live scan, receive only (transmits nothing)
 run wifi.bin test     receive/transmit test with diagnostics (channels 1, 6, 11)
-run wifi.bin join NAME  join an open (no password) network
+run wifi.bin join NAME  join an open (no password) network, get an IP, ping
 ```
 
 - **Stage 1 (works on a real AR9462 rev 2.0):** find the card, enable its
@@ -216,7 +216,7 @@ run wifi.bin join NAME  join an open (no password) network
   channels are listen-only. Networks that answer with a probe response
   addressed to our MAC address are marked `*`: proof that frames really
   went out over the air.
-- **Stage 5 (new, awaiting a hardware test):** joining an open network.
+- **Stage 5 (works on real hardware):** joining an open network.
   `join NAME` sweeps every channel for the network (the name is case
   sensitive; the strongest access point wins), tunes to its channel, sends
   an open-system authentication request and then an association request
@@ -228,6 +228,17 @@ run wifi.bin join NAME  join an open (no password) network
   a deauthentication and leaves; if the access point disconnects us, the
   reason code is shown. Networks with a password are refused for now
   (WPA2 is a later stage).
+- **Stage 6 (new, awaiting a hardware test):** IPv4. Once associated it
+  sends 802.11 data frames (LLC/SNAP) and runs DHCP (discover, offer,
+  request, acknowledgement) to get an address, netmask, gateway, DNS
+  server and lease time; resolves the gateway with ARP and pings it once a
+  second, showing replies, round-trip time (timed with the CPU's time stamp
+  counter) and TTL. `p` pings another address (via the gateway when it is
+  off the local network). It answers ARP requests and pings for its own
+  address, so other devices can ping it. The selftest compares every packet
+  it builds with packets built independently by `tools/gen-net-selftest.py`.
+- The card's interrupt line is switched off at start (the driver polls),
+  and on every exit DMA, interrupts and bus mastering are stopped.
 - Long output pauses after each screen: `-- more: press a key (q to quit) --`.
 
 The register tables, calibration templates and register constants are

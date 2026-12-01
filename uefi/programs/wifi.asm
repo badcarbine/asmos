@@ -1,16 +1,17 @@
 ; =============================================================================
 ;  wifi.asm - Qualcomm Atheros AR9462 wireless adapter driver for AsmOS
 ;
-;  Stage 5: network scanner with probe requests, joins open networks.
+;  Stage 6: scanner, joins open networks, gets an address (DHCP), pings.
 ;      run wifi.bin          live scan of every 2.4 and 5 GHz channel the
 ;                            card supports, strongest networks first;
 ;                            press q to stop and page through the full list
 ;      run wifi.bin passive  the same without transmitting anything
 ;      run wifi.bin test     receive/transmit test (channels 1, 6, 11
 ;                            with frame counts and diagnostics)
-;      run wifi.bin join NAME  join an open network (stage 5): find it,
-;                            authenticate, associate, keep the connection
-;                            alive until q (then deauthenticate)
+;      run wifi.bin join NAME  join an open network: find it, authenticate,
+;                            associate, get an IP address by DHCP, ping
+;                            the gateway (p: ping another address), and
+;                            answer ARP and pings; q disconnects
 ;  Finds and wakes the card, rebuilds its calibration data, then for each
 ;  channel runs the ath9k chip reset (register tables, board values, channel,
 ;  calibration, noise floor) and listens using the card's DMA, collecting
@@ -134,6 +135,13 @@ SEC_WPA3    equ 4
 SEC_WPA23   equ 5
 DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
 
+    call main_body              ; then leave the card quiet, however it ended
+    push rax
+    call card_quiet
+    pop rax
+    ret
+
+main_body:
     mov [args], rsi
     mov byte [paging], 1        ; pause after each screen
     api TEXT_SIZE
@@ -206,9 +214,10 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
     mov edx, 0x04               ; memory space + bus master (receive DMA)
     call cfg_rd
     movzx eax, ax
-    or eax, 6
+    or eax, 0x406               ; + interrupts off: this driver polls
     mov edx, 0x04
     call cfg_wr
+    mov byte [pci_owned], 1
 
     ; ---- 2. this driver's tables are for AR9462 revision 2.0 ----
     mov edx, AR_SREV
@@ -1995,6 +2004,7 @@ listen:
     mov byte [quit], 1
     jmp .done
 .other_key:
+    mov [key_hit], al           ; (p while connected)
     cmp byte [scanning], 0
     je .done
 .wait:
@@ -2992,6 +3002,33 @@ show_bands:                     ; ", bands: 2.4 GHz + 5 GHz"
 .ret:
     ret
 
+; Stop everything the card might still do once the program has ended:
+; receive and transmit DMA, its interrupts, and finally bus mastering
+card_quiet:
+    cmp qword [bar0], 0
+    je .ret
+    cmp byte [rx_on], 0
+    je .rx_off
+    call rx_stop
+.rx_off:
+    WR AR_Q_TXD, 0x3FF          ; all transmit queues off
+    WR AR_IER, 0
+    WR AR_IMR, 0
+    WR AR_INTR_ASYNC_ENABLE, 0
+    WR AR_INTR_SYNC_ENABLE, 0
+    cmp byte [pci_owned], 0
+    je .ret
+    mov edx, 0x04               ; PCI: no more DMA from the card
+    call cfg_rd
+    movzx eax, ax
+    and eax, ~4
+    or eax, 0x400
+    mov edx, 0x04
+    call cfg_wr
+    mov byte [pci_owned], 0
+.ret:
+    ret
+
 ; q pressed? (sets quit)
 poll_quit:
     api KEY
@@ -3004,12 +3041,9 @@ poll_quit:
 .ret:
     ret
 
-; Leave from anywhere, with the receiver stopped first
+; Leave from anywhere, with the card quiet first
 safe_quit:
-    cmp byte [rx_on], 0
-    je .exit
-    call rx_stop
-.exit:
+    call card_quiet
     mov rdi, 10
     api PUTC
     xor edi, edi
@@ -3026,6 +3060,7 @@ TXS_COUNT   equ 32              ; transmit status ring entries
 TXS_SIZE    equ 36              ; struct ar9003_txs
 TX_FRAME_OFF equ 512            ; frame, after the 128-byte descriptor
 TXS_OFF     equ 2048            ; status ring, in the same page
+TX_FRAME2_OFF equ 1280          ; second frame buffer (descriptor at 128)
 PWR_CAP     equ 30              ; at most 15 dBm (half-dB units), whatever
                                 ; the calibration data allows
 
@@ -3513,7 +3548,7 @@ send_probe:
     push rsi
     push rdi
     mov rbx, [tx_base]
-    lea rdi, [rbx + TX_FRAME_OFF]   ; ---- the frame ----
+    call tx_buf                     ; ---- the frame ----
     mov dword [rdi], 0x00000040     ; probe request, duration 0
     mov dword [rdi + 4], 0xFFFFFFFF ; addr1: broadcast
     mov word [rdi + 8], 0xFFFF
@@ -3555,8 +3590,18 @@ send_probe:
 tx_frame:
     push rbx
     push rdi
+    push rsi
+    call tx_buf
+    mov rsi, rdi                    ; this buffer's frame
+    mov [last_frame], rdi
+    mov [last_len], r8d
     mov rbx, [tx_base]
     lea rdi, [rbx]                  ; ---- the descriptor (ar9003_txc) ----
+    cmp byte [tx_slot], 0
+    je .slot
+    add rdi, 128
+.slot:
+    xor byte [tx_slot], 1           ; the next frame uses the other buffer
     push rdi
     xor eax, eax
     mov ecx, 32
@@ -3564,7 +3609,7 @@ tx_frame:
     pop rdi
     mov eax, (0x168C << 16) | 0xC000 | (TX_Q << 8) | 0x18
     mov [rdi], eax                  ; info: id, tx, control, queue, 24 dwords
-    lea edx, [ebx + TX_FRAME_OFF]
+    mov edx, esi
     mov [rdi + 8], edx              ; data0
     add eax, edx
     mov edx, r8d
@@ -3604,8 +3649,9 @@ tx_frame:
     mov dword [rdi + 72], 1 << 2        ; ctl18: chain 0
     mov dword [rdi + 76], 0x20000000    ; ctl19: not sounding
     mov edx, AR_QTXDP_1                 ; hand it to queue 1 (EDMA FIFO)
-    mov eax, ebx
+    mov eax, edi
     call wr
+    pop rsi
     pop rdi
     pop rbx
     ret
@@ -3758,6 +3804,9 @@ join_frame:
     cmp ah, 0x08
     jne .mgmt
     inc dword [ap_data]
+    cmp byte [join_state], JS_UP
+    jne .done
+    call net_rx
     jmp .done
 .mgmt:
     test al, 0x0C                   ; other management frames, to us
@@ -3815,8 +3864,7 @@ join_frame:
 ; Build a management/data header at the frame buffer: EAX = frame control,
 ; addr1 = addr3 = the access point. RDI -> just after the header.
 join_header:
-    mov rdi, [tx_base]
-    add rdi, TX_FRAME_OFF
+    call tx_buf
     mov [rdi], ax                   ; frame control
     mov word [rdi + 2], 314         ; duration: SIFS + ACK at 1 Mbps
     cmp byte [is5g], 0
@@ -3842,9 +3890,11 @@ join_header:
 
 ; Send the frame built up to RDI as unicast (acknowledged)
 join_send:
-    mov r8, rdi
-    sub r8, [tx_base]
-    sub r8d, TX_FRAME_OFF
+    push rdi
+    call tx_buf
+    mov r8, [rsp]
+    sub r8, rdi
+    pop rdi
     xor r9d, r9d
     jmp tx_frame
 
@@ -3956,6 +4006,31 @@ cmd_join:
     mov eax, 1
     ret
 .have_name:
+    rdtsc                           ; time stamp counter ticks per ms
+    mov r8d, eax
+    mov r9d, edx
+    DELAY_MS 100
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    shl r9, 32
+    or r8, r9
+    sub rax, r8
+    xor edx, edx
+    mov ecx, 100
+    div rcx
+    mov [tsc_per_ms], rax
+%ifdef JOIN_TEST
+    ; test builds only: pretend to be associated on channel 1
+    mov dword [join_bssid], 0x00000002
+    mov word [join_bssid + 4], 0x0100
+    mov dword [freq], 2412
+    mov dword [chan_num], 1
+    mov byte [probing], 0
+    call hw_reset
+    call rx_start
+    jmp .connected
+%endif
     ; ---- 1. find it: one sweep of every channel ----
     call build_channels
     mov byte [scanning], 1
@@ -4086,33 +4161,62 @@ cmd_join:
     movzx eax, word [assoc_id]
     call pdec
     call pnl
-    ; ---- 4. connected: keep it alive until q ----
+    ; ---- 4. connected: DHCP, ARP, ping; keep it alive until q ----
+.connected:
     mov byte [join_state], JS_UP
     lea rsi, [s_j_connected]
     call pgood
     mov byte [paging], 0
     mov dword [up_secs], 0
+    mov dword [ticks], 0
     mov dword [ap_beacons], 0
     mov dword [ap_data], 0
     mov dword [nulls_sent], 0
+    mov byte [dhcp_state], DH_START
+    mov dword [dhcp_last], -100
+    mov dword [ping_last], -100
     mov eax, [tx_ok]
     mov [ack_base], eax
+    rdtsc                           ; DHCP transaction and ping identifiers
+    mov [dhcp_xid], eax
+    mov [ping_id], ax
 .up:
-    mov dword [dwell_ms], 1000
+    mov dword [dwell_ms], 100
     call listen
     call check_tx
-    inc dword [up_secs]
-    call draw_status
     cmp byte [got_kick], 0
     jne .kicked
     cmp byte [quit], 0
     jne .leave
+    call net_tick
+    inc dword [ticks]
+    cmp byte [key_hit], 'p'         ; ping another address
+    jne .no_p
+    mov byte [key_hit], 0
+    call read_ip
+    jc .no_p
+    mov [ping_ip], eax
+    mov dword [ping_sent], 0
+    mov dword [ping_got], 0
+    mov dword [ping_rtt], 0
+.no_p:
+    mov byte [key_hit], 0
+    mov eax, [ticks]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    test edx, edx
+    jnz .up
+    inc dword [up_secs]             ; every second: redraw
+    call draw_status
     mov eax, [up_secs]
     xor edx, edx
     mov ecx, 10
     div ecx
     test edx, edx
     jnz .up
+    cmp byte [dhcp_state], DH_BOUND ; (pings keep it alive once bound)
+    je .up
     call send_null                  ; every 10 seconds
     inc dword [nulls_sent]
     jmp .up
@@ -4132,12 +4236,11 @@ cmd_join:
     call pnl
     jmp .bye
 .leave:
-    call send_deauth                ; let it go out, then stop
     mov byte [quit], 0
-    mov byte [got_kick], 0
-    lea rbx, [got_kick]
-    mov eax, 100
-    call wait_flag
+    call send_deauth                ; let it go out, then stop
+    mov dword [dwell_ms], 50
+    call listen
+    call check_tx
     call pnl
     lea rsi, [s_j_left]
     call pgood
@@ -4328,8 +4431,835 @@ draw_status:
     sub eax, [ack_base]
     call pdec
     call pnl
+    cmp byte [dhcp_state], DH_BOUND ; ---- IP ----
+    je .bound
+    lea rsi, [s_n_dhcp]
+    call ps
+    mov eax, [dhcp_discovers]
+    call pdec
+    cmp byte [dhcp_state], DH_REQUEST
+    je .dh_offer
+    mov rdi, ')'
+    api PUTC
+    jmp .dh_eol
+.dh_offer:
+    lea rsi, [s_n_offered]
+    call ps
+    mov eax, [offer_ip]
+    call pip
+.dh_eol:
+    call pnl
+    jmp .keys
+.bound:
+    lea rsi, [s_n_ip]
+    call ps
+    mov eax, [my_ip]
+    call pip
+    lea rsi, [s_n_mask]
+    call ps
+    mov eax, [my_mask]
+    call pip
+    lea rsi, [s_n_gw]
+    call ps
+    mov eax, [my_router]
+    call pip
+    lea rsi, [s_n_dns]
+    call ps
+    mov eax, [my_dns]
+    call pip
+    lea rsi, [s_n_lease]
+    call ps
+    mov eax, [my_lease]
+    call pdec
+    lea rsi, [s_n_secs]
+    call ps
+    call pnl
+    lea rsi, [s_n_ping]             ; ---- ping ----
+    call ps
+    mov eax, [ping_ip]
+    call pip
+    cmp byte [arp_ok], 0
+    jne .arp_done
+    lea rsi, [s_n_arping]
+    call ps
+    mov eax, [arp_ip]
+    call pip
+    lea rsi, [s_n_arp_asked]
+    call ps
+    mov eax, [arp_asked]
+    call pdec
+    call pnl
+    jmp .keys
+.arp_done:
+    lea rsi, [s_n_sent]
+    call ps
+    mov eax, [ping_sent]
+    call pdec
+    lea rsi, [s_n_got]
+    call ps
+    mov eax, [ping_got]
+    call pdec
+    cmp dword [ping_got], 0
+    je .ping_eol
+    lea rsi, [s_n_last]
+    call ps
+    mov eax, [ping_rtt]             ; 0.1 ms units
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    push rdx
+    call pdec
+    mov rdi, '.'
+    api PUTC
+    pop rax
+    call pdec
+    lea rsi, [s_n_ms_ttl]
+    call ps
+    movzx eax, byte [ping_ttl]
+    call pdec
+.ping_eol:
+    call pnl
+    lea rsi, [s_n_answered]
+    call ps
+    mov eax, [pings_answered]
+    call pdec
+    lea rsi, [s_n_arp_ans]
+    call ps
+    mov eax, [arp_answered]
+    call pdec
+    call pnl
+.keys:
     lea rsi, [s_j_quit]
     jmp ps
+
+; =============================================================================
+;  Stage 6: IPv4 over the connection - DHCP, ARP, ping (ICMP echo)
+;  Data frames to the access point: 802.11 header (to DS), LLC/SNAP, then
+;  the Ethernet-type payload. IP addresses are kept in packet byte order.
+; =============================================================================
+ET_IP       equ 0x0008          ; ethertypes as they read from memory
+ET_ARP      equ 0x0608
+DH_START    equ 0               ; dhcp_state
+DH_DISCOVER equ 1
+DH_OFFERED  equ 2
+DH_REQUEST  equ 3
+DH_BOUND    equ 4
+
+; RDI -> frame buffer for the next frame (two buffers, used in turn)
+tx_buf:
+    mov rdi, [tx_base]
+    add rdi, TX_FRAME_OFF
+    cmp byte [tx_slot], 0
+    je .ret
+    add rdi, TX_FRAME2_OFF - TX_FRAME_OFF
+.ret:
+    ret
+
+; Data frame header to the access point: RSI = destination MAC, DX =
+; ethertype -> RDI = payload
+net_header:
+    push rsi
+    push rdx
+    mov eax, 0x0108                 ; data, to the distribution system
+    call join_header
+    pop rdx
+    pop rsi
+    mov eax, [rsi]                  ; addr3: final destination
+    mov [rdi - 8], eax
+    mov ax, [rsi + 4]
+    mov [rdi - 4], ax
+    mov dword [rdi], 0x0003AAAA     ; LLC/SNAP: AA AA 03 00 00 00
+    mov word [rdi + 4], 0
+    mov [rdi + 6], dx
+    add rdi, 8
+    ret
+
+; Internet checksum of ECX bytes at RSI -> AX (store as is)
+csum:
+    push rcx
+    push rdx
+    push rsi
+    xor edx, edx
+.l:
+    cmp ecx, 2
+    jb .odd
+    movzx eax, word [rsi]
+    add edx, eax
+    add rsi, 2
+    sub ecx, 2
+    jmp .l
+.odd:
+    test ecx, ecx
+    jz .fold
+    movzx eax, byte [rsi]
+    add edx, eax
+.fold:
+    mov eax, edx
+    shr eax, 16
+    and edx, 0xFFFF
+    add edx, eax
+    mov eax, edx
+    shr eax, 16
+    add eax, edx
+    not eax
+    pop rsi
+    pop rdx
+    pop rcx
+    ret
+
+; IPv4 header at RDI: AL = protocol, EDX = destination, ECX = payload length
+ip_header:
+    push rsi
+    mov byte [rdi + 9], al
+    mov word [rdi], 0x0045          ; version 4, 20-byte header
+    lea eax, [ecx + 20]
+    xchg al, ah
+    mov [rdi + 2], ax               ; total length
+    mov ax, [ip_id]
+    inc word [ip_id]
+    xchg al, ah
+    mov [rdi + 4], ax
+    mov word [rdi + 6], 0
+    mov byte [rdi + 8], 64          ; time to live
+    mov word [rdi + 10], 0
+    mov eax, [my_ip]
+    mov [rdi + 12], eax
+    mov [rdi + 16], edx
+    mov rsi, rdi
+    push rcx
+    mov ecx, 20
+    call csum
+    pop rcx
+    mov [rdi + 10], ax
+    add rdi, 20
+    pop rsi
+    ret
+
+; ---- DHCP ----
+send_dhcp:                      ; AL = 1 discover, 3 request
+    push rbx
+    mov bl, al
+    lea rsi, [bcast_mac]
+    mov dx, ET_IP
+    call net_header
+    mov eax, 17                     ; UDP, to 255.255.255.255
+    mov edx, 0xFFFFFFFF
+    mov ecx, 8 + 300
+    call ip_header
+    mov dword [rdi], 0x43004400     ; ports 68 -> 67
+    mov word [rdi + 4], 0x3401      ; length 308 (big-endian)
+    mov word [rdi + 6], 0           ; no checksum
+    add rdi, 8
+    push rdi
+    xor eax, eax
+    mov ecx, 300 / 4
+    rep stosd
+    pop rdi
+    mov dword [rdi], 0x00060101     ; request, Ethernet, 6-byte addresses
+    mov eax, [dhcp_xid]
+    mov [rdi + 4], eax
+    mov word [rdi + 10], 0x0080     ; flags: broadcast the answer
+    mov eax, [caldata + 2]          ; client hardware address
+    mov [rdi + 28], eax
+    mov ax, [caldata + 6]
+    mov [rdi + 32], ax
+    mov dword [rdi + 236], 0x63538263   ; magic cookie
+    lea rsi, [rdi + 240]            ; options
+    mov byte [rsi], 53              ; message type
+    mov byte [rsi + 1], 1
+    mov [rsi + 2], bl
+    mov byte [rsi + 3], 61          ; client identifier: 1 + MAC
+    mov byte [rsi + 4], 7
+    mov byte [rsi + 5], 1
+    mov eax, [caldata + 2]
+    mov [rsi + 6], eax
+    mov ax, [caldata + 6]
+    mov [rsi + 10], ax
+    add rsi, 12
+    cmp bl, 3
+    jne .params
+    mov byte [rsi], 50              ; requested address
+    mov byte [rsi + 1], 4
+    mov eax, [offer_ip]
+    mov [rsi + 2], eax
+    mov byte [rsi + 6], 54          ; the server that offered it
+    mov byte [rsi + 7], 4
+    mov eax, [dhcp_server]
+    mov [rsi + 8], eax
+    add rsi, 12
+.params:
+    mov dword [rsi], 0x03010437     ; 55: parameter list: mask, router,
+    mov word [rsi + 4], 0x3306      ;  DNS, lease time
+    mov dword [rsi + 6], 0x7361050C ; 12: host name "asmos"
+    mov word [rsi + 10], 0x6F6D
+    mov byte [rsi + 12], 0x73
+    mov byte [rsi + 13], 0xFF       ; end
+    add rdi, 300
+    call join_send
+    pop rbx
+    ret
+
+; RSI = BOOTP message, ECX = its length
+dhcp_rx:
+    cmp ecx, 240
+    jb .ret
+    cmp byte [rsi], 2               ; a reply
+    jne .ret
+    mov eax, [rsi + 4]
+    cmp eax, [dhcp_xid]
+    jne .ret
+    cmp dword [rsi + 236], 0x63538263
+    jne .ret
+    push rbx
+    push rdx
+    push rdi
+    lea rdi, [rsi + rcx]            ; end
+    lea rbx, [rsi + 240]
+    xor edx, edx                    ; message type
+.opt:
+    cmp rbx, rdi
+    jae .opts_done
+    movzx eax, byte [rbx]
+    cmp eax, 255
+    je .opts_done
+    test eax, eax                   ; pad
+    jnz .real
+    inc rbx
+    jmp .opt
+.real:
+    lea rcx, [rbx + 2]
+    cmp rcx, rdi
+    ja .opts_done
+    movzx ecx, byte [rbx + 1]
+    cmp eax, 53
+    jne .o54
+    mov dl, [rbx + 2]
+.o54:
+    cmp ecx, 4
+    jb .next
+    mov ecx, [rbx + 2]              ; first 4 bytes of the value
+    cmp eax, 54
+    jne .o1
+    mov [rx_server], ecx
+.o1:
+    cmp eax, 1
+    jne .o3
+    mov [rx_mask], ecx
+.o3:
+    cmp eax, 3
+    jne .o6
+    mov [rx_router], ecx
+.o6:
+    cmp eax, 6
+    jne .o51
+    mov [rx_dns], ecx
+.o51:
+    cmp eax, 51
+    jne .next
+    bswap ecx
+    mov [rx_lease], ecx
+.next:
+    movzx ecx, byte [rbx + 1]
+    lea rbx, [rbx + rcx + 2]
+    jmp .opt
+.opts_done:
+    cmp dl, 2                       ; offer
+    jne .not_offer
+    cmp byte [dhcp_state], DH_DISCOVER
+    jne .done
+    mov eax, [rsi + 16]             ; your address
+    mov [offer_ip], eax
+    mov eax, [rx_server]
+    mov [dhcp_server], eax
+    mov byte [dhcp_state], DH_OFFERED
+    jmp .done
+.not_offer:
+    cmp dl, 5                       ; acknowledgement
+    jne .not_ack
+    cmp byte [dhcp_state], DH_REQUEST
+    jne .done
+    mov eax, [rsi + 16]
+    mov [my_ip], eax
+    mov eax, [rx_mask]
+    mov [my_mask], eax
+    mov eax, [rx_router]
+    mov [my_router], eax
+    mov eax, [rx_dns]
+    mov [my_dns], eax
+    mov eax, [rx_lease]
+    mov [my_lease], eax
+    mov byte [dhcp_state], DH_BOUND
+    mov eax, [my_router]            ; ping the gateway to start with
+    mov [ping_ip], eax
+    jmp .done
+.not_ack:
+    cmp dl, 6                       ; refused: start again
+    jne .done
+    inc dword [dhcp_naks]
+    mov byte [dhcp_state], DH_START
+.done:
+    pop rdi
+    pop rdx
+    pop rbx
+.ret:
+    ret
+
+; ---- ARP ----
+send_arp:                       ; AX = operation (0x0100 request, 0x0200
+    push rbx                    ; reply), EDX = target IP, RBX = target MAC
+    push rax
+    push rdx
+    lea rsi, [bcast_mac]
+    cmp ax, 0x0100
+    je .dest
+    mov rsi, rbx
+.dest:
+    mov dx, ET_ARP
+    call net_header
+    pop rdx
+    pop rax
+    mov dword [rdi], 0x00080100     ; Ethernet, IPv4
+    mov word [rdi + 4], 0x0406      ; 6-byte, 4-byte addresses
+    mov [rdi + 6], ax
+    mov eax, [caldata + 2]          ; sender: us
+    mov [rdi + 8], eax
+    mov ax, [caldata + 6]
+    mov [rdi + 12], ax
+    mov eax, [my_ip]
+    mov [rdi + 14], eax
+    xor eax, eax                    ; target
+    mov [rdi + 18], eax
+    mov [rdi + 22], ax
+    cmp word [rdi + 6], 0x0100
+    je .tmac
+    mov eax, [rbx]
+    mov [rdi + 18], eax
+    mov ax, [rbx + 4]
+    mov [rdi + 22], ax
+.tmac:
+    mov [rdi + 24], edx
+    add rdi, 28
+    call join_send
+    pop rbx
+    ret
+
+arp_rx:                         ; RSI = ARP packet, ECX = length
+    cmp ecx, 28
+    jb .ret
+    cmp dword [rsi], 0x00080100
+    jne .ret
+    cmp dword [my_ip], 0
+    je .ret
+    cmp word [rsi + 6], 0x0100      ; request for our address: answer it
+    jne .reply
+    mov eax, [rsi + 24]
+    cmp eax, [my_ip]
+    jne .ret
+    push rbx
+    push rdx
+    lea rbx, [arp_peer]
+    mov eax, [rsi + 8]
+    mov [rbx], eax
+    mov ax, [rsi + 12]
+    mov [rbx + 4], ax
+    mov edx, [rsi + 14]
+    mov ax, 0x0200
+    call send_arp
+    inc dword [arp_answered]
+    pop rdx
+    pop rbx
+    ret
+.reply:
+    cmp word [rsi + 6], 0x0200      ; the answer we asked for
+    jne .ret
+    mov eax, [rsi + 14]
+    cmp eax, [arp_ip]
+    jne .ret
+    mov eax, [rsi + 8]
+    mov [arp_mac], eax
+    mov ax, [rsi + 12]
+    mov [arp_mac + 4], ax
+    mov byte [arp_ok], 1
+.ret:
+    ret
+
+; ---- ICMP echo ----
+send_ping:
+    lea rsi, [arp_mac]
+    mov dx, ET_IP
+    call net_header
+    mov eax, 1
+    mov edx, [ping_ip]
+    mov ecx, 8 + 32
+    call ip_header
+    mov dword [rdi], 0x00000008     ; echo request
+    mov ax, [ping_id]
+    mov [rdi + 4], ax
+    inc word [ping_seq]
+    mov ax, [ping_seq]
+    xchg al, ah
+    mov [rdi + 6], ax
+    push rdi
+    lea rsi, [ping_data]
+    add rdi, 8
+    mov ecx, 32
+    rep movsb
+    pop rdi
+    mov rsi, rdi
+    mov ecx, 40
+    call csum
+    mov [rdi + 2], ax
+    add rdi, 40
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov [ping_tsc], rax
+    inc dword [ping_sent]
+    jmp join_send
+
+; RSI = IP packet, ECX = length (from the frame), RBX = source MAC
+ip_rx:
+    cmp ecx, 20
+    jb .ret
+    mov al, [rsi]
+    mov ah, al
+    shr ah, 4
+    cmp ah, 4
+    jne .ret
+    and eax, 0x0F
+    shl eax, 2                      ; header length
+    movzx edx, word [rsi + 2]
+    xchg dl, dh                     ; total length
+    cmp edx, ecx
+    ja .ret
+    mov ecx, edx
+    sub ecx, eax
+    jb .ret
+    push rsi
+    mov dl, [rsi + 9]               ; protocol
+    mov edi, [rsi + 16]             ; destination
+    push rax
+    mov al, [rsi + 8]
+    mov [rx_ttl], al
+    mov eax, [rsi + 12]
+    mov [rx_src], eax
+    pop rax
+    add rsi, rax
+    cmp dl, 17
+    jne .not_udp
+    cmp ecx, 8
+    jb .done
+    cmp word [rsi + 2], 0x4400      ; to port 68: DHCP
+    jne .done
+    sub ecx, 8
+    add rsi, 8
+    call dhcp_rx
+    jmp .done
+.not_udp:
+    cmp dl, 1
+    jne .done
+    cmp edi, [my_ip]
+    jne .done
+    call icmp_rx
+.done:
+    pop rsi
+.ret:
+    ret
+
+icmp_rx:                        ; RSI = ICMP message, ECX = length, RBX = MAC
+    cmp ecx, 8
+    jb .ret
+    cmp byte [rsi], 0               ; echo reply to our ping?
+    jne .request
+    mov ax, [rsi + 4]
+    cmp ax, [ping_id]
+    jne .ret
+    mov ax, [rsi + 6]
+    xchg al, ah
+    cmp ax, [ping_seq]
+    jne .ret
+    mov eax, [rx_src]
+    cmp eax, [ping_ip]
+    jne .ret
+    rdtsc                           ; round trip in 0.1 ms
+    shl rdx, 32
+    or rax, rdx
+    sub rax, [ping_tsc]
+    imul rax, rax, 10
+    xor edx, edx
+    mov r8, [tsc_per_ms]
+    test r8, r8
+    jz .ret
+    div r8
+    mov [ping_rtt], eax
+    mov al, [rx_ttl]
+    mov [ping_ttl], al
+    inc dword [ping_got]
+    ret
+.request:
+    cmp byte [rsi], 8               ; someone pings us: answer
+    jne .ret
+    cmp ecx, 8 + 64
+    ja .ret
+    push rbx
+    push rcx
+    push rsi
+    mov eax, [rx_src]
+    mov [reply_ip], eax
+    mov rsi, rbx
+    mov dx, ET_IP
+    call net_header
+    mov eax, 1
+    mov edx, [reply_ip]
+    mov ecx, [rsp + 8]
+    call ip_header
+    mov rsi, [rsp]
+    mov ecx, [rsp + 8]
+    push rdi
+    rep movsb
+    pop rdi
+    mov byte [rdi], 0               ; echo reply
+    mov word [rdi + 2], 0
+    mov rsi, rdi
+    mov ecx, [rsp + 8]
+    call csum
+    mov [rdi + 2], ax
+    add rdi, [rsp + 8]
+    call join_send
+    inc dword [pings_answered]
+    pop rsi
+    pop rcx
+    pop rbx
+.ret:
+    ret
+
+; A data frame from the access point. RSI = frame, ECX = length with FCS.
+net_rx:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    movzx eax, byte [rsi + 1]
+    and al, 0x43                    ; from DS only, not protected
+    cmp al, 0x02
+    jne .done
+    test byte [rsi], 0x40           ; null (no data)
+    jnz .done
+    mov edx, 24                     ; header length (QoS data: 26)
+    test byte [rsi], 0x80
+    jz .hdr
+    mov edx, 26
+.hdr:
+    test byte [rsi + 4], 1          ; to us, or broadcast/multicast
+    jnz .addr_ok
+    mov eax, [rsi + 4]
+    cmp eax, [caldata + 2]
+    jne .done
+    mov ax, [rsi + 8]
+    cmp ax, [caldata + 6]
+    jne .done
+.addr_ok:
+    lea rbx, [rsi + 16]             ; source MAC (addr3)
+    sub ecx, 4                      ; FCS
+    sub ecx, edx
+    jb .done
+    add rsi, rdx
+    sub ecx, 8
+    jb .done
+    cmp dword [rsi], 0x0003AAAA     ; LLC/SNAP
+    jne .done
+    mov ax, [rsi + 6]
+    add rsi, 8
+    cmp ax, ET_ARP
+    jne .not_arp
+    call arp_rx
+    jmp .done
+.not_arp:
+    cmp ax, ET_IP
+    jne .done
+    call ip_rx
+.done:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+; Every 100 ms while connected: DHCP, then ARP for the next hop, then ping
+net_tick:
+    mov eax, [ticks]
+    mov al, [dhcp_state]
+    cmp al, DH_BOUND
+    je .bound
+    cmp al, DH_OFFERED
+    jne .not_offered
+    mov byte [dhcp_state], DH_REQUEST
+    mov dword [dhcp_tries], 0
+    jmp .send_request
+.not_offered:
+    mov eax, [ticks]                ; resend every 2 s
+    sub eax, [dhcp_last]
+    cmp eax, 20
+    jb .ret
+    cmp byte [dhcp_state], DH_REQUEST
+    jne .discover
+    inc dword [dhcp_tries]
+    cmp dword [dhcp_tries], 4
+    jb .send_request
+    mov byte [dhcp_state], DH_START
+.discover:
+    mov byte [dhcp_state], DH_DISCOVER
+    inc dword [dhcp_discovers]
+    mov eax, [ticks]
+    mov [dhcp_last], eax
+    mov al, 1
+    jmp send_dhcp
+.send_request:
+    mov eax, [ticks]
+    mov [dhcp_last], eax
+    mov al, 3
+    jmp send_dhcp
+.bound:
+    mov eax, [ping_ip]              ; next hop: on our subnet, or the gateway
+    xor eax, [my_ip]
+    and eax, [my_mask]
+    mov edx, [ping_ip]
+    jz .hop
+    mov edx, [my_router]
+.hop:
+    cmp edx, [arp_ip]
+    je .same_hop
+    mov [arp_ip], edx
+    mov byte [arp_ok], 0
+    mov dword [arp_last], -100
+.same_hop:
+    cmp byte [arp_ok], 0
+    jne .ping
+    mov eax, [ticks]                ; ask every second
+    sub eax, [arp_last]
+    cmp eax, 10
+    jb .ret
+    mov eax, [ticks]
+    mov [arp_last], eax
+    inc dword [arp_asked]
+    mov ax, 0x0100
+    mov edx, [arp_ip]
+    jmp send_arp
+.ping:
+    mov eax, [ticks]                ; one ping a second
+    sub eax, [ping_last]
+    cmp eax, 10
+    jb .ret
+    mov eax, [ticks]
+    mov [ping_last], eax
+    jmp send_ping
+.ret:
+    ret
+
+; "a.b.c.d" for EAX (packet byte order)
+pip:
+    push rax
+    push rcx
+    mov ecx, 4
+.l:
+    push rax
+    movzx eax, al
+    call pdec
+    pop rax
+    shr eax, 8
+    dec ecx
+    jz .done
+    push rax
+    mov rdi, '.'
+    api PUTC
+    pop rax
+    jmp .l
+.done:
+    pop rcx
+    pop rax
+    ret
+
+; Read an IPv4 address from the keyboard -> EAX, CF=1 if cancelled/invalid
+read_ip:
+    push rbx
+    push rcx
+    push rdx
+    lea rsi, [s_n_prompt]
+    call ps
+    xor ebx, ebx                    ; address so far
+    xor ecx, ecx                    ; octets done
+    xor edx, edx                    ; current octet
+    mov byte [ip_digits], 0
+.key:
+    api GETKEY
+    cmp eax, 10
+    je .enter
+    cmp eax, 27
+    je .bad
+    cmp eax, '.'
+    je .dot
+    cmp eax, '0'
+    jb .key
+    cmp eax, '9'
+    ja .key
+    mov rdi, rax
+    api PUTC
+    imul edx, edx, 10
+    sub eax, '0'
+    add edx, eax
+    inc byte [ip_digits]
+    cmp edx, 255
+    ja .bad
+    jmp .key
+.dot:
+    cmp byte [ip_digits], 0
+    je .key
+    cmp ecx, 3
+    jae .key
+    mov rdi, '.'
+    api PUTC
+    call .store
+    inc ecx
+    xor edx, edx
+    mov byte [ip_digits], 0
+    jmp .key
+.enter:
+    cmp ecx, 3
+    jne .bad
+    cmp byte [ip_digits], 0
+    je .bad
+    call .store
+    call pnl
+    mov eax, ebx
+    clc
+    jmp .ret
+.bad:
+    call pnl
+    stc
+.ret:
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+.store:                         ; octet EDX at position ECX
+    push rcx
+    shl ecx, 3
+    shl edx, cl
+    or ebx, edx
+    pop rcx
+    ret
 
 probe_allowed_any:              ; CF=1 if transmitting is switched off
     cmp byte [probing], 0
@@ -4594,7 +5524,8 @@ selftest:
     call ps
     xor r12d, r12d
 .st_fr:
-    movzx eax, byte [rbx + TX_FRAME_OFF + r12]
+    mov rax, [last_frame]
+    movzx eax, byte [rax + r12]
     mov ecx, 2
     call phex
     inc r12d
@@ -4660,14 +5591,141 @@ selftest:
     movzx eax, word [kick_reason]
     call pdec
     call pnl
+    ; ---- network: our packets against independently built ones ----
+    mov byte [join_state], JS_UP
+    mov byte [got_kick], 0
+    mov dword [tx_seq], 0x10
+    mov word [ip_id], 0
+    mov dword [dhcp_xid], 0x78563412
+    mov word [ping_id], 0xEFBE
+    mov word [ping_seq], 0
+    mov qword [tsc_per_ms], 1000
+    mov dword [ticks], 1000
+    mov dword [ping_last], -100
+    mov dword [my_ip], 0
+    mov byte [dhcp_state], DH_DISCOVER
+    xor r13d, r13d                  ; expected packet number
+    mov al, 1
+    call send_dhcp
+    call st_cmp
+    lea r12, [st_rx_offer]
+    call handle_frame
+    call net_tick                   ; offered -> request
+    call st_cmp
+    lea r12, [st_rx_ack]
+    call handle_frame
+    call net_tick                   ; bound -> ARP for the gateway
+    call st_cmp
+    lea r12, [st_rx_arp_gw]
+    call handle_frame
+    call net_tick                   ; -> ping
+    call st_cmp
+    lea r12, [st_rx_echo]
+    call handle_frame
+    lea r12, [st_rx_arp_ask]        ; -> our ARP reply
+    call handle_frame
+    call st_cmp
+    lea r12, [st_rx_ping_us]        ; -> our echo reply
+    call handle_frame
+    call st_cmp
+    lea rsi, [st_net]
+    call ps
+    mov eax, [my_ip]
+    call pip
+    mov rdi, ' '
+    api PUTC
+    mov eax, [my_mask]
+    call pip
+    mov rdi, ' '
+    api PUTC
+    mov eax, [my_router]
+    call pip
+    mov rdi, ' '
+    api PUTC
+    mov eax, [my_dns]
+    call pip
+    mov rdi, ' '
+    api PUTC
+    mov eax, [my_lease]
+    call pdec
+    lea rsi, [st_net2]
+    call ps
+    movzx eax, byte [arp_ok]
+    call pdec
+    mov rdi, ' '
+    api PUTC
+    lea rax, [arp_mac]
+    mov eax, [rax]
+    mov ecx, 8
+    call phex
+    lea rsi, [st_net3]
+    call ps
+    mov eax, [ping_got]
+    call pdec
+    mov rdi, '/'
+    api PUTC
+    movzx eax, byte [ping_ttl]
+    call pdec
+    call pnl
     xor eax, eax
     ret
 
-st_dump:                        ; R13D bytes of the frame buffer, in hex
-    mov rbx, [tx_base]
+; Compare the last frame sent with expected packet R13D, print the result
+st_cmp:
+    lea rsi, [st_cmp_s]
+    call ps
+    mov eax, r13d
+    call pdec
+    mov rdi, ':'
+    api PUTC
+    lea rax, [st_exp_list]
+    mov rsi, [rax + r13 * 8]
+    lea rax, [$$]
+    add rsi, rax
+    inc r13d
+    mov ecx, [rsi]                  ; expected length
+    add rsi, 4
+    cmp ecx, [last_len]
+    jne .len
+    mov rdi, [last_frame]
+    xor edx, edx
+.l:
+    cmp edx, ecx
+    jae .ok
+    mov al, [rsi + rdx]
+    cmp al, [rdi + rdx]
+    jne .diff
+    inc edx
+    jmp .l
+.ok:
+    lea rsi, [st_ok]
+    jmp ps
+.len:
+    lea rsi, [st_badlen]
+    call ps
+    mov eax, [last_len]
+    jmp pdec
+.diff:
+    push rdx
+    lea rsi, [st_diff]
+    call ps
+    pop rax
+    jmp pdec
+
+st_cmp_s    db ' #', 0
+st_ok       db 'OK', 0
+st_badlen   db 'LENGTH ', 0
+st_diff     db 'DIFF@', 0
+st_net      db 10, '  ip/mask/gw/dns/lease: ', 0
+st_net2     db '  arp ', 0
+st_net3     db '  ping got/ttl ', 0
+%include "net_selftest.inc"
+
+st_dump:                        ; R13D bytes of the last frame sent, in hex
+    mov rbx, [last_frame]
     xor r12d, r12d
 .l:
-    movzx eax, byte [rbx + TX_FRAME_OFF + r12]
+    movzx eax, byte [rbx + r12]
     mov ecx, 2
     call phex
     inc r12d
@@ -4990,7 +6048,7 @@ p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 s_0x        db '0x', 0
-s_title     db 'AR9462 wireless adapter - stage 5: scan and join open networks (v9)', 0
+s_title     db 'AR9462 wireless adapter - stage 6: join, DHCP and ping (v10)', 0
 s_no_card   db '  No AR9462 (PCI ID 168C:0034) found.', 0
 s_found     db '  Found the card at PCI ', 0
 s_ids       db ' [168C:0034]', 0
@@ -5134,8 +6192,28 @@ s_j_time    db '  Connected for ', 0
 s_j_beacons db ' s; from the access point: beacons ', 0
 s_j_data    db ', data frames ', 0
 s_j_nulls   db '  Keep-alive frames sent ', 0
-s_j_nulls_ok db ', frames acknowledged by the access point ', 0
-s_j_quit    db '  Press q to disconnect.', 10, 0
+s_j_nulls_ok db '; frames acknowledged by the access point ', 0
+s_j_quit    db '  Press p to ping another address, q to disconnect.', 10, 0
+s_n_dhcp    db '  DHCP: asking for an address (requests ', 0
+s_n_offered db '), offered ', 0
+s_n_ip      db '  IP address ', 0
+s_n_mask    db ', mask ', 0
+s_n_gw      db ', gateway ', 0
+s_n_dns     db ', DNS ', 0
+s_n_lease   db ', lease ', 0
+s_n_secs    db ' s', 0
+s_n_ping    db '  Ping ', 0
+s_n_arping  db ': finding the hardware address of ', 0
+s_n_arp_asked db ' (ARP requests ', 0
+s_n_sent    db ': sent ', 0
+s_n_got     db ', replies ', 0
+s_n_last    db ', last ', 0
+s_n_ms_ttl  db ' ms, TTL ', 0
+s_n_answered db '  Pings to us answered ', 0
+s_n_arp_ans db ', ARP requests for us answered ', 0
+s_n_prompt  db '  Address to ping (Enter = go, Esc = cancel): ', 0
+bcast_mac   db 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF
+ping_data   db 'abcdefghijklmnopqrstuvwabcdefghi'
 s_st_1      db ' (unspecified failure)', 0
 s_st_13     db ' (authentication method not supported)', 0
 s_st_17     db ' (access point is full)', 0
@@ -5275,6 +6353,7 @@ is5g        db 0
 sec_flags   db 0
 sec_code    db 0
 probing     db 0
+pci_owned   db 0
 reply_flag  db 0
 join_state  db 0
 got_auth    db 0
@@ -5289,6 +6368,55 @@ assoc_status dw 0
 assoc_id    dw 0
 kick_reason dw 0
 join_bssid  times 8 db 0
+tx_slot     db 0
+key_hit     db 0
+dhcp_state  db 0
+arp_ok      db 0
+rx_ttl      db 0
+ping_ttl    db 0
+ip_digits   db 0
+align 8
+last_frame  dq 0
+last_len    dd 0
+align 8
+tsc_per_ms  dq 0
+ping_tsc    dq 0
+ticks       dd 0
+ip_id       dw 0
+ping_id     dw 0
+ping_seq    dw 0
+align 4
+dhcp_xid    dd 0
+dhcp_last   dd 0
+dhcp_tries  dd 0
+dhcp_discovers dd 0
+dhcp_naks   dd 0
+dhcp_server dd 0
+offer_ip    dd 0
+rx_server   dd 0
+rx_mask     dd 0
+rx_router   dd 0
+rx_dns      dd 0
+rx_lease    dd 0
+rx_src      dd 0
+my_ip       dd 0
+my_mask     dd 0
+my_router   dd 0
+my_dns      dd 0
+my_lease    dd 0
+arp_ip      dd 0
+arp_last    dd 0
+arp_asked   dd 0
+arp_answered dd 0
+arp_mac     times 8 db 0
+arp_peer    times 8 db 0
+ping_ip     dd 0
+ping_last   dd 0
+ping_sent   dd 0
+ping_got    dd 0
+ping_rtt    dd 0
+reply_ip    dd 0
+pings_answered dd 0
 ap_beacons  dd 0
 ap_data     dd 0
 up_secs     dd 0
