@@ -1,16 +1,17 @@
 ; =============================================================================
-;  hwinfo.asm - show the computer's hardware: CPU, PCI devices and ACPI tables
+;  hwinfo.asm - show the computer's hardware: CPU, system details (SMBIOS),
+;  PCI devices and ACPI tables
 ;
 ;      run hwinfo.bin            everything
-;      run hwinfo.bin pci        only one section (cpu, pci or acpi)
+;      run hwinfo.bin pci        only one section (cpu, smbios, pci or acpi)
 ;
 ;  Device names come from pci.ids, the PCI ID database (https://pci-ids.ucw.cz),
 ;  read from the current folder, the root of the drive or /programs. Without
 ;  it the numeric IDs are shown.
 ;
 ;  Everything here only reads hardware: PCI configuration space through the
-;  standard ports 0xCF8/0xCFC, the CPUID instruction, and the ACPI tables the
-;  firmware left in memory.
+;  standard ports 0xCF8/0xCFC, the CPUID instruction, and the ACPI and SMBIOS
+;  tables the firmware left in memory.
 ; =============================================================================
 %include "asmos.inc"
 
@@ -22,7 +23,7 @@ LINE_MAX equ 400
     sub edx, 2
     mov [page_rows], edx
 
-    mov byte [want], 7          ; cpu | pci | acpi
+    mov byte [want], 15         ; cpu | pci | acpi | smbios
     mov rsi, [args]
     cmp byte [rsi], 0
     je .go
@@ -38,6 +39,10 @@ LINE_MAX equ 400
     call arg_is
     mov byte [want], 4
     je .go
+    lea rdi, [w_smbios]
+    call arg_is
+    mov byte [want], 8
+    je .go
     lea rdi, [s_usage]
     api PUTS
     mov eax, 1
@@ -47,6 +52,10 @@ LINE_MAX equ 400
     jz .no_cpu
     call cpu_section
 .no_cpu:
+    test byte [want], 8
+    jz .no_smbios
+    call smbios_section
+.no_smbios:
     test byte [want], 2
     jz .no_pci
     call pci_section
@@ -1583,13 +1592,596 @@ show_hpet:                      ; RDX = HPET
     ret
 
 ; =============================================================================
+;  SMBIOS: computer, motherboard, BIOS, processors and memory modules
+;
+;  The firmware publishes a table of structures. Each has a type, a length
+;  and a handle, followed by its text strings (each zero-terminated, the
+;  list ended by an extra zero); fields refer to strings by number.
+; =============================================================================
+smbios_section:
+    lea rsi, [s_t_smbios]
+    call title
+    api SYSTEM_TABLE
+    mov rcx, [rax + 104]
+    mov rbx, [rax + 112]
+    lea rsi, [smbios3_guid]     ; prefer the 64-bit SMBIOS 3 entry point
+    call find_config
+    jnc .v3
+    lea rsi, [smbios_guid]
+    call find_config
+    jnc .v2
+    lea rsi, [s_no_smbios]
+    call out_s
+    call emit
+    jmp emit
+.v3:
+    cmp dword [rax], '_SM3'
+    jne .bad
+    movzx ecx, byte [rax + 7]
+    mov [smb_major], cl
+    movzx ecx, byte [rax + 8]
+    mov [smb_minor], cl
+    mov rdx, [rax + 16]         ; table address
+    mov ecx, [rax + 12]         ; maximum table size
+    jmp .have
+.v2:
+    cmp dword [rax], '_SM_'
+    jne .bad
+    movzx ecx, byte [rax + 6]
+    mov [smb_major], cl
+    movzx ecx, byte [rax + 7]
+    mov [smb_minor], cl
+    mov edx, [rax + 24]
+    movzx ecx, word [rax + 22]
+.have:
+    test rdx, rdx
+    jz .bad
+    mov [smb_base], rdx
+    add rcx, rdx
+    mov [smb_end], rcx
+    lea rsi, [s_smb_version]
+    call out_s
+    movzx eax, byte [smb_major]
+    call out_dec
+    mov al, '.'
+    call out_c
+    movzx eax, byte [smb_minor]
+    call out_dec
+    lea rsi, [s_smb_at]
+    call out_s
+    mov rax, [smb_base]
+    call out_addr
+    call emit
+    lea rsi, [smb_order]        ; one pass over the table per type, in order
+.pass:
+    movzx eax, byte [rsi]
+    cmp eax, 0xFF
+    je .passes_done
+    call smb_pass
+    inc rsi
+    jmp .pass
+.passes_done:
+    jmp emit
+.bad:
+    lea rsi, [s_bad_smbios]
+    call out_s
+    call emit
+    jmp emit
+
+; EAX = structure type: call its printer for every structure of that type
+smb_pass:
+    push rax
+    push rbx
+    push rcx
+    push rsi
+    mov [smb_type], al
+    cmp eax, 17                 ; memory modules: count them as we go
+    jne .start
+    mov qword [mem_total], 0
+    mov dword [mem_used], 0
+    mov dword [mem_slots], 0
+.start:
+    mov rbx, [smb_base]
+.l:
+    lea rax, [rbx + 4]
+    cmp rax, [smb_end]
+    ja .done
+    movzx ecx, byte [rbx + 1]   ; formatted length
+    cmp ecx, 4
+    jb .done
+    cmp byte [rbx], 127         ; end-of-table structure
+    je .done
+    mov al, [rbx]
+    cmp al, [smb_type]
+    jne .next
+    push rcx
+    call smb_print
+    pop rcx
+.next:
+    lea rsi, [rbx + rcx]        ; skip the strings: up to a double zero
+.z:
+    cmp rsi, [smb_end]
+    jae .done
+    cmp word [rsi], 0
+    je .found
+    inc rsi
+    jmp .z
+.found:
+    lea rbx, [rsi + 2]
+    jmp .l
+.done:
+    cmp byte [smb_type], 17
+    jne .ret
+    cmp dword [mem_slots], 0
+    je .ret
+    lea rsi, [s_installed]      ; memory summary after the module list
+    call out_s
+    mov rax, [mem_total]
+    call out_mb
+    lea rsi, [s_in]
+    call out_s
+    mov eax, [mem_used]
+    call out_dec
+    lea rsi, [s_of]
+    call out_s
+    mov eax, [mem_slots]
+    call out_dec
+    lea rsi, [s_slots_used]
+    call out_s
+    call emit
+.ret:
+    pop rsi
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+smb_print:                      ; RBX = structure
+    movzx eax, byte [rbx]
+    cmp eax, 0
+    je smb_bios
+    cmp eax, 1
+    je smb_system
+    cmp eax, 2
+    je smb_board
+    cmp eax, 3
+    je smb_chassis
+    cmp eax, 4
+    je smb_cpu
+    cmp eax, 16
+    je smb_memarray
+    cmp eax, 17
+    je smb_memdev
+    ret
+
+; ECX = offset of a string number in structure RBX -> RSI = string, or 0
+smb_string:
+    push rax
+    push rdx
+    xor esi, esi
+    movzx edx, byte [rbx + 1]
+    cmp ecx, edx                ; field not present in this version
+    jae .ret
+    movzx eax, byte [rbx + rcx]
+    test eax, eax
+    jz .ret                     ; string 0 = none
+    lea rsi, [rbx + rdx]
+.walk:
+    dec eax
+    jz .check
+.skip:
+    cmp rsi, [smb_end]
+    jae .none
+    cmp byte [rsi], 0
+    je .next
+    inc rsi
+    jmp .skip
+.next:
+    inc rsi
+    cmp byte [rsi], 0           ; end of the string list
+    je .none
+    jmp .walk
+.check:
+    cmp byte [rsi], 0
+    jne .ret
+.none:
+    xor esi, esi
+.ret:
+    pop rdx
+    pop rax
+    ret
+
+; ECX = offset of a string number: print the string (trailing spaces
+; dropped). CF=1 if there is none.
+smb_field:
+    push rsi
+    push rcx
+    call smb_string
+    test rsi, rsi
+    jz .none
+    xor ecx, ecx
+.len:
+    cmp byte [rsi + rcx], 0
+    je .print
+    inc ecx
+    jmp .len
+.print:
+    call out_chars
+    pop rcx
+    pop rsi
+    clc
+    ret
+.none:
+    pop rcx
+    pop rsi
+    stc
+    ret
+
+; Like smb_field, but with a leading separator (RSI = text) if present
+smb_field_sep:
+    push rsi
+    push rcx
+    call smb_string
+    test rsi, rsi
+    pop rcx
+    pop rsi
+    jz .none
+    call out_s
+    jmp smb_field
+.none:
+    stc
+    ret
+
+smb_label:                      ; RSI = "  Label       "
+    call out_s
+    ret
+
+smb_system:                     ; type 1
+    lea rsi, [s_l_computer]
+    call smb_label
+    mov ecx, 4                  ; manufacturer, product
+    call smb_field
+    lea rsi, [s_space]
+    mov ecx, 5
+    call smb_field_sep
+    lea rsi, [s_version_sep]
+    mov ecx, 6
+    call smb_field_sep
+    call emit
+    mov ecx, 0x1A               ; family (SMBIOS 2.4+)
+    call smb_string
+    test rsi, rsi
+    jz .serial
+    lea rsi, [s_l_family]
+    call smb_label
+    mov ecx, 0x1A
+    call smb_field
+    lea rsi, [s_sku]
+    mov ecx, 0x19
+    call smb_field_sep
+    call emit
+.serial:
+    mov ecx, 7
+    call smb_string
+    test rsi, rsi
+    jz .done
+    lea rsi, [s_l_serial]
+    call smb_label
+    mov ecx, 7
+    call smb_field
+    call emit
+.done:
+    ret
+
+smb_board:                      ; type 2
+    lea rsi, [s_l_board]
+    call smb_label
+    mov ecx, 4
+    call smb_field
+    lea rsi, [s_space]
+    mov ecx, 5
+    call smb_field_sep
+    lea rsi, [s_version_sep]
+    mov ecx, 6
+    call smb_field_sep
+    call emit
+    ret
+
+smb_chassis:                    ; type 3
+    lea rsi, [s_l_chassis]
+    call smb_label
+    movzx eax, byte [rbx + 5]
+    and eax, 0x7F
+    lea rsi, [chassis_names]
+    call lookup_name
+    jnc .named
+    lea rsi, [s_type]
+    call out_s
+    call out_dec
+    jmp .maker
+.named:
+    call out_s
+.maker:
+    lea rsi, [s_by]
+    mov ecx, 4
+    call smb_field_sep
+    call emit
+    ret
+
+smb_bios:                       ; type 0
+    lea rsi, [s_l_bios]
+    call smb_label
+    mov ecx, 4                  ; vendor, version
+    call smb_field
+    lea rsi, [s_space]
+    mov ecx, 5
+    call smb_field_sep
+    lea rsi, [s_dated]
+    mov ecx, 8
+    call smb_field_sep
+    cmp byte [rbx + 1], 0x16    ; BIOS release major/minor (2.4+)
+    jb .done
+    cmp byte [rbx + 0x14], 0xFF
+    je .done
+    lea rsi, [s_bios_rel]
+    call out_s
+    movzx eax, byte [rbx + 0x14]
+    call out_dec
+    mov al, '.'
+    call out_c
+    movzx eax, byte [rbx + 0x15]
+    call out_dec
+    mov al, ')'
+    call out_c
+.done:
+    call emit
+    ret
+
+smb_cpu:                        ; type 4
+    lea rsi, [s_l_cpu]
+    call smb_label
+    mov ecx, 4                  ; socket name
+    call smb_field
+    jc .no_socket
+    lea rsi, [s_colon]
+    call out_s
+.no_socket:
+    test byte [rbx + 0x18], 0x40 ; socket populated?
+    jnz .populated
+    lea rsi, [s_empty_socket]
+    call out_s
+    jmp emit
+.populated:
+    mov ecx, 0x10               ; version: usually the model name
+    call smb_field
+    jnc .speeds
+    mov ecx, 7                  ; else the manufacturer
+    call smb_field
+.speeds:
+    cmp byte [rbx + 1], 0x26    ; cores / threads (2.5+)
+    jb .mhz
+    movzx eax, byte [rbx + 0x23]
+    test eax, eax
+    jz .mhz
+    lea rsi, [s_comma]
+    call out_s
+    call out_dec
+    lea rsi, [s_cores]
+    call out_s
+    movzx eax, byte [rbx + 0x25]
+    test eax, eax
+    jz .mhz
+    lea rsi, [s_slash]
+    call out_s
+    call out_dec
+    lea rsi, [s_threads2]
+    call out_s
+.mhz:
+    movzx eax, word [rbx + 0x14] ; maximum speed
+    test eax, eax
+    jz .done
+    lea rsi, [s_comma]
+    call out_s
+    call out_dec
+    lea rsi, [s_mhz_max]
+    call out_s
+.done:
+    jmp emit
+
+smb_memarray:                   ; type 16: the board's memory capacity
+    cmp byte [rbx + 5], 3       ; "use" = system memory (not cache, flash...)
+    jne .done
+    lea rsi, [s_l_memory]
+    call smb_label
+    mov eax, [rbx + 7]          ; maximum capacity in KB
+    cmp eax, 0x80000000
+    jne .kb
+    cmp byte [rbx + 1], 0x17
+    jb .unknown
+    mov rax, [rbx + 0x0F]       ; extended maximum, bytes
+    shr rax, 20
+    jmp .print
+.kb:
+    shr rax, 10                 ; -> MB
+.print:
+    lea rsi, [s_up_to]
+    call out_s
+    call out_mb
+    lea rsi, [s_in]
+    call out_s
+    movzx eax, word [rbx + 0x0D]
+    call out_dec
+    lea rsi, [s_slots]
+    cmp eax, 1
+    jne .plural
+    lea rsi, [s_slot1]
+.plural:
+    call out_s
+    jmp emit
+.unknown:
+    lea rsi, [s_unknown_max]
+    call out_s
+    jmp emit
+.done:
+    ret
+
+smb_memdev:                     ; type 17: one memory slot
+    inc dword [mem_slots]
+    lea rsi, [s_l_slot]
+    call out_s
+    mov ecx, 0x10               ; device locator ("DIMM A")
+    call smb_field
+    jnc .bank
+    lea rsi, [s_slot]
+    call out_s
+    mov eax, [mem_slots]
+    call out_dec
+.bank:
+    lea rsi, [s_paren_open]     ; bank locator ("BANK 0")
+    mov ecx, 0x11
+    call smb_field_sep
+    jc .colon
+    mov al, ')'
+    call out_c
+.colon:
+    lea rsi, [s_colon]
+    call out_s
+    movzx eax, word [rbx + 0x0C] ; size
+    test eax, eax
+    jz .empty
+    cmp eax, 0xFFFF
+    je .unknown_size
+    cmp eax, 0x7FFF
+    jne .size16
+    mov eax, [rbx + 0x1C]       ; extended size, MB
+    jmp .mb
+.size16:
+    test eax, 0x8000            ; bit 15: size in KB
+    jz .mb
+    and eax, 0x7FFF
+    shr eax, 10
+.mb:
+    add [mem_total], rax
+    inc dword [mem_used]
+    call out_mb
+    jmp .type
+.unknown_size:
+    lea rsi, [s_unknown_size]
+    call out_s
+.type:
+    movzx eax, byte [rbx + 0x12] ; memory type
+    lea rsi, [memtype_names]
+    call lookup_name
+    jc .form
+    mov al, ' '
+    call out_c
+    call out_s
+.form:
+    movzx eax, byte [rbx + 0x0E] ; form factor
+    lea rsi, [form_names]
+    call lookup_name
+    jc .speed
+    mov al, ' '
+    call out_c
+    call out_s
+.speed:
+    cmp byte [rbx + 1], 0x17
+    jb .maker
+    movzx eax, word [rbx + 0x15]
+    test eax, eax
+    jz .maker
+    lea rsi, [s_comma]
+    call out_s
+    call out_dec
+    lea rsi, [s_mts]
+    call out_s
+    cmp byte [rbx + 1], 0x22    ; configured (actual) speed, if different
+    jb .maker
+    movzx ecx, word [rbx + 0x20]
+    test ecx, ecx
+    jz .maker
+    cmp ecx, eax
+    je .maker
+    lea rsi, [s_running]
+    call out_s
+    mov eax, ecx
+    call out_dec
+    mov al, ')'
+    call out_c
+.maker:
+    lea rsi, [s_comma]
+    mov ecx, 0x17               ; manufacturer, part number
+    call smb_field_sep
+    lea rsi, [s_space]
+    mov ecx, 0x1A
+    call smb_field_sep
+    jmp emit
+.empty:
+    lea rsi, [s_empty]
+    call out_s
+    jmp emit
+
+; RAX = megabytes -> "N GB" when a whole number of GB, else "N MB"
+out_mb:
+    push rax
+    push rdx
+    push rsi
+    test rax, rax
+    jz .mb
+    test eax, 1023
+    jnz .mb
+    shr rax, 10
+    call out_dec
+    lea rsi, [s_gb]
+    jmp .unit
+.mb:
+    call out_dec
+    lea rsi, [s_mb]
+.unit:
+    call out_s
+    pop rsi
+    pop rdx
+    pop rax
+    ret
+
+; EAX = code, RSI = table of (code byte, zero-terminated name), ending with
+; 0xFF -> RSI = name. CF if not listed.
+lookup_name:
+    push rdx
+    mov edx, eax
+.l:
+    cmp byte [rsi], 0xFF
+    je .nf
+    cmp [rsi], dl
+    je .found
+    inc rsi
+.skip:
+    cmp byte [rsi], 0
+    je .end
+    inc rsi
+    jmp .skip
+.end:
+    inc rsi
+    jmp .l
+.found:
+    inc rsi
+    pop rdx
+    clc
+    ret
+.nf:
+    pop rdx
+    stc
+    ret
+
+; =============================================================================
 ;  Data
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 w_cpu       db 'cpu', 0
 w_pci       db 'pci', 0
 w_acpi      db 'acpi', 0
-s_usage     db 'Usage: run hwinfo.bin [cpu | pci | acpi]', 10, 0
+w_smbios    db 'smbios', 0
+s_usage     db 'Usage: run hwinfo.bin [cpu | smbios | pci | acpi]', 10, 0
 s_more      db '-- more: press a key (q to quit) --', 0
 s_t_cpu     db 'CPU', 0
 s_t_pci     db 'PCI devices', 0
@@ -1676,6 +2268,77 @@ s_buses     db ', buses ', 0
 s_hpet      db '  HPET - high precision event timer at ', 0
 s_dsdt_note db '  (The DSDT holds the device tree as AML bytecode; it is listed, not decoded.)', 0
 
+s_t_smbios  db 'System (SMBIOS)', 0
+s_no_smbios db '  No SMBIOS table found.', 0
+s_bad_smbios db '  The SMBIOS table looks damaged.', 0
+s_smb_version db '  SMBIOS ', 0
+s_smb_at    db ', table at ', 0
+s_l_computer db '  Computer     ', 0
+s_l_family  db '  Family       ', 0
+s_l_serial  db '  Serial       ', 0
+s_l_board   db '  Motherboard  ', 0
+s_l_chassis db '  Case         ', 0
+s_l_bios    db '  BIOS         ', 0
+s_l_cpu     db '  Processor    ', 0
+s_l_memory  db '  Memory       ', 0
+s_l_slot    db '    ', 0
+s_space     db ' ', 0
+s_version_sep db ', version ', 0
+s_sku       db ', SKU ', 0
+s_type      db 'type ', 0
+s_by        db ', made by ', 0
+s_dated     db ', dated ', 0
+s_bios_rel  db ' (release ', 0
+s_colon     db ': ', 0
+s_empty_socket db 'empty socket', 0
+s_cores     db ' cores', 0
+s_slash     db ' / ', 0
+s_threads2  db ' threads', 0
+s_mhz_max   db ' MHz max', 0
+s_up_to     db 'up to ', 0
+s_in        db ' in ', 0
+s_slots     db ' slots', 0
+s_slot1     db ' slot', 0
+s_unknown_max db 'maximum unknown', 0
+s_slot      db 'Slot ', 0
+s_paren_open db ' (', 0
+s_unknown_size db 'unknown size', 0
+s_mts       db ' MT/s', 0
+s_running   db ' (running at ', 0
+s_empty     db 'empty', 0
+s_installed db '    Installed: ', 0
+s_of        db ' of ', 0
+s_slots_used db ' slots used', 0
+s_gb        db ' GB', 0
+s_mb        db ' MB', 0
+smb_order   db 1, 2, 3, 0, 4, 16, 17, 0xFF
+chassis_names:                  ; SMBIOS chassis types
+    db 1, 'Other', 0, 2, 'Unknown', 0, 3, 'Desktop', 0
+    db 4, 'Low-profile desktop', 0, 5, 'Pizza box', 0, 6, 'Mini tower', 0
+    db 7, 'Tower', 0, 8, 'Portable', 0, 9, 'Laptop', 0, 10, 'Notebook', 0
+    db 11, 'Handheld', 0, 12, 'Docking station', 0, 13, 'All-in-one', 0
+    db 14, 'Sub-notebook', 0, 15, 'Space-saving', 0, 16, 'Lunch box', 0
+    db 17, 'Server', 0, 23, 'Rack mount', 0, 24, 'Sealed-case PC', 0
+    db 30, 'Tablet', 0, 31, 'Convertible', 0, 32, 'Detachable', 0
+    db 33, 'IoT gateway', 0, 34, 'Embedded PC', 0, 35, 'Mini PC', 0
+    db 36, 'Stick PC', 0, 0xFF
+memtype_names:                  ; SMBIOS memory types
+    db 0x07, 'RAM', 0, 0x0F, 'SDRAM', 0, 0x12, 'DDR', 0, 0x13, 'DDR2', 0
+    db 0x18, 'DDR3', 0, 0x1A, 'DDR4', 0, 0x1B, 'LPDDR', 0, 0x1C, 'LPDDR2', 0
+    db 0x1D, 'LPDDR3', 0, 0x1E, 'LPDDR4', 0, 0x20, 'HBM', 0, 0x21, 'HBM2', 0
+    db 0x22, 'DDR5', 0, 0x23, 'LPDDR5', 0, 0x24, 'HBM3', 0, 0xFF
+form_names:                     ; SMBIOS memory form factors
+    db 0x09, 'DIMM', 0, 0x0B, 'soldered', 0, 0x0D, 'SO-DIMM', 0
+    db 0x0F, 'FB-DIMM', 0, 0x10, 'die', 0, 0xFF
+smbios3_guid:                   ; F2FD1544-9794-4A2C-992E-E5BBCF20E394
+    dd 0xF2FD1544
+    dw 0x9794, 0x4A2C
+    db 0x99, 0x2E, 0xE5, 0xBB, 0xCF, 0x20, 0xE3, 0x94
+smbios_guid:                    ; EB9D2D31-2D88-11D3-9A16-0090273FC14D
+    dd 0xEB9D2D31
+    dw 0x2D88, 0x11D3
+    db 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+
 acpi20_guid:                    ; 8868E871-E4F1-11D3-BC22-0080C73C8881
     dd 0x8868E871
     dw 0xE4F1, 0x11D3
@@ -1685,6 +2348,15 @@ acpi10_guid:                    ; EB9D2D30-2D88-11D3-9A16-0090273FC14D
     dw 0x2D88, 0x11D3
     db 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
 
+align 8
+smb_base    dq 0
+smb_end     dq 0
+mem_total   dq 0
+mem_used    dd 0
+mem_slots   dd 0
+smb_major   db 0
+smb_minor   db 0
+smb_type    db 0
 align 8
 args        dq 0
 ids         dq 0

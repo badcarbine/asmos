@@ -7,7 +7,7 @@ With --disk, those disk images are attached as USB sticks (the first one is
 booted, so it must hold EFI/BOOT/BOOTX64.EFI) and EFI_FILE is ignored.
 needs: qemu-system-x86_64 and OVMF
 """
-import subprocess, socket, time, sys, os, shutil, tempfile
+import subprocess, socket, time, sys, os, shutil, tempfile, shlex
 efi, out = sys.argv[1], sys.argv[2]
 disks = [a[7:] for a in sys.argv[3:] if a.startswith("--disk=")]
 serial = [a[9:] for a in sys.argv[3:] if a.startswith("--serial=")]
@@ -27,7 +27,7 @@ else:
 vars_ = os.path.join(tmp, "vars.fd")
 shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_)
 sock = os.path.join(tmp, "mon.sock")
-extra = os.environ.get("QEMU_ARGS", "").split()   # e.g. QEMU_ARGS="-machine q35"
+extra = shlex.split(os.environ.get("QEMU_ARGS", ""))   # e.g. QEMU_ARGS="-machine q35"
 p = subprocess.Popen(["qemu-system-x86_64", "-m", "256", *extra,
     "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
     "-drive", f"if=pflash,format=raw,file={vars_}",

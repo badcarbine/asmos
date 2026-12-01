@@ -108,11 +108,16 @@ zero on purpose) and `hwinfo` (below).
 
 ![hwinfo](screenshots/uefi-hwinfo.png)
 
-`run hwinfo.bin` (or `run hwinfo.bin cpu`, `pci` or `acpi` for one section)
-shows:
+`run hwinfo.bin` (or `run hwinfo.bin cpu`, `smbios`, `pci` or `acpi` for one
+section) shows:
 
 - **CPU**: model name, vendor, family/model/stepping, logical processors and
   common features, from the `cpuid` instruction.
+- **System (SMBIOS)**: computer maker, model, family and serial number,
+  motherboard, case type, BIOS vendor/version/date, processor sockets (model,
+  cores, threads, speed), and every memory slot - size, DDR type, form
+  factor, speed, maker and part number - with the total installed and the
+  board's maximum.
 - **PCI devices**: every function on every bus, read through the standard
   configuration ports `0xCF8`/`0xCFC`: bus address, class, vendor, device and
   subsystem names, revision, memory ranges, I/O ports, IRQ, and the buses
