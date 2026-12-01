@@ -268,3 +268,8 @@ AR_PHY_TPC_19_B1_ALPHA_THERM_S               equ 0x00000000
 AR_PHY_TPC_18                                equ 0x0000A43C
 AR_PHY_TPC_18_THERM_CAL_VALUE                equ 0x000000FF
 AR_PHY_TPC_18_THERM_CAL_VALUE_S              equ 0x00000000
+AR_TIME_OUT                                  equ 0x00008014
+AR_TIME_OUT_ACK                              equ 0x00003FFF
+AR_TIME_OUT_ACK_S                            equ 0x00000000
+AR_TIME_OUT_CTS                              equ 0x3FFF0000
+AR_TIME_OUT_CTS_S                            equ 0x00000010

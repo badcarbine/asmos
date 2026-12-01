@@ -1,13 +1,16 @@
 ; =============================================================================
 ;  wifi.asm - Qualcomm Atheros AR9462 wireless adapter driver for AsmOS
 ;
-;  Stage 4: network scanner that also transmits probe requests.
+;  Stage 5: network scanner with probe requests, joins open networks.
 ;      run wifi.bin          live scan of every 2.4 and 5 GHz channel the
 ;                            card supports, strongest networks first;
 ;                            press q to stop and page through the full list
 ;      run wifi.bin passive  the same without transmitting anything
 ;      run wifi.bin test     receive/transmit test (channels 1, 6, 11
 ;                            with frame counts and diagnostics)
+;      run wifi.bin join NAME  join an open network (stage 5): find it,
+;                            authenticate, associate, keep the connection
+;                            alive until q (then deauthenticate)
 ;  Finds and wakes the card, rebuilds its calibration data, then for each
 ;  channel runs the ath9k chip reset (register tables, board values, channel,
 ;  calibration, noise floor) and listens using the card's DMA, collecting
@@ -252,6 +255,12 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
 
     ; ---- 5. scan (default) or the detailed receive test ----
     mov dword [net_count], 0
+    mov rsi, [args]
+    lea rdi, [w_join]
+    call arg_is
+    jne .not_join
+    jmp cmd_join
+.not_join:
     mov rsi, [args]
     lea rdi, [w_test]
     call arg_is
@@ -2063,6 +2072,7 @@ handle_frame:
     mov ecx, [r12 + 8]          ; status2: data length (includes the FCS)
     and ecx, 0xFFF
     lea rsi, [r12 + RXS_LEN]    ; the 802.11 frame
+    call join_frame             ; (replies from the network being joined)
     cmp ecx, 24 + 12 + 4
     jb .ret
     mov al, [rsi]               ; frame control: management, beacon or
@@ -3439,7 +3449,18 @@ tx_init:
     call wr
     mov eax, ecx
     mov edx, AR_D_GBL_IFS_SLOT
-    jmp wr
+    call wr
+    mov eax, 64 * 44            ; ACK timeout 64 us (2.4 GHz) / 25 us,
+    mov ecx, 48 * 44            ; CTS timeout 48 us / 25 us (ath9k values)
+    cmp byte [is5g], 0
+    je .timeouts
+    mov eax, 25 * 44
+    mov ecx, 25 * 44
+.timeouts:
+    RMWF AR_TIME_OUT, AR_TIME_OUT_ACK, eax
+    mov eax, ecx
+    RMWF AR_TIME_OUT, AR_TIME_OUT_CTS, eax
+    ret
 
 ; ath9k_hw_reset_txstatus_ring (from set_dma)
 tx_ring_reset:
@@ -3519,6 +3540,22 @@ send_probe:
     rep movsb
     pop rcx
     lea r8d, [ecx + 26]             ; frame length without the FCS
+    mov r9d, 1                      ; broadcast: no ACK
+    call tx_frame
+    inc dword [probes_sent]
+    pop rdi
+    pop rsi
+    pop rbx
+.ret:
+    ret
+
+; Transmit the frame at tx_base + TX_FRAME_OFF, R8D bytes (without FCS).
+; R9D = 1: broadcast (no ACK); 0: unicast, the card retries until the
+; receiver acknowledges it (the status then says "transmitted OK").
+tx_frame:
+    push rbx
+    push rdi
+    mov rbx, [tx_base]
     lea rdi, [rbx]                  ; ---- the descriptor (ar9003_txc) ----
     push rdi
     xor eax, eax
@@ -3550,8 +3587,14 @@ send_probe:
     or eax, edx
     or eax, 0x01000000
     mov [rdi + 44], eax
-    mov dword [rdi + 48], 0x01000000    ; ctl12: no ACK expected (broadcast)
     mov dword [rdi + 52], 1 << 16       ; ctl13: one try at rate series 0
+    test r9d, r9d
+    jz .unicast
+    mov dword [rdi + 48], 0x01000000    ; ctl12: no ACK expected (broadcast)
+    jmp .tries
+.unicast:
+    mov dword [rdi + 52], 8 << 16       ; up to 8 tries until acknowledged
+.tries:
     mov eax, 0x1B                       ; ctl14: 1 Mbps CCK (2.4 GHz)
     cmp byte [is5g], 0
     je .rate
@@ -3563,11 +3606,8 @@ send_probe:
     mov edx, AR_QTXDP_1                 ; hand it to queue 1 (EDMA FIFO)
     mov eax, ebx
     call wr
-    inc dword [probes_sent]
     pop rdi
-    pop rsi
     pop rbx
-.ret:
     ret
 
 ; Collect finished transmit status entries (non-blocking)
@@ -3684,6 +3724,612 @@ show_txstats:
     call pnl
 .ret:
     ret
+
+; =============================================================================
+;  Stage 5: joining an open network   (run wifi.bin join NAME)
+;  802.11 open-system authentication, then association; afterwards the
+;  connection is kept alive with null-data frames until q is pressed.
+; =============================================================================
+JS_AUTH     equ 1               ; join_state: waiting for these replies
+JS_ASSOC    equ 2
+JS_UP       equ 3
+
+; Look at a received frame while joining. RSI = frame, ECX = length.
+join_frame:
+    cmp byte [join_state], 0
+    je .ret
+    cmp ecx, 24 + 4
+    jb .ret
+    push rax
+    mov eax, [rsi + 10]             ; from our access point?
+    cmp eax, [join_bssid]
+    jne .done
+    mov ax, [rsi + 14]
+    cmp ax, [join_bssid + 4]
+    jne .done
+    mov al, [rsi]
+    cmp al, 0x80                    ; its beacons
+    jne .not_beacon
+    inc dword [ap_beacons]
+    jmp .done
+.not_beacon:
+    mov ah, al                      ; data frames
+    and ah, 0x0C
+    cmp ah, 0x08
+    jne .mgmt
+    inc dword [ap_data]
+    jmp .done
+.mgmt:
+    test al, 0x0C                   ; other management frames, to us
+    jnz .done
+    mov eax, [rsi + 4]
+    cmp eax, [caldata + 2]
+    jne .done
+    mov ax, [rsi + 8]
+    cmp ax, [caldata + 6]
+    jne .done
+    mov al, [rsi]
+    cmp al, 0xB0                    ; authentication
+    je .auth
+    cmp al, 0x10                    ; association response
+    je .assoc
+    cmp al, 0x30                    ; (reassociation response)
+    je .assoc
+    cmp al, 0xC0                    ; deauthentication
+    je .kicked
+    cmp al, 0xA0                    ; disassociation
+    je .kicked
+    jmp .done
+.auth:
+    cmp ecx, 24 + 6 + 4
+    jb .done
+    cmp word [rsi + 26], 2          ; transaction 2: the AP's answer
+    jne .done
+    mov ax, [rsi + 28]
+    mov [auth_status], ax
+    mov byte [got_auth], 1
+    jmp .done
+.assoc:
+    cmp ecx, 24 + 6 + 4
+    jb .done
+    mov ax, [rsi + 26]
+    mov [assoc_status], ax
+    mov ax, [rsi + 28]
+    and ax, 0x3FFF
+    mov [assoc_id], ax
+    mov byte [got_assoc], 1
+    jmp .done
+.kicked:
+    cmp ecx, 24 + 2 + 4
+    jb .done
+    mov ah, [rsi]
+    mov [kick_type], ah
+    mov ax, [rsi + 24]
+    mov [kick_reason], ax
+    mov byte [got_kick], 1
+.done:
+    pop rax
+.ret:
+    ret
+
+; Build a management/data header at the frame buffer: EAX = frame control,
+; addr1 = addr3 = the access point. RDI -> just after the header.
+join_header:
+    mov rdi, [tx_base]
+    add rdi, TX_FRAME_OFF
+    mov [rdi], ax                   ; frame control
+    mov word [rdi + 2], 314         ; duration: SIFS + ACK at 1 Mbps
+    cmp byte [is5g], 0
+    je .dur
+    mov word [rdi + 2], 60          ; (16 + 44 us at 6 Mbps)
+.dur:
+    mov eax, [join_bssid]
+    mov [rdi + 4], eax
+    mov [rdi + 16], eax
+    mov ax, [join_bssid + 4]
+    mov [rdi + 8], ax
+    mov [rdi + 20], ax
+    mov eax, [caldata + 2]
+    mov [rdi + 10], eax
+    mov ax, [caldata + 6]
+    mov [rdi + 14], ax
+    mov eax, [tx_seq]
+    inc dword [tx_seq]
+    shl eax, 4
+    mov [rdi + 22], ax
+    add rdi, 24
+    ret
+
+; Send the frame built up to RDI as unicast (acknowledged)
+join_send:
+    mov r8, rdi
+    sub r8, [tx_base]
+    sub r8d, TX_FRAME_OFF
+    xor r9d, r9d
+    jmp tx_frame
+
+send_auth:                      ; open system, transaction 1
+    mov eax, 0x00B0
+    call join_header
+    mov dword [rdi], 0x00010000     ; algorithm 0, transaction 1
+    mov word [rdi + 4], 0           ; status
+    add rdi, 6
+    jmp join_send
+
+send_assoc:
+    mov eax, 0x0000
+    call join_header
+    mov word [rdi], 0x0001          ; capability: ESS
+    cmp byte [is5g], 0
+    jne .cap
+    mov word [rdi], 0x0401          ; (2.4 GHz: + short slot time)
+.cap:
+    mov word [rdi + 2], 10          ; listen interval
+    add rdi, 4
+    mov byte [rdi], 0               ; SSID element
+    movzx ecx, byte [join_ssid_len]
+    mov [rdi + 1], cl
+    add rdi, 2
+    lea rsi, [join_ssid]
+    rep movsb
+    lea rsi, [rates_2g]             ; supported rates
+    mov ecx, rates_2g_len
+    cmp byte [is5g], 0
+    je .rates
+    lea rsi, [rates_5g]
+    mov ecx, rates_5g_len
+.rates:
+    rep movsb
+    jmp join_send
+
+send_null:                      ; keep-alive: null data frame to the AP
+    mov eax, 0x0148                 ; data / null, to the distribution system
+    call join_header
+    jmp join_send
+
+send_deauth:                    ; leaving: reason 3
+    mov eax, 0x00C0
+    call join_header
+    mov word [rdi], 3
+    add rdi, 2
+    jmp join_send
+
+; Receive for EAX ms in 20 ms steps, stopping early once the byte at RBX
+; becomes non-zero (or q is pressed). ZF=0 if it did.
+wait_flag:
+    push r12
+    mov r12d, eax
+.l:
+    cmp byte [rbx], 0
+    jne .ret
+    cmp byte [quit], 0
+    jne .ret
+    mov dword [dwell_ms], 20
+    call listen
+    sub r12d, 20
+    jg .l
+    cmp byte [rbx], 0
+.ret:
+    pop r12
+    ret
+
+; "  sent, acknowledged by the access point" / "not acknowledged"
+show_ack:
+    call check_tx
+    lea rsi, [s_j_acked]
+    mov eax, [tx_ok]
+    cmp eax, [ack_base]
+    jne .p
+    lea rsi, [s_j_noack]
+.p:
+    mov eax, [tx_ok]
+    mov [ack_base], eax
+    jmp ps
+
+cmd_join:
+    mov byte [probing], 1
+    mov rsi, [args]                 ; the name after "join "
+    add rsi, 4
+.skip:
+    cmp byte [rsi], ' '
+    jne .name
+    inc rsi
+    jmp .skip
+.name:
+    lea rdi, [join_ssid]
+    xor ecx, ecx
+.copy:
+    mov al, [rsi + rcx]
+    test al, al
+    jz .copied
+    cmp ecx, 32
+    jae .copied
+    mov [rdi + rcx], al
+    inc ecx
+    jmp .copy
+.copied:
+    mov [join_ssid_len], cl
+    test ecx, ecx
+    jnz .have_name
+    lea rsi, [s_j_usage]
+    call ps
+    mov eax, 1
+    ret
+.have_name:
+    ; ---- 1. find it: one sweep of every channel ----
+    call build_channels
+    mov byte [scanning], 1
+    mov dword [sweep], 1
+    lea rsi, [s_j_looking]
+    call ps
+    call p_ssid
+    lea rsi, [s_j_quote_dots]
+    call ps
+    lea rbx, [chan_list]
+.find:
+    movzx eax, word [rbx]
+    test eax, eax
+    jz .found_all
+    mov [freq], eax
+    movzx eax, byte [rbx + 2]
+    mov [chan_num], eax
+    push rbx
+    call hw_reset
+    jc .find_next
+    mov dword [dwell_ms], SCAN_DWELL_MS
+    call rx_start
+    call send_probe
+    call listen
+    call rx_stop
+.find_next:
+    pop rbx
+    cmp byte [quit], 0
+    jne .bye
+    add rbx, 4
+    jmp .find
+.found_all:
+    call pnl
+    call find_ssid                  ; RBX = strongest match, or 0
+    test rbx, rbx
+    jnz .found
+    lea rsi, [s_j_notfound]
+    call pbad
+    mov eax, 7
+    ret
+.found:
+    mov eax, [rbx]                  ; the access point
+    mov [join_bssid], eax
+    mov ax, [rbx + 4]
+    mov [join_bssid + 4], ax
+    movzx eax, byte [rbx + N_CHAN]
+    mov [chan_num], eax
+    imul ecx, eax, 5                ; channel -> MHz
+    add ecx, 2407
+    cmp eax, 14
+    jbe .freq
+    imul ecx, eax, 5
+    add ecx, 5000
+.freq:
+    mov [freq], ecx
+    push rbx
+    call print_net_row
+    pop rbx
+    cmp byte [rbx + N_SEC], SEC_OPEN
+    je .open
+    lea rsi, [s_j_secured]
+    call pbad
+    mov eax, 8
+    ret
+.open:
+    ; ---- 2. tune to its channel and authenticate ----
+    mov byte [probing], 0
+    call hw_reset
+    jc .reset_failed
+    call rx_start
+    mov byte [join_state], JS_AUTH
+    mov dword [ack_base], 0
+    mov r13d, 4                     ; attempts
+.auth_try:
+    lea rsi, [s_j_auth]
+    call ps
+    mov byte [got_auth], 0
+    call send_auth
+    lea rbx, [got_auth]
+    mov eax, 500
+    call wait_flag
+    call show_ack
+    cmp byte [got_auth], 0
+    jne .auth_reply
+    lea rsi, [s_j_noreply]
+    call ps
+    call pnl
+    dec r13d
+    jnz .auth_try
+    jmp .fail
+.auth_reply:
+    lea rsi, [s_j_reply]
+    call ps
+    movzx eax, word [auth_status]
+    call p_status
+    call pnl
+    cmp word [auth_status], 0
+    jne .fail
+    ; ---- 3. associate ----
+    mov byte [join_state], JS_ASSOC
+    mov r13d, 4
+.assoc_try:
+    lea rsi, [s_j_assoc]
+    call ps
+    mov byte [got_assoc], 0
+    call send_assoc
+    lea rbx, [got_assoc]
+    mov eax, 500
+    call wait_flag
+    call show_ack
+    cmp byte [got_assoc], 0
+    jne .assoc_reply
+    lea rsi, [s_j_noreply]
+    call ps
+    call pnl
+    dec r13d
+    jnz .assoc_try
+    jmp .fail
+.assoc_reply:
+    lea rsi, [s_j_reply]
+    call ps
+    movzx eax, word [assoc_status]
+    call p_status
+    cmp word [assoc_status], 0
+    jne .fail_eol
+    lea rsi, [s_j_aid]
+    call ps
+    movzx eax, word [assoc_id]
+    call pdec
+    call pnl
+    ; ---- 4. connected: keep it alive until q ----
+    mov byte [join_state], JS_UP
+    lea rsi, [s_j_connected]
+    call pgood
+    mov byte [paging], 0
+    mov dword [up_secs], 0
+    mov dword [ap_beacons], 0
+    mov dword [ap_data], 0
+    mov dword [nulls_sent], 0
+    mov eax, [tx_ok]
+    mov [ack_base], eax
+.up:
+    mov dword [dwell_ms], 1000
+    call listen
+    call check_tx
+    inc dword [up_secs]
+    call draw_status
+    cmp byte [got_kick], 0
+    jne .kicked
+    cmp byte [quit], 0
+    jne .leave
+    mov eax, [up_secs]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    test edx, edx
+    jnz .up
+    call send_null                  ; every 10 seconds
+    inc dword [nulls_sent]
+    jmp .up
+.kicked:
+    call pnl
+    lea rsi, [s_j_kicked]
+    cmp byte [kick_type], 0xC0
+    je .kick_kind
+    lea rsi, [s_j_disassoc]
+.kick_kind:
+    call pbad
+    lea rsi, [s_j_reason]
+    call ps
+    movzx eax, word [kick_reason]
+    call pdec
+    call p_reason
+    call pnl
+    jmp .bye
+.leave:
+    call send_deauth                ; let it go out, then stop
+    mov byte [quit], 0
+    mov byte [got_kick], 0
+    lea rbx, [got_kick]
+    mov eax, 100
+    call wait_flag
+    call pnl
+    lea rsi, [s_j_left]
+    call pgood
+    jmp .bye
+.fail_eol:
+    call pnl
+.fail:
+    lea rsi, [s_j_failed]
+    call pbad
+.bye:
+    mov byte [join_state], 0
+    cmp byte [rx_on], 0
+    je .done
+    call rx_stop
+.done:
+    mov byte [paging], 1
+    xor eax, eax
+    ret
+.reset_failed:
+    lea rsi, [s_reset_failed]
+    call ps
+    mov rsi, [fail_step]
+    call ps
+    call pnl
+    mov eax, 9
+    ret
+
+; Strongest network whose name is join_ssid -> RBX (0 if none)
+find_ssid:
+    push rcx
+    push rsi
+    push rdi
+    push r8
+    xor ebx, ebx
+    mov r8d, -1000                  ; best signal so far
+    lea rsi, [nets]
+    xor edx, edx
+.l:
+    cmp edx, [net_count]
+    jae .done
+    movzx ecx, byte [rsi + 6]
+    cmp cl, [join_ssid_len]
+    jne .next
+    push rsi
+    lea rdi, [join_ssid]
+    add rsi, 7
+    repe cmpsb
+    pop rsi
+    jne .next
+    movsx eax, byte [rsi + N_SIGNAL]
+    cmp eax, r8d
+    jle .next
+    mov r8d, eax
+    mov rbx, rsi
+.next:
+    add rsi, NET_SIZE
+    inc edx
+    jmp .l
+.done:
+    pop r8
+    pop rdi
+    pop rsi
+    pop rcx
+    ret
+
+p_ssid:                         ; print join_ssid
+    push rcx
+    push rsi
+    lea rsi, [join_ssid]
+    movzx ecx, byte [join_ssid_len]
+.l:
+    test ecx, ecx
+    jz .done
+    movzx edi, byte [rsi]
+    api PUTC
+    inc rsi
+    dec ecx
+    jmp .l
+.done:
+    pop rsi
+    pop rcx
+    ret
+
+p_status:                       ; EAX = 802.11 status code
+    test eax, eax
+    jnz .code
+    lea rsi, [s_j_success]
+    jmp ps
+.code:
+    push rax
+    lea rsi, [s_j_refused]
+    call ps
+    pop rax
+    push rax
+    call pdec
+    pop rax
+    lea rsi, [s_st_17]              ; a few common ones
+    cmp eax, 17
+    je .name
+    lea rsi, [s_st_18]
+    cmp eax, 18
+    je .name
+    lea rsi, [s_st_13]
+    cmp eax, 13
+    je .name
+    lea rsi, [s_st_1]
+    cmp eax, 1
+    je .name
+    ret
+.name:
+    jmp ps
+
+p_reason:                       ; EAX = 802.11 reason code
+    lea rsi, [s_rs_4]
+    cmp eax, 4
+    je .name
+    lea rsi, [s_rs_3]
+    cmp eax, 3
+    je .name
+    lea rsi, [s_rs_6]
+    cmp eax, 6
+    je .name
+    lea rsi, [s_rs_7]
+    cmp eax, 7
+    je .name
+    lea rsi, [s_rs_2]
+    cmp eax, 2
+    je .name
+    ret
+.name:
+    jmp ps
+
+; Connected screen, redrawn every second
+draw_status:
+    api CLEAR_TEXT
+    mov dword [lines], 0
+    lea rsi, [s_title]
+    call ptitle
+    lea rsi, [s_j_up1]
+    call ps
+    call p_ssid
+    lea rsi, [s_j_up2]
+    call ps
+    xor ecx, ecx
+.mac:
+    lea rax, [join_bssid]
+    movzx eax, byte [rax + rcx]
+    push rcx
+    mov ecx, 2
+    call phex
+    pop rcx
+    inc ecx
+    cmp ecx, 6
+    je .mac_done
+    mov rdi, ':'
+    api PUTC
+    jmp .mac
+.mac_done:
+    lea rsi, [s_j_up3]
+    call ps
+    mov eax, [chan_num]
+    call pdec
+    lea rsi, [s_j_up4]
+    call ps
+    movzx eax, word [assoc_id]
+    call pdec
+    call pnl
+    lea rsi, [s_j_time]
+    call ps
+    mov eax, [up_secs]
+    call pdec
+    lea rsi, [s_j_beacons]
+    call ps
+    mov eax, [ap_beacons]
+    call pdec
+    lea rsi, [s_j_data]
+    call ps
+    mov eax, [ap_data]
+    call pdec
+    call pnl
+    lea rsi, [s_j_nulls]
+    call ps
+    mov eax, [nulls_sent]
+    call pdec
+    lea rsi, [s_j_nulls_ok]
+    call ps
+    mov eax, [tx_ok]
+    sub eax, [ack_base]
+    call pdec
+    call pnl
+    lea rsi, [s_j_quit]
+    jmp ps
 
 probe_allowed_any:              ; CF=1 if transmitting is switched off
     cmp byte [probing], 0
@@ -3962,8 +4608,101 @@ selftest:
     call ps
     call pdec
     call pnl
+    ; joining: the frames we send, then the access point's replies
+    mov dword [join_bssid], 0x00000002
+    mov word [join_bssid + 4], 0x3600
+    mov dword [join_ssid], 'Test'
+    mov word [join_ssid + 4], 'AP'
+    mov byte [join_ssid_len], 6
+    call send_auth
+    lea rsi, [st_auth]
+    call ps
+    mov r13d, 30
+    call st_dump
+    call send_assoc
+    lea rsi, [st_assoc]
+    call ps
+    mov r13d, 52
+    call st_dump
+    mov byte [join_state], JS_AUTH
+    lea r12, [st_auth_resp]
+    call handle_frame
+    lea r12, [st_assoc_resp]
+    call handle_frame
+    lea r12, [st_deauth]
+    call handle_frame
+    lea rsi, [st_join]
+    call ps
+    movzx eax, byte [got_auth]
+    call pdec
+    mov rdi, '/'
+    api PUTC
+    movzx eax, word [auth_status]
+    call pdec
+    mov rdi, ' '
+    api PUTC
+    movzx eax, byte [got_assoc]
+    call pdec
+    mov rdi, '/'
+    api PUTC
+    movzx eax, word [assoc_status]
+    call pdec
+    mov rdi, '/'
+    api PUTC
+    movzx eax, word [assoc_id]
+    call pdec
+    mov rdi, ' '
+    api PUTC
+    movzx eax, byte [got_kick]
+    call pdec
+    mov rdi, '/'
+    api PUTC
+    movzx eax, word [kick_reason]
+    call pdec
+    call pnl
     xor eax, eax
     ret
+
+st_dump:                        ; R13D bytes of the frame buffer, in hex
+    mov rbx, [tx_base]
+    xor r12d, r12d
+.l:
+    movzx eax, byte [rbx + TX_FRAME_OFF + r12]
+    mov ecx, 2
+    call phex
+    inc r12d
+    cmp r12d, r13d
+    jb .l
+    jmp pnl
+
+st_auth     db '  auth: ', 0
+st_assoc    db '  assoc: ', 0
+st_join     db '  auth got/status, assoc got/status/AID, deauth got/reason: ', 0
+align 8
+st_auth_resp:                   ; authentication, transaction 2, success
+    dd 0x168C0000, 0, 24 + 6 + 4, 0, 0, 0x30000000
+    dd 0, 0, 0, 0, 0, 3
+    db 0xB0, 0, 0x3A, 0x01, 0x11,0x22,0x33,0x44,0x55,0x66, 0x02,0,0,0,0,0x36
+    db 0x02,0,0,0,0,0x36, 0x10, 0
+    db 0, 0, 2, 0, 0, 0
+    db 0, 0, 0, 0
+align 8
+st_assoc_resp:                  ; association response, success, AID 5
+    dd 0x168C0000, 0, 24 + 6 + 10 + 4, 0, 0, 0x30000000
+    dd 0, 0, 0, 0, 0, 3
+    db 0x10, 0, 0x3A, 0x01, 0x11,0x22,0x33,0x44,0x55,0x66, 0x02,0,0,0,0,0x36
+    db 0x02,0,0,0,0,0x36, 0x20, 0
+    db 0x01, 0x04, 0, 0, 0x05, 0xC0
+    db 1, 8, 0x82, 0x84, 0x8B, 0x96, 0x0C, 0x12, 0x18, 0x24
+    db 0, 0, 0, 0
+align 8
+st_deauth:                      ; deauthentication, reason 4
+    dd 0x168C0000, 0, 24 + 2 + 4, 0, 0, 0x30000000
+    dd 0, 0, 0, 0, 0, 3
+    db 0xC0, 0, 0x3A, 0x01, 0x11,0x22,0x33,0x44,0x55,0x66, 0x02,0,0,0,0,0x36
+    db 0x02,0,0,0,0,0x36, 0x30, 0
+    db 4, 0
+    db 0, 0, 0, 0
 
 st_desc     db '  desc: ', 0
 st_frame    db '  frame: ', 0
@@ -4251,7 +4990,7 @@ p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 s_0x        db '0x', 0
-s_title     db 'AR9462 wireless adapter - stage 4: scanner with probe requests (v8)', 0
+s_title     db 'AR9462 wireless adapter - stage 5: scan and join open networks (v9)', 0
 s_no_card   db '  No AR9462 (PCI ID 168C:0034) found.', 0
 s_found     db '  Found the card at PCI ', 0
 s_ids       db ' [168C:0034]', 0
@@ -4366,6 +5105,46 @@ s_band_5    db '5 GHz', 0
 s_band_and  db ' + ', 0
 w_test      db 'test', 0
 w_passive   db 'passive', 0
+w_join      db 'join', 0
+s_j_usage   db '  usage: run wifi.bin join NETWORK-NAME   (an open network)', 10, 0
+s_j_looking db '  Looking for "', 0
+s_j_quote_dots db '" on every channel...', 0
+s_j_notfound db '  Not found. Is it on, and is the name exact (capitals count)?', 0
+s_j_secured db '  That network needs a password (WPA). Stage 5 can only join open networks.', 0
+s_j_auth    db '  Authenticating: request sent, ', 0
+s_j_assoc   db '  Associating: request sent, ', 0
+s_j_acked   db 'acknowledged by the access point', 0
+s_j_noack   db 'NOT acknowledged', 0
+s_j_noreply db ', no reply', 0
+s_j_reply   db ', reply: ', 0
+s_j_success db 'success', 0
+s_j_refused db 'refused, status ', 0
+s_j_aid     db ', association ID ', 0
+s_j_connected db '  Connected!', 0
+s_j_failed  db '  Could not join the network.', 0
+s_j_kicked  db '  The access point disconnected us (deauthentication).', 0
+s_j_disassoc db '  The access point disconnected us (disassociation).', 0
+s_j_reason  db '  Reason code ', 0
+s_j_left    db '  Disconnected (sent deauthentication to the access point).', 0
+s_j_up1     db '  Connected to "', 0
+s_j_up2     db '" at ', 0
+s_j_up3     db ', channel ', 0
+s_j_up4     db ', association ID ', 0
+s_j_time    db '  Connected for ', 0
+s_j_beacons db ' s; from the access point: beacons ', 0
+s_j_data    db ', data frames ', 0
+s_j_nulls   db '  Keep-alive frames sent ', 0
+s_j_nulls_ok db ', frames acknowledged by the access point ', 0
+s_j_quit    db '  Press q to disconnect.', 10, 0
+s_st_1      db ' (unspecified failure)', 0
+s_st_13     db ' (authentication method not supported)', 0
+s_st_17     db ' (access point is full)', 0
+s_st_18     db ' (our data rates are not supported)', 0
+s_rs_2      db ' (authentication no longer valid)', 0
+s_rs_3      db ' (station leaving)', 0
+s_rs_4      db ' (inactivity)', 0
+s_rs_6      db ' (frame from an unauthenticated station)', 0
+s_rs_7      db ' (frame from an unassociated station)', 0
 s_step_power db 'transmit power setup (card stopped answering)', 0
 s_replied   db '  * ', 0
 s_legend    db '  * = answered our probe request (the transmitter works)', 10, 0
@@ -4497,6 +5276,24 @@ sec_flags   db 0
 sec_code    db 0
 probing     db 0
 reply_flag  db 0
+join_state  db 0
+got_auth    db 0
+got_assoc   db 0
+got_kick    db 0
+kick_type   db 0
+join_ssid_len db 0
+join_ssid   times 33 db 0
+align 4
+auth_status dw 0
+assoc_status dw 0
+assoc_id    dw 0
+kick_reason dw 0
+join_bssid  times 8 db 0
+ap_beacons  dd 0
+ap_data     dd 0
+up_secs     dd 0
+nulls_sent  dd 0
+ack_base    dd 0
 align 8
 tx_base     dq 0
 txs_tail    dd 0

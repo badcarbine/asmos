@@ -184,6 +184,7 @@ python3 uefi/test-uefi.py - out --disk=boot.img --disk=data.img "ls
 run wifi.bin          live scan with probe requests, press q to stop
 run wifi.bin passive  live scan, receive only (transmits nothing)
 run wifi.bin test     receive/transmit test with diagnostics (channels 1, 6, 11)
+run wifi.bin join NAME  join an open (no password) network
 ```
 
 - **Stage 1 (works on a real AR9462 rev 2.0):** find the card, enable its
@@ -204,7 +205,7 @@ run wifi.bin test     receive/transmit test with diagnostics (channels 1, 6, 11)
   clock, the 5 GHz synthesizer setting and the 5 GHz calibration values
   (with attenuation interpolated between 5180, 5500 and 5785 MHz, as ath9k
   does).
-- **Stage 4 (new, awaiting a hardware test):** transmitting. Each channel
+- **Stage 4 (works on real hardware):** transmitting. Each channel
   visit sends two broadcast probe requests (1 Mbps CCK on 2.4 GHz, 6 Mbps
   OFDM on 5 GHz) through queue 1 with an AR9003 transmit descriptor and the
   EDMA transmit status ring. Transmit power follows ath9k: target powers
@@ -215,6 +216,18 @@ run wifi.bin test     receive/transmit test with diagnostics (channels 1, 6, 11)
   channels are listen-only. Networks that answer with a probe response
   addressed to our MAC address are marked `*`: proof that frames really
   went out over the air.
+- **Stage 5 (new, awaiting a hardware test):** joining an open network.
+  `join NAME` sweeps every channel for the network (the name is case
+  sensitive; the strongest access point wins), tunes to its channel, sends
+  an open-system authentication request and then an association request
+  (acknowledged unicast frames, up to 8 hardware retries, 4 attempts each),
+  and reports each step: whether the access point acknowledged the frame
+  and what it answered (status codes are explained). Once associated it
+  shows a status screen (time connected, beacons and data frames from the
+  access point) and sends a null-data keep-alive every 10 seconds. `q` sends
+  a deauthentication and leaves; if the access point disconnects us, the
+  reason code is shown. Networks with a password are refused for now
+  (WPA2 is a later stage).
 - Long output pauses after each screen: `-- more: press a key (q to quit) --`.
 
 The register tables, calibration templates and register constants are
