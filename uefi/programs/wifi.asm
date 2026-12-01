@@ -342,11 +342,20 @@ hw_reset:
     SETB AR_GPIO_INPUT_EN_VAL, AR_GPIO_JTAG_DISABLE
 
     call process_ini
+    lea rcx, [s_step_tables]
+    call alive
+    jc .fail
     WR AR_PHY_MODE, AR_PHY_MODE_DYNAMIC     ; set_rfmode (2.4 GHz)
     call set_delta_slope
     call board_values
+    lea rcx, [s_step_board]
+    call alive
+    jc .fail
     call reset_opmode
     call set_channel
+    lea rcx, [s_step_channel]
+    call alive
+    jc .fail
     SETB AR_STA_ID1, AR_STA_ID1_PRESERVE_SEQNUM
     mov edx, AR_USEC            ; init_global_settings: 44 MHz MAC clock
     call rd
@@ -364,12 +373,31 @@ hw_reset:
     DELAY_MS 1
 
     call init_cal
+    lea rcx, [s_step_cal]
+    call alive
+    jc .fail
     call load_nf
     call start_nfcal
     clc
     ret
 .fail:
     mov [fail_step], rcx
+    stc
+    ret
+
+; CF=1 if the card no longer answers (registers read as all ones)
+alive:
+    push rax
+    push rdx
+    mov edx, AR_SREV
+    call rd
+    cmp eax, 0xFFFFFFFF
+    pop rdx
+    pop rax
+    je .dead
+    clc
+    ret
+.dead:
     stc
     ret
 
@@ -2370,7 +2398,7 @@ p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 s_0x        db '0x', 0
-s_title     db 'AR9462 wireless adapter - stage 2: receive test (v5)', 0
+s_title     db 'AR9462 wireless adapter - stage 2: receive test (v6)', 0
 s_no_card   db '  No AR9462 (PCI ID 168C:0034) found.', 0
 s_found     db '  Found the card at PCI ', 0
 s_ids       db ' [168C:0034]', 0
@@ -2427,6 +2455,10 @@ s_cal_timeout db ', receiver calibration TIMED OUT', 0
 s_reset_failed db 'reset FAILED at ', 0
 s_step_reset db 'the MAC reset', 0
 s_step_wake db 'wake-up after reset', 0
+s_step_tables db 'the register tables (card stopped answering)', 0
+s_step_board db 'the board values (card stopped answering)', 0
+s_step_channel db 'channel tuning (card stopped answering)', 0
+s_step_cal  db 'calibration (card stopped answering)', 0
 s_heard     db '    Heard ', 0
 s_frames_ok db ' frames: ', 0
 s_ok_crc    db ' OK, ', 0

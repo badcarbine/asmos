@@ -37,6 +37,10 @@ typedef uint16_t __le16; typedef uint32_t __le32;
 #define cpu_to_le32(x) (x)
 #define BIT(n) (1U<<(n))
 #define BIT_ULL(n) (1ULL<<(n))
+/* ath9k only defines the AR9462/AR9485/AR9565 checks (AR_SREV_9462() etc.)
+   when built for PC cards; without this they are hard-wired to 0 and every
+   AR9462-specific register address silently falls back to another chip's. */
+#define CONFIG_ATH9K_PCOEM 1
 '''
 
 def run_c(code, name):

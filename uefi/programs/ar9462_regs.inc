@@ -40,8 +40,8 @@ AR_PHY_ANALOG_SWAP                           equ 0x0000A34C
 AR_PHY_SWAP_ALT_CHAIN                        equ 0x00000040
 AR_PHY_SYNTH_CONTROL                         equ 0x0000A340
 AR_PHY_65NM_CH0_SYNTH4                       equ 0x0001608C
-AR_PHY_SYNTH4_LONG_SHIFT_SELECT              equ 0x00000002
-AR_PHY_SYNTH4_LONG_SHIFT_SELECT_S            equ 0x00000001
+AR_PHY_SYNTH4_LONG_SHIFT_SELECT              equ 0x00000001
+AR_PHY_SYNTH4_LONG_SHIFT_SELECT_S            equ 0x00000000
 AR_PHY_65NM_CH0_SYNTH7                       equ 0x00016098
 AR_PHY_SWITCH_COM                            equ 0x0000A288
 AR_SWITCH_TABLE_COM_AR9462_ALL               equ 0x00FFFFFF
@@ -66,13 +66,13 @@ AR_PHY_EXT_ATTEN_CTL_XATTEN1_DB              equ 0x0000003F
 AR_PHY_EXT_ATTEN_CTL_XATTEN1_DB_S            equ 0x00000000
 AR_PHY_EXT_ATTEN_CTL_XATTEN1_MARGIN          equ 0x0001F000
 AR_PHY_EXT_ATTEN_CTL_XATTEN1_MARGIN_S        equ 0x0000000C
-AR_CH0_TOP                                   equ 0x00016280
+AR_CH0_TOP                                   equ 0x0001628C
 AR_CH0_TOP_XPABIASLVL                        equ 0x00000300
 AR_CH0_TOP_XPABIASLVL_S                      equ 0x00000008
-AR_PHY_PMU1                                  equ 0x00016C40
+AR_PHY_PMU1                                  equ 0x00016340
 AR_PHY_PMU1_PWD                              equ 0x00000001
 AR_PHY_PMU1_PWD_S                            equ 0x00000000
-AR_CH0_XTAL                                  equ 0x00016290
+AR_CH0_XTAL                                  equ 0x00016298
 AR_CH0_XTAL_CAPINDAC                         equ 0x7F000000
 AR_CH0_XTAL_CAPINDAC_S                       equ 0x00000018
 AR_CH0_XTAL_CAPOUTDAC                        equ 0x00FE0000
