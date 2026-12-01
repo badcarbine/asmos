@@ -4,7 +4,7 @@ A tiny x86 operating system written entirely in NASM assembly, in two versions:
 
 | Version | File | For | Size |
 |---|---|---|---|
-| **UEFI** (64-bit) | `uefi/asmos-uefi.asm` -> `BOOTX64.EFI` | modern PCs, including UEFI-only ones | 20 KB |
+| **UEFI** (64-bit) | `uefi/asmos-uefi.asm` -> `BOOTX64.EFI` | modern PCs, including UEFI-only ones | 28 KB |
 | **Legacy BIOS** (32-bit) | `asmos.asm` -> `asmos.img` | older PCs, or newer ones with CSM/Legacy boot | 6 KB |
 
 ## UEFI version (use this on UEFI-only PCs)
@@ -15,6 +15,30 @@ A complete UEFI application, PE32+ header written by hand in the source, so
 NASM is the only tool needed. Display driver on the UEFI Graphics Output
 Protocol framebuffer (RGB/BGR pixel formats, mode selection, RAM back buffer);
 keyboard, clock, memory map, reboot and shutdown through UEFI services.
+
+### FAT32 file system
+
+![fat32](screenshots/uefi-fat32.png)
+
+AsmOS has its own read-only FAT32 driver. The firmware is only used to read
+raw sectors (UEFI Block I/O); the driver itself parses the boot sector, follows
+FAT cluster chains, walks directories and decodes long file names (VFAT) as
+well as 8.3 names with Windows' lower-case flags. It works on partitioned
+drives and on drives with no partition table, and the first FAT32 volume found
+is mounted at startup - normally the USB stick AsmOS booted from.
+
+| Command | |
+|---|---|
+| `ls [path]` / `dir` | list a folder |
+| `cd path` | change folder (`..` goes up, `cd` alone goes to the root) |
+| `pwd` | show the current folder |
+| `cat file` / `type` | print a text file (first 64 KB) |
+| `vol` | label, serial, size, cluster size, used and free space |
+| `disks` | list FAT32 volumes (rescans, so plug-in drives show up) |
+| `mount N` | switch to volume N |
+
+Names are matched without regard to case. Characters outside ASCII are shown
+as `?`. Writing files is not supported yet.
 
 Build:
 
@@ -31,8 +55,19 @@ Put it on a USB stick (no Rufus or DD needed):
 4. In the PC's firmware setup, **disable Secure Boot** (the file isn't signed).
 5. Boot the PC and pick the USB stick in the boot menu.
 
-`uefi/test-uefi.py` boots it in QEMU with OVMF firmware and takes screenshots
-(Linux/macOS only).
+`uefi/test-uefi.py` boots it in QEMU with OVMF firmware and takes screenshots,
+and `uefi/mkfat32-test.py` builds FAT32 test disks (long names, nested
+folders, a fragmented file, a second drive) checked with `fsck.fat`.
+Both are for Linux/macOS:
+
+```bash
+python3 uefi/mkfat32-test.py BOOTX64.EFI boot.img data.img
+```
+
+```bash
+python3 uefi/test-uefi.py - out --disk=boot.img --disk=data.img "ls
+" "@shot"
+```
 
 ## Legacy BIOS version
 

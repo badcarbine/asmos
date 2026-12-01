@@ -32,12 +32,18 @@ ST_CONIN        equ 48
 ST_CONOUT       equ 64
 ST_RT           equ 88
 ST_BS           equ 96
+BS_ALLOC_PAGES  equ 40
+BS_FREE_PAGES   equ 48
 BS_GET_MEMMAP   equ 56
 BS_ALLOC_POOL   equ 64
 BS_FREE_POOL    equ 72
 BS_WAIT_EVENT   equ 96
+BS_HANDLE_PROT  equ 152
 BS_WATCHDOG     equ 256
+BS_LOCATE_HBUF  equ 312
 BS_LOCATE_PROT  equ 320
+BLKIO_MEDIA     equ 8
+BLKIO_READ      equ 24
 RT_GET_TIME     equ 24
 RT_RESET        equ 104
 CONIN_READKEY   equ 8
@@ -213,6 +219,7 @@ entry:
     call gfx_init
     jc .bad_format
     call mem_init
+    call fs_init
     call draw_desktop
     call con_clear
     call print_banner
@@ -829,7 +836,7 @@ con_puts_color:
     pop qword [con_fg]
     ret
 
-; EAX = value, RDI = buffer -> digits written, RDI advanced
+; RAX = value (64-bit), RDI = buffer -> digits written, RDI advanced
 itoa_dec:
     push rax
     push rbx
@@ -839,7 +846,7 @@ itoa_dec:
     xor ecx, ecx
 .div:
     xor edx, edx
-    div ebx
+    div rbx
     push rdx
     inc ecx
     test eax, eax
@@ -1023,11 +1030,30 @@ print_banner:
     mov eax, 0x7FDBFF
     call con_puts_color
     lea rsi, [s_banner2]
+    call con_puts
+    cmp byte [mounted], 0
+    je .no_fs
+    lea rsi, [s_fs_banner]
+    call con_puts
+    call print_label
+    lea rsi, [s_fs_banner2]
+    jmp con_puts
+.no_fs:
+    lea rsi, [s_no_fs_banner]
     jmp con_puts
 
 shell:
 .prompt:
     lea rsi, [s_prompt]
+    mov eax, 0x50FA7B
+    call con_puts_color
+    cmp byte [mounted], 0
+    je .prompt_end
+    mov al, ':'
+    call con_putc
+    call print_cwd_colored
+.prompt_end:
+    lea rsi, [s_prompt_end]
     mov eax, 0x50FA7B
     call con_puts_color
     xor ecx, ecx
@@ -1051,6 +1077,13 @@ shell:
     call con_putc
     jmp .key
 .enter:
+    test ecx, ecx               ; drop trailing spaces
+    jz .terminated
+    cmp byte [rbx + rcx - 1], ' '
+    jne .terminated
+    dec ecx
+    jmp .enter
+.terminated:
     mov byte [rbx + rcx], 0
     mov al, 10
     call con_putc
@@ -1384,6 +1417,1265 @@ cmd_mandel:
     RESTORE
     jmp wait_and_restore
 
+; =============================================================================
+;  FAT32 file system driver (read-only)
+;
+;  Disks are reached through the UEFI Block I/O protocol, which the firmware
+;  provides for every disk and every partition on it. Each one whose first
+;  sector is a FAT32 boot sector is a volume. Everything above raw sector
+;  reads - BPB, FAT cluster chains, directories, long file names (VFAT) and
+;  8.3 short names - is handled here, not by the firmware.
+; =============================================================================
+FAT32_SIG equ 0x2020203233544146    ; "FAT32   "
+MAX_VOLS  equ 8
+PATH_MAX  equ 256
+CAT_MAX   equ 65536                 ; cat prints at most this many bytes
+BIG_PAGES equ 32                    ; 128 KB bulk-read buffer
+
+; Allocate the I/O buffers, find FAT32 volumes, mount the first one.
+fs_init:
+    SAVE
+    lea r9, [sector_buf]
+    call alloc_page
+    jc .done
+    lea r9, [fat_buf]
+    call alloc_page
+    jc .done
+    xor ecx, ecx                ; 128 KB buffer for reading the FAT in bulk
+    mov edx, 2
+    mov r8d, BIG_PAGES
+    lea r9, [big_buf]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    call scan_volumes
+    cmp dword [vol_count], 0
+    je .done
+    xor eax, eax
+    call fs_mount
+.done:
+    RESTORE
+    ret
+
+; R9 = where to store the address of one new 4 KB page. CF=1 on failure.
+alloc_page:
+    push rax
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    xor ecx, ecx                ; AllocateAnyPages
+    mov edx, 2                  ; EfiLoaderData
+    mov r8d, 1
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    neg rax                     ; CF = (status != 0)
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+; RBX = Block I/O protocol. Reads its first block into sector_buf.
+; ZF=1 if it holds a FAT32 boot sector.
+probe:
+    SAVE
+    mov rax, [rbx + BLKIO_MEDIA]
+    cmp byte [rax + 5], 0       ; MediaPresent
+    je .no
+    mov r9d, [rax + 12]         ; BlockSize
+    cmp r9d, 512
+    jb .no
+    cmp r9d, 4096
+    ja .no
+    mov rcx, rbx
+    mov edx, [rax]              ; MediaId
+    xor r8d, r8d                ; LBA 0
+    mov r10, [sector_buf]
+    EFI5 [rbx + BLKIO_READ], r10
+    test rax, rax
+    jnz .no
+    mov rax, [sector_buf]
+    cmp word [rax + 510], 0xAA55
+    jne .no
+    cmp word [rax + 17], 0      ; FAT32: no fixed root directory
+    jne .no
+    cmp word [rax + 22], 0      ; FAT32: 16-bit FAT size is zero
+    jne .no
+    mov rdx, FAT32_SIG
+    cmp [rax + 82], rdx
+    jmp .ret
+.no:
+    xor eax, eax
+    inc eax                     ; ZF=0
+.ret:
+    RESTORE
+    ret
+
+; Fill vol_blkio[] with every Block I/O device that holds FAT32.
+scan_volumes:
+    SAVE
+    mov dword [vol_count], 0
+    mov ecx, 2                  ; LocateHandleBuffer(ByProtocol, ...)
+    lea rdx, [blkio_guid]
+    xor r8d, r8d
+    lea r9, [handle_count]
+    lea r10, [handles_buf]
+    mov rax, [bs]
+    EFI5 [rax + BS_LOCATE_HBUF], r10
+    test rax, rax
+    jnz .done
+    xor r12d, r12d
+.loop:
+    cmp r12, [handle_count]
+    jae .free
+    cmp dword [vol_count], MAX_VOLS
+    jae .free
+    mov rax, [handles_buf]
+    mov rcx, [rax + r12 * 8]
+    lea rdx, [blkio_guid]
+    lea r8, [tmp_ptr]
+    mov rax, [bs]
+    EFI [rax + BS_HANDLE_PROT]
+    test rax, rax
+    jnz .next
+    mov rbx, [tmp_ptr]
+    call probe
+    jnz .next
+    mov eax, [vol_count]
+    lea rdx, [vol_blkio]
+    mov [rdx + rax * 8], rbx
+    inc dword [vol_count]
+.next:
+    inc r12
+    jmp .loop
+.free:
+    mov rcx, [handles_buf]
+    mov rax, [bs]
+    EFI [rax + BS_FREE_POOL]
+.done:
+    RESTORE
+    ret
+
+; ECX = value -> ECX = log2(value), CF=1 if not a power of two (or zero)
+log2_exact:
+    push rax
+    test ecx, ecx
+    jz .bad
+    lea eax, [ecx - 1]
+    test eax, ecx
+    jnz .bad
+    bsf ecx, ecx
+    pop rax
+    clc
+    ret
+.bad:
+    pop rax
+    stc
+    ret
+
+; EAX = volume index. CF=1 on failure.
+fs_mount:
+    SAVE
+    cmp eax, [vol_count]
+    jae .fail
+    mov r14d, eax
+    lea rdx, [vol_blkio]
+    mov rbx, [rdx + rax * 8]
+    call probe
+    jnz .fail
+    mov rsi, [sector_buf]
+    movzx ecx, word [rsi + 11]  ; bytes per sector
+    call log2_exact
+    jc .fail
+    cmp ecx, 9
+    jb .fail
+    cmp ecx, 12
+    ja .fail
+    mov rax, [rbx + BLKIO_MEDIA]
+    mov edx, [rax + 12]
+    bsf edx, edx                ; log2(device block size)
+    cmp ecx, edx
+    jb .fail
+    mov r13d, ecx               ; bytes/sector shift
+    movzx ecx, byte [rsi + 13]  ; sectors per cluster
+    call log2_exact
+    jc .fail
+    mov r8d, ecx
+    lea r9d, [r13 + r8]
+    cmp r9d, 25
+    ja .fail
+    cmp byte [rsi + 16], 0      ; number of FATs
+    je .fail
+
+    mov byte [mounted], 0
+    mov [m_blkio], rbx
+    mov r10d, [rax]
+    mov [m_media_id], r10d
+    mov [m_blk_shift], dl
+    mov [m_bps_shift], r13b
+    mov [m_spc_shift], r8b
+    mov ecx, r9d
+    mov eax, 1
+    shl rax, cl
+    mov [m_cs], rax
+    movzx eax, word [rsi + 14]  ; reserved sectors: the first FAT follows
+    mov [m_fat_off], eax
+    movzx ecx, byte [rsi + 16]
+    imul ecx, [rsi + 36]        ; FATs * sectors per FAT
+    add eax, ecx
+    mov [m_data_off], eax       ; cluster 2 starts here
+    mov ecx, [rsi + 32]         ; total sectors
+    mov [m_vol_len], rcx
+    sub ecx, eax
+    jb .fail
+    mov edx, ecx
+    mov cl, r8b
+    shr edx, cl
+    mov [m_clusters], edx
+    mov eax, [rsi + 44]
+    mov [m_root], eax
+    mov eax, [rsi + 67]
+    mov [m_serial], eax
+    mov [m_index], r14d
+    lea rdx, [rsi + 71]         ; label from the boot sector (the root
+    call set_label              ; directory's label entry overrides it)
+
+    cmp qword [clus_buf], 0     ; (re)allocate the cluster buffer
+    je .alloc
+    mov rcx, [clus_buf]
+    mov rdx, [clus_pages]
+    mov rax, [bs]
+    EFI [rax + BS_FREE_PAGES]
+    mov qword [clus_buf], 0
+.alloc:
+    mov rax, [m_cs]
+    add rax, 4095
+    shr rax, 12
+    mov [clus_pages], rax
+    xor ecx, ecx
+    mov edx, 2
+    mov r8, rax
+    lea r9, [clus_buf]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jnz .nomem
+
+    mov qword [fat_cached], -1
+    mov byte [cwd_path], 0
+    mov byte [mounted], 1
+    mov eax, [m_root]           ; scanning the root picks up the label
+    mov rdx, -1
+    lea r15, [cb_none]
+    call dir_iter
+    RESTORE
+    clc
+    ret
+.nomem:
+    mov qword [clus_buf], 0
+.fail:
+    RESTORE
+    stc
+    ret
+
+cb_none:
+    clc
+    ret
+
+; RDX = 11 space-padded characters -> m_label (trailing spaces removed,
+; "NO NAME" treated as no label)
+set_label:
+    SAVE
+    lea rdi, [m_label]
+    xor ecx, ecx
+    xor ebx, ebx                ; length up to the last non-space
+.l:
+    mov al, [rdx + rcx]
+    cmp al, 32
+    jb .q
+    cmp al, 126
+    jbe .ok
+.q:
+    mov al, '?'
+.ok:
+    mov [rdi + rcx], al
+    inc ecx
+    cmp al, ' '
+    je .space
+    mov ebx, ecx
+.space:
+    cmp ecx, 11
+    jb .l
+    mov byte [rdi + rbx], 0
+    mov rax, 'NO NAME'
+    cmp [rdi], rax
+    jne .done
+    mov byte [rdi], 0
+.done:
+    RESTORE
+    ret
+
+; RAX = first sector, ECX = sector count, RDI = destination. CF=1 on error.
+vol_read:
+    SAVE
+    mov r10, rdi
+    mov r11d, ecx
+    mov cl, [m_bps_shift]
+    shl rax, cl                 ; byte offset
+    shl r11, cl                 ; byte count
+    mov cl, [m_blk_shift]
+    shr rax, cl                 ; device LBA
+    mov r8, rax
+    mov r9, r11
+    mov rcx, [m_blkio]
+    mov edx, [m_media_id]
+    EFI5 [rcx + BLKIO_READ], r10
+    mov [io_status], rax
+    RESTORE
+    push rax
+    mov rax, [io_status]
+    neg rax                     ; CF = (status != 0)
+    pop rax
+    ret
+
+; EAX = cluster -> EAX = next cluster from the FAT (0x0FFFFFFF on error)
+fat_next:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    mov ebx, eax
+    shl rbx, 2                  ; byte offset into the FAT
+    mov cl, [m_bps_shift]
+    mov rax, rbx
+    shr rax, cl
+    mov edx, [m_fat_off]
+    add rax, rdx                ; FAT sector
+    mov edx, 1
+    shl rdx, cl
+    dec rdx
+    and rbx, rdx                ; offset within that sector
+    cmp rax, [fat_cached]
+    je .have
+    mov rdi, [fat_buf]
+    mov ecx, 1
+    call vol_read
+    jc .err
+    mov [fat_cached], rax
+.have:
+    mov rsi, [fat_buf]
+    mov eax, [rsi + rbx]
+    and eax, 0x0FFFFFFF         ; FAT32 entries are 28 bits
+    jmp .ret
+.err:
+    mov qword [fat_cached], -1
+    mov eax, 0x0FFFFFFF
+.ret:
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; Start reading a cluster chain. EAX = first cluster,
+; RDX = length in bytes (-1 = follow the chain to its end, for folders).
+stream_start:
+    mov [st_cluster], eax
+    mov [st_left], rdx
+    ret
+
+; Read the chain's next cluster into clus_buf.
+; RCX = number of valid bytes (0 = end of chain). CF=1 on I/O error.
+stream_next:
+    push rax
+    push rdx
+    push rdi
+    cmp qword [st_left], 0
+    je .end
+    mov eax, [st_cluster]
+    cmp eax, 2
+    jb .end
+    mov edx, [m_clusters]
+    add edx, 2
+    cmp eax, edx                ; also stops at end-of-chain and bad marks
+    jae .end
+    sub eax, 2                  ; sector = data + (cluster - 2) * sectors/cluster
+    movzx ecx, byte [m_spc_shift]
+    mov edx, 1
+    shl edx, cl
+    shl rax, cl
+    mov ecx, [m_data_off]
+    add rax, rcx
+    mov ecx, edx
+    mov rdi, [clus_buf]
+    call vol_read
+    jc .err
+    mov rcx, [m_cs]
+    mov rax, [st_left]
+    cmp rax, rcx
+    jae .full
+    mov rcx, rax
+.full:
+    sub [st_left], rcx
+    mov eax, [st_cluster]
+    call fat_next
+    mov [st_cluster], eax
+    clc
+    jmp .ret
+.end:
+    xor ecx, ecx
+    clc
+    jmp .ret
+.err:
+    xor ecx, ecx
+    stc
+.ret:
+    pop rdi
+    pop rdx
+    pop rax
+    ret
+
+; Walk a directory. EAX = first cluster, RDX = length (-1 for folders),
+; R15 = callback. For each file/folder (not "." and ".."), the entry is
+; decoded into ent_name, ent_attr, ent_cluster and ent_size and the callback
+; is called; it returns CF=1 to stop early. Returns CF=1 on an I/O error.
+dir_iter:
+    SAVE
+    call stream_start
+    mov byte [lfn_valid], 0
+.cluster:
+    call stream_next
+    jc .err
+    test rcx, rcx
+    jz .done
+    mov rsi, [clus_buf]
+    lea r13, [rsi + rcx]
+.entry:
+    cmp rsi, r13
+    jae .cluster
+    movzx eax, byte [rsi]
+    test eax, eax
+    jz .done                    ; end-of-directory marker
+    cmp eax, 0xE5
+    je .reset                   ; deleted entry
+    movzx edx, byte [rsi + 11]  ; attributes
+    mov ecx, edx
+    and ecx, 0x3F
+    cmp ecx, 0x0F
+    je .lfn
+    test edx, 0x08
+    jnz .volume_label
+    cmp eax, '.'
+    je .reset                   ; "." and ".."
+
+    ; --- short (8.3) entry: the actual file or folder ---
+    mov [ent_attr], edx
+    movzx eax, word [rsi + 20]  ; cluster high word
+    shl eax, 16
+    mov ax, [rsi + 26]          ; cluster low word
+    mov [ent_cluster], eax
+    mov eax, [rsi + 28]
+    mov [ent_size], rax
+    cmp byte [lfn_valid], 0     ; use the long name if it belongs here
+    je .short_name
+    cmp dword [lfn_next], 0
+    jne .short_name
+    xor eax, eax                ; checksum of the 11-byte short name
+    xor ecx, ecx
+.csum:
+    ror al, 1
+    add al, [rsi + rcx]
+    inc ecx
+    cmp ecx, 11
+    jb .csum
+    cmp al, [lfn_csum]
+    jne .short_name
+    mov eax, [lfn_total]
+    lea rdi, [ent_name]
+    mov byte [rdi + rax], 0
+    jmp .emit
+.short_name:
+    call build_short_name
+.emit:
+    mov byte [lfn_valid], 0
+    call r15
+    jc .done
+    jmp .next
+
+.lfn:                           ; long-name entry (13 UTF-16 chars each)
+    mov ecx, eax
+    and ecx, 0x1F               ; sequence number
+    test eax, 0x40              ; first physical entry = last part of name
+    jz .lfn_more
+    test ecx, ecx
+    jz .reset
+    cmp ecx, 19
+    ja .reset
+    mov byte [lfn_valid], 1
+    mov [lfn_next], ecx
+    imul edx, ecx, 13
+    mov [lfn_total], edx
+    mov dl, [rsi + 13]
+    mov [lfn_csum], dl
+    jmp .lfn_check
+.lfn_more:
+    cmp byte [lfn_valid], 0
+    je .next
+.lfn_check:
+    cmp ecx, [lfn_next]
+    jne .reset
+    mov dl, [rsi + 13]
+    cmp dl, [lfn_csum]
+    jne .reset
+    dec ecx
+    imul ecx, ecx, 13
+    lea rdi, [ent_name]
+    add rdi, rcx
+    lea rdx, [lfn_offsets]
+    xor ecx, ecx
+.lfn_char:
+    movzx r8d, byte [rdx + rcx]
+    movzx eax, word [rsi + r8]
+    cmp eax, 0xFFFF             ; padding after the terminator
+    je .lfn_zero
+    test eax, eax
+    jz .lfn_store
+    cmp eax, 32
+    jb .lfn_q
+    cmp eax, 127
+    jb .lfn_store
+.lfn_q:
+    mov eax, '?'                ; non-ASCII characters show as '?'
+    jmp .lfn_store
+.lfn_zero:
+    xor eax, eax
+.lfn_store:
+    mov [rdi + rcx], al
+    inc ecx
+    cmp ecx, 13
+    jb .lfn_char
+    dec dword [lfn_next]
+    jmp .next
+
+.volume_label:
+    lea rdx, [rsi]
+    call set_label
+.reset:
+    mov byte [lfn_valid], 0
+.next:
+    add rsi, 32
+    jmp .entry
+.done:
+    RESTORE
+    clc
+    ret
+.err:
+    RESTORE
+    stc
+    ret
+
+; RSI = short directory entry -> ent_name as "NAME.EXT", honouring the
+; lower-case flags Windows stores in byte 12.
+build_short_name:
+    SAVE
+    lea rdi, [ent_name]
+    mov r8b, [rsi + 12]
+    xor ecx, ecx                ; base name: up to 8, trailing spaces dropped
+    mov ebx, 8
+.base_end:
+    cmp byte [rsi + rbx - 1], ' '
+    jne .base
+    dec ebx
+    jnz .base_end
+.base:
+    cmp ecx, ebx
+    jae .ext
+    mov al, [rsi + rcx]
+    test r8b, 0x08
+    call short_char
+    stosb
+    inc ecx
+    jmp .base
+.ext:
+    mov ebx, 11                 ; extension: up to 3
+.ext_end:
+    cmp ebx, 8
+    je .end
+    cmp byte [rsi + rbx - 1], ' '
+    jne .dot
+    dec ebx
+    jmp .ext_end
+.dot:
+    mov al, '.'
+    stosb
+    mov ecx, 8
+.ext_char:
+    cmp ecx, ebx
+    jae .end
+    mov al, [rsi + rcx]
+    test r8b, 0x10
+    call short_char
+    stosb
+    inc ecx
+    jmp .ext_char
+.end:
+    mov byte [rdi], 0
+    RESTORE
+    ret
+
+; AL = short-name byte, ZF=0 to lower-case it -> AL printable
+short_char:
+    jz .case_done
+    cmp al, 'A'
+    jb .case_done
+    cmp al, 'Z'
+    ja .case_done
+    add al, 32
+.case_done:
+    cmp al, 32
+    jb .q
+    cmp al, 126
+    jbe .ok
+.q:
+    mov al, '?'
+.ok:
+    ret
+
+; Combine cwd_path with the path at RSI into path_buf, resolving "." and "..".
+; Paths are stored as "/a/b", with the root as the empty string.
+make_path:
+    SAVE
+    lea rdi, [path_buf]
+    xor ecx, ecx
+    cmp byte [rsi], '/'
+    je .skip_slash
+    lea rdx, [cwd_path]
+.copy_cwd:
+    mov al, [rdx]
+    test al, al
+    jz .skip_slash
+    mov [rdi + rcx], al
+    inc ecx
+    inc rdx
+    jmp .copy_cwd
+.skip_slash:
+    cmp byte [rsi], '/'
+    jne .component
+    inc rsi
+    jmp .skip_slash
+.component:
+    cmp byte [rsi], 0
+    je .end
+    xor edx, edx
+.comp_len:
+    mov al, [rsi + rdx]
+    test al, al
+    jz .comp_end
+    cmp al, '/'
+    je .comp_end
+    inc edx
+    jmp .comp_len
+.comp_end:
+    cmp edx, 1
+    jne .not_dot
+    cmp byte [rsi], '.'
+    je .advance
+.not_dot:
+    cmp edx, 2
+    jne .append
+    cmp word [rsi], '..'
+    jne .append
+.up:
+    test ecx, ecx
+    jz .advance
+    dec ecx
+    cmp byte [rdi + rcx], '/'
+    jne .up
+    jmp .advance
+.append:
+    lea eax, [ecx + edx + 1]
+    cmp eax, PATH_MAX - 1
+    jae .advance
+    mov byte [rdi + rcx], '/'
+    inc ecx
+    xor eax, eax
+.append_char:
+    mov r8b, [rsi + rax]
+    mov [rdi + rcx], r8b
+    inc ecx
+    inc eax
+    cmp eax, edx
+    jb .append_char
+.advance:
+    add rsi, rdx
+    jmp .skip_slash
+.end:
+    mov byte [rdi + rcx], 0
+    RESTORE
+    ret
+
+; RSI = path ("/a/b" form). On success CF=0, res_cluster, res_size and
+; res_attr describe it, and canon_buf holds the path with each name spelled
+; as it is on disk. CF=1 if not found or on error.
+resolve_path:
+    SAVE
+    mov eax, [m_root]
+    mov [res_cluster], eax
+    mov qword [res_size], -1
+    mov dword [res_attr], 0x10
+    xor r12d, r12d              ; length of canon_buf
+    mov byte [canon_buf], 0
+.component:
+    cmp byte [rsi], 0
+    je .ok
+    inc rsi                     ; skip '/'
+    lea rdi, [comp_buf]
+    xor ecx, ecx
+.copy:
+    mov al, [rsi]
+    test al, al
+    jz .copied
+    cmp al, '/'
+    je .copied
+    cmp ecx, 255
+    jae .skip
+    mov [rdi + rcx], al
+    inc ecx
+.skip:
+    inc rsi
+    jmp .copy
+.copied:
+    mov byte [rdi + rcx], 0
+    test dword [res_attr], 0x10 ; only folders can contain things
+    jz .fail
+    mov byte [found], 0
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    lea r15, [cb_match]
+    call dir_iter
+    jc .fail
+    cmp byte [found], 0
+    je .fail
+    lea rdi, [canon_buf]        ; append "/" + the name as stored on disk
+    lea rdx, [ent_name]
+    cmp r12d, PATH_MAX - 2
+    jae .component
+    mov byte [rdi + r12], '/'
+    inc r12d
+.canon:
+    mov al, [rdx]
+    test al, al
+    jz .canon_end
+    cmp r12d, PATH_MAX - 1
+    jae .canon_end
+    mov [rdi + r12], al
+    inc r12d
+    inc rdx
+    jmp .canon
+.canon_end:
+    mov byte [rdi + r12], 0
+    jmp .component
+.ok:
+    RESTORE
+    clc
+    ret
+.fail:
+    RESTORE
+    stc
+    ret
+
+; dir_iter callback: case-insensitive compare of ent_name with comp_buf
+cb_match:
+    SAVE
+    lea rsi, [ent_name]
+    lea rdi, [comp_buf]
+.l:
+    mov al, [rsi]
+    mov bl, [rdi]
+    cmp al, 'a'
+    jb .a_ok
+    cmp al, 'z'
+    ja .a_ok
+    sub al, 32
+.a_ok:
+    cmp bl, 'a'
+    jb .b_ok
+    cmp bl, 'z'
+    ja .b_ok
+    sub bl, 32
+.b_ok:
+    cmp al, bl
+    jne .no
+    test al, al
+    jz .yes
+    inc rsi
+    inc rdi
+    jmp .l
+.yes:
+    mov eax, [ent_cluster]
+    test eax, eax               ; cluster 0 in a folder entry = the root
+    jnz .cl
+    test dword [ent_attr], 0x10
+    jz .cl
+    mov eax, [m_root]
+.cl:
+    mov [res_cluster], eax
+    mov rax, [ent_size]
+    test dword [ent_attr], 0x10
+    jz .size
+    mov rax, -1                 ; folders: follow the chain
+.size:
+    mov [res_size], rax
+    mov eax, [ent_attr]
+    mov [res_attr], eax
+    mov byte [found], 1
+    RESTORE
+    stc
+    ret
+.no:
+    RESTORE
+    clc
+    ret
+
+; ---- file system helpers for the shell ----
+
+; CF=1 (with a message) if no volume is mounted
+need_mount:
+    cmp byte [mounted], 0
+    jne .ok
+    push rsi
+    lea rsi, [s_not_mounted]
+    call con_puts
+    pop rsi
+    stc
+    ret
+.ok:
+    clc
+    ret
+
+print_label:
+    push rsi
+    lea rsi, [m_label]
+    cmp byte [rsi], 0
+    jne .p
+    lea rsi, [s_no_label]
+.p:
+    call con_puts
+    pop rsi
+    ret
+
+print_cwd_colored:
+    push rax
+    push rsi
+    lea rsi, [cwd_path]
+    cmp byte [rsi], 0
+    jne .p
+    lea rsi, [s_slash]
+.p:
+    mov eax, 0x7FDBFF
+    call con_puts_color
+    pop rsi
+    pop rax
+    ret
+
+; RAX = value, ECX = field width: right-aligned decimal
+con_print_dec_pad:
+    SAVE
+    lea rdi, [num_buf]
+    call itoa_dec
+    lea rdx, [num_buf]
+    sub rdi, rdx                ; digits
+    sub ecx, edi
+    jle .digits
+.pad:
+    mov al, ' '
+    call con_putc
+    dec ecx
+    jnz .pad
+.digits:
+    lea rsi, [num_buf]
+    call con_puts
+    RESTORE
+    ret
+
+; RAX = bytes -> printed as "N MB" (or "N KB" when small)
+print_size:
+    push rax
+    push rsi
+    cmp rax, 1 << 20
+    jb .kb
+    shr rax, 20
+    call con_print_dec
+    lea rsi, [s_mb]
+    jmp .unit
+.kb:
+    shr rax, 10
+    call con_print_dec
+    lea rsi, [s_kb]
+.unit:
+    call con_puts
+    pop rsi
+    pop rax
+    ret
+
+; Resolve the shell argument at RSI. CF=1 (with a message) if not found.
+resolve_arg:
+    call make_path
+    push rsi
+    lea rsi, [path_buf]
+    call resolve_path
+    pop rsi
+    jnc .ok
+    push rsi
+    lea rsi, [s_not_found]
+    call con_puts
+    pop rsi
+    call con_puts
+    mov al, 10
+    call con_putc
+    stc
+.ok:
+    ret
+
+io_error:
+    lea rsi, [s_io_error]
+    jmp con_puts
+
+; ---- file system commands ----
+
+cmd_disks:
+    call scan_volumes
+    cmp dword [vol_count], 0
+    jne .list
+    lea rsi, [s_no_vols]
+    jmp con_puts
+.list:
+    xor r12d, r12d
+.vol:
+    cmp r12d, [vol_count]
+    jae .done
+    lea rdx, [vol_blkio]
+    mov rbx, [rdx + r12 * 8]
+    call probe
+    jnz .next
+    lea rsi, [s_two_spaces]
+    call con_puts
+    mov eax, r12d
+    call con_print_dec
+    lea rsi, [s_vol_line]
+    call con_puts
+    mov rsi, [sector_buf]
+    mov eax, [rsi + 32]         ; total sectors * bytes per sector
+    movzx ecx, word [rsi + 11]
+    imul rax, rcx
+    call print_size
+    lea rsi, [s_serial]
+    call con_puts
+    mov rsi, [sector_buf]
+    mov eax, [rsi + 67]
+    mov ecx, 8
+    call con_print_hex
+    cmp byte [mounted], 0
+    je .eol
+    cmp rbx, [m_blkio]
+    jne .eol
+    lea rsi, [s_mounted_tag]
+    call con_puts
+.eol:
+    mov al, 10
+    call con_putc
+.next:
+    inc r12d
+    jmp .vol
+.done:
+    ret
+
+cmd_mount:
+    xor eax, eax                ; parse the volume number
+    xor ecx, ecx
+.digit:
+    movzx edx, byte [rsi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .parsed
+    imul eax, eax, 10
+    add eax, edx
+    inc rsi
+    inc ecx
+    jmp .digit
+.parsed:
+    test ecx, ecx
+    jz .usage
+    call fs_mount
+    jc .fail
+    lea rsi, [s_mounted_msg]
+    call con_puts
+    call print_label
+    mov al, 10
+    jmp con_putc
+.usage:
+    lea rsi, [s_mount_usage]
+    jmp con_puts
+.fail:
+    lea rsi, [s_mount_fail]
+    jmp con_puts
+
+cmd_pwd:
+    call need_mount
+    jc .ret
+    call print_cwd_colored
+    mov al, 10
+    call con_putc
+.ret:
+    ret
+
+cmd_cd:
+    call need_mount
+    jc .ret
+    cmp byte [rsi], 0
+    jne .arg
+    lea rsi, [s_slash]          ; "cd" alone goes to the root
+.arg:
+    call resolve_arg
+    jc .ret
+    test dword [res_attr], 0x10
+    jz .not_dir
+    lea rsi, [canon_buf]        ; keep the real capitalisation
+    lea rdi, [cwd_path]
+.copy:
+    lodsb
+    stosb
+    test al, al
+    jnz .copy
+.ret:
+    ret
+.not_dir:
+    lea rsi, [s_not_dir]
+    jmp con_puts
+
+cmd_ls:
+    call need_mount
+    jc .ret
+    call resolve_arg
+    jc .ret
+    test dword [res_attr], 0x10
+    jz .not_dir
+    mov dword [ls_count], 0
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    lea r15, [cb_ls]
+    call dir_iter
+    jc io_error
+    cmp dword [ls_count], 0
+    jne .ret
+    lea rsi, [s_empty]
+    call con_puts
+.ret:
+    ret
+.not_dir:
+    lea rsi, [s_not_dir]
+    jmp con_puts
+
+cb_ls:
+    SAVE
+    inc dword [ls_count]
+    test dword [ent_attr], 0x10
+    jz .file
+    lea rsi, [s_dir_tag]
+    call con_puts
+    lea rsi, [ent_name]
+    mov eax, 0x7FDBFF
+    call con_puts_color
+    mov al, '/'
+    call con_putc
+    jmp .eol
+.file:
+    mov rax, [ent_size]
+    mov ecx, 14
+    call con_print_dec_pad
+    lea rsi, [s_two_spaces]
+    call con_puts
+    lea rsi, [ent_name]
+    call con_puts
+.eol:
+    mov al, 10
+    call con_putc
+    RESTORE
+    clc
+    ret
+
+cmd_cat:
+    call need_mount
+    jc .ret
+    cmp byte [rsi], 0
+    je .usage
+    call resolve_arg
+    jc .ret
+    test dword [res_attr], 0x10
+    jnz .is_dir
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    call stream_start
+    xor r12d, r12d              ; bytes printed
+.chunk:
+    call stream_next
+    jc .io
+    test rcx, rcx
+    jz .done
+    mov rsi, [clus_buf]
+.byte:
+    cmp r12d, CAT_MAX
+    jae .truncated
+    lodsb
+    inc r12d
+    cmp al, 13
+    je .skip
+    cmp al, 10
+    je .out
+    cmp al, 9
+    jne .not_tab
+    mov al, ' '
+    call con_putc
+    call con_putc
+    call con_putc
+    jmp .out
+.not_tab:
+    cmp al, 32
+    jb .dot
+    cmp al, 126
+    jbe .out
+.dot:
+    mov al, '.'
+.out:
+    call con_putc
+.skip:
+    dec rcx
+    jnz .byte
+    jmp .chunk
+.truncated:
+    lea rsi, [s_truncated]
+    call con_puts
+    mov rax, [res_size]
+    call con_print_dec
+    lea rsi, [s_bytes_close]
+    call con_puts
+.done:
+    cmp dword [cur_col], 0
+    je .ret
+    mov al, 10
+    call con_putc
+.ret:
+    ret
+.io:
+    call io_error
+    jmp .done
+.usage:
+    lea rsi, [s_cat_usage]
+    jmp con_puts
+.is_dir:
+    lea rsi, [s_is_dir]
+    jmp con_puts
+
+cmd_vol:
+    call need_mount
+    jc .ret
+    lea rsi, [s_v_label]
+    call con_puts
+    call print_label
+    lea rsi, [s_v_index]
+    call con_puts
+    mov eax, [m_index]
+    call con_print_dec
+    lea rsi, [s_v_serial]
+    call con_puts
+    mov eax, [m_serial]
+    mov ecx, 8
+    call con_print_hex
+    lea rsi, [s_v_size]
+    call con_puts
+    mov rax, [m_vol_len]
+    mov cl, [m_bps_shift]
+    shl rax, cl
+    call print_size
+    lea rsi, [s_v_cluster]
+    call con_puts
+    mov rax, [m_cs]
+    call con_print_dec
+    lea rsi, [s_bytes]
+    call con_puts
+    lea rsi, [s_v_clusters]
+    call con_puts
+    mov eax, [m_clusters]
+    call con_print_dec
+
+    ; count free clusters by reading the whole FAT in 128 KB chunks
+    ; (or a cluster at a time if that buffer could not be allocated);
+    ; FAT entries 0 and 1 are reserved
+    mov rbx, [big_buf]
+    mov r15d, BIG_PAGES * 4096
+    test rbx, rbx
+    jnz .have_buf
+    mov rbx, [clus_buf]
+    mov r15, [m_cs]
+.have_buf:
+    mov r8, r15
+    shr r8, 2                   ; entries per chunk
+    mov cl, [m_bps_shift]
+    shr r15, cl                 ; sectors per chunk
+    xor r12d, r12d              ; free clusters
+    xor r13d, r13d              ; FAT entry index
+    mov r14d, [m_clusters]
+    add r14d, 2                 ; entries to examine
+    mov eax, [m_fat_off]        ; RAX = next FAT sector
+.chunk:
+    cmp r13d, r14d
+    jae .counted
+    mov ecx, r15d
+    mov rdi, rbx
+    call vol_read
+    jc .eol
+    add rax, r15
+    mov rsi, rbx
+    mov rcx, r8
+.entry:
+    cmp r13d, 2
+    jb .used
+    test dword [rsi], 0x0FFFFFFF
+    jnz .used
+    inc r12d
+.used:
+    add rsi, 4
+    inc r13d
+    cmp r13d, r14d
+    jae .counted
+    dec rcx
+    jnz .entry
+    jmp .chunk
+.counted:
+    lea rsi, [s_v_used]
+    call con_puts
+    mov eax, [m_clusters]
+    sub rax, r12
+    imul rax, [m_cs]
+    call print_size
+    lea rsi, [s_v_free]
+    call con_puts
+    mov rax, r12
+    imul rax, [m_cs]
+    call print_size
+.eol:
+    mov al, 10
+    call con_putc
+.ret:
+    ret
+
     align 0x1000, db 0
 text_end:
 
@@ -1444,6 +2736,59 @@ gop_guid:
     dw 0x23DC, 0x4A38
     db 0x96, 0xFB, 0x7A, 0xDE, 0xD0, 0x80, 0x51, 0x6A
 
+blkio_guid:                     ; EFI_BLOCK_IO_PROTOCOL
+    dd 0x964E5B21
+    dw 0x6459, 0x11D2
+    db 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B
+
+; ---- FAT32 driver state ----
+vol_count    dd 0
+vol_blkio    times MAX_VOLS dq 0
+handles_buf  dq 0
+handle_count dq 0
+sector_buf   dq 0               ; 4 KB page: boot sectors
+fat_buf      dq 0               ; 4 KB page: one cached FAT sector
+fat_cached   dq -1
+clus_buf     dq 0               ; one cluster
+clus_pages   dq 0
+io_status    dq 0
+mounted      db 0
+m_blkio      dq 0
+m_media_id   dd 0
+m_blk_shift  db 0
+m_bps_shift  db 0
+m_spc_shift  db 0
+m_cs         dq 0               ; cluster size in bytes
+m_fat_off    dd 0               ; first FAT sector
+m_data_off   dd 0               ; first sector of cluster 2
+m_clusters   dd 0
+m_root       dd 0
+m_serial     dd 0
+m_vol_len    dq 0               ; sectors
+m_index      dd 0
+m_label      times 16 db 0
+st_cluster   dd 0
+st_left      dq 0
+lfn_valid    db 0
+lfn_csum     db 0
+lfn_next     dd 0
+lfn_total    dd 0
+lfn_offsets  db 1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30
+ent_attr     dd 0
+ent_cluster  dd 0
+ent_size     dq 0
+ent_name     times 264 db 0
+res_cluster  dd 0
+res_attr     dd 0
+res_size     dq 0
+found        db 0
+ls_count     dd 0
+comp_buf     times 256 db 0
+path_buf     times PATH_MAX db 0
+canon_buf    times PATH_MAX db 0
+big_buf      dq 0
+cwd_path     times PATH_MAX db 0
+
 cmd_table:                      ; RVAs of name and handler
     dd s_c_help,     cmd_help
     dd s_c_clear,    cmd_clear
@@ -1458,6 +2803,15 @@ cmd_table:                      ; RVAs of name and handler
     dd s_c_shutdown, cmd_shutdown
     dd s_c_halt,     cmd_shutdown
     dd s_c_exit,     cmd_exit
+    dd s_c_disks,    cmd_disks
+    dd s_c_mount,    cmd_mount
+    dd s_c_ls,       cmd_ls
+    dd s_c_dir,      cmd_ls
+    dd s_c_cd,       cmd_cd
+    dd s_c_pwd,      cmd_pwd
+    dd s_c_cat,      cmd_cat
+    dd s_c_type,     cmd_cat
+    dd s_c_vol,      cmd_vol
     dd 0
 
 mandel_pal:
@@ -1472,7 +2826,8 @@ w_bad_format dw __utf16__(`AsmOS: unsupported framebuffer pixel format.\r\nPress
 s_brand    db 'AsmOS', 0
 s_title    db 'Terminal', 0
 s_gop_tag  db ' UEFI GOP', 0
-s_prompt   db 'asmos> ', 0
+s_prompt   db 'asmos', 0
+s_prompt_end db '> ', 0
 s_unknown  db 'Unknown command: ', 0
 s_banner1  db 'AsmOS 1.0 for UEFI - 64-bit long mode, 100% x86 assembly', 10, 0
 s_banner2  db 'Type "help" for a list of commands.', 10, 10, 0
@@ -1483,6 +2838,13 @@ s_help     db 'Commands:', 10
            db '  demo      full-screen colour test pattern', 10
            db '  time      read the real-time clock', 10
            db '  echo X    print X', 10
+           db '  ls [P]    list a folder (also: dir)', 10
+           db '  cd P      change folder ("cd .." goes up, "cd" alone to the root)', 10
+           db '  pwd       show the current folder', 10
+           db '  cat F     print a text file (also: type)', 10
+           db '  vol       volume details and free space', 10
+           db '  disks     list FAT32 volumes (rescans for new drives)', 10
+           db '  mount N   switch to volume N from "disks"', 10
            db '  clear     clear the terminal', 10
            db '  about     about AsmOS', 10
            db '  reboot    restart the machine', 10
@@ -1490,8 +2852,9 @@ s_help     db 'Commands:', 10
            db '  exit      return to the UEFI firmware', 10, 0
 s_about    db 'AsmOS for UEFI: a PE32+ UEFI application written entirely in', 10
            db 'NASM, header included. Display driver on the UEFI Graphics', 10
-           db 'Output Protocol framebuffer with a RAM back buffer.', 10
-           db 'No C, no libraries, no linker.', 10, 0
+           db 'Output Protocol framebuffer with a RAM back buffer. Its own', 10
+           db 'read-only FAT32 driver (long file names included) on top of', 10
+           db 'UEFI Block I/O. No C, no libraries, no linker.', 10, 0
 s_i_driver db 'Display driver : UEFI GOP linear framebuffer', 10, 0
 s_i_mode   db 'GOP mode       : ', 0
 s_of       db ' of ', 0
@@ -1511,9 +2874,42 @@ s_i_fw     db 10, 'Firmware       : ', 0
 s_rev      db ', revision ', 0
 s_i_mem    db 10, 'Usable memory  : ', 0
 s_mb       db ' MB', 0
+s_kb       db ' KB', 0
 s_i_kernel db 10, 'OS image size  : ', 0
 s_time     db 'Time: ', 0
 s_press_key db ' Press any key to return ', 0
+
+s_fs_banner    db 'FAT32 volume mounted: ', 0
+s_fs_banner2   db '. Try "ls", "cd" and "cat".', 10, 10, 0
+s_no_fs_banner db 'No FAT32 volume found. Plug one in and type "disks".', 10, 10, 0
+s_not_mounted  db 'No FAT32 volume mounted. Use "disks" and "mount N".', 10, 0
+s_no_label     db '(no label)', 0
+s_slash        db '/', 0
+s_not_found    db 'Not found: ', 0
+s_io_error     db 'Disk read error.', 10, 0
+s_no_vols      db 'No FAT32 volumes found.', 10, 0
+s_two_spaces   db '  ', 0
+s_vol_line     db ': FAT32, ', 0
+s_serial       db ', serial ', 0
+s_mounted_tag  db '  (mounted)', 0
+s_mounted_msg  db 'Mounted ', 0
+s_mount_usage  db 'Usage: mount N   (see "disks" for the numbers)', 10, 0
+s_mount_fail   db 'Could not mount that volume.', 10, 0
+s_not_dir      db 'Not a folder.', 10, 0
+s_is_dir       db 'That is a folder; use "ls" or "cd".', 10, 0
+s_empty        db '(empty)', 10, 0
+s_dir_tag      db '         <DIR>  ', 0
+s_truncated    db 10, '... (stopped after 64 KB; the file is ', 0
+s_bytes_close  db ' bytes)', 10, 0
+s_cat_usage    db 'Usage: cat FILE', 10, 0
+s_v_label      db 'Label          : ', 0
+s_v_index      db 10, 'Volume number  : ', 0
+s_v_serial     db 10, 'Serial         : ', 0
+s_v_size       db 10, 'Size           : ', 0
+s_v_cluster    db 10, 'Cluster size   : ', 0
+s_v_clusters   db 10, 'Clusters       : ', 0
+s_v_used       db 10, 'Used           : ', 0
+s_v_free       db 10, 'Free           : ', 0
 
 s_c_help     db 'help', 0
 s_c_clear    db 'clear', 0
@@ -1528,6 +2924,15 @@ s_c_reboot   db 'reboot', 0
 s_c_shutdown db 'shutdown', 0
 s_c_halt     db 'halt', 0
 s_c_exit     db 'exit', 0
+s_c_disks    db 'disks', 0
+s_c_mount    db 'mount', 0
+s_c_ls       db 'ls', 0
+s_c_dir      db 'dir', 0
+s_c_cd       db 'cd', 0
+s_c_pwd      db 'pwd', 0
+s_c_cat      db 'cat', 0
+s_c_type     db 'type', 0
+s_c_vol      db 'vol', 0
 
 status_str times 32 db 0
 num_buf    times 24 db 0
