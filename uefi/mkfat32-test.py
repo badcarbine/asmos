@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Build FAT32 test disks for AsmOS (needs mkfs.fat and mtools).
 
-usage: mkfat32-test.py BOOTX64.EFI BOOT_DISK.img DATA_DISK.img
+usage: mkfat32-test.py BOOTX64.EFI BOOT_DISK.img DATA_DISK.img [PROGRAMS_DIR]
 
 BOOT_DISK: MBR + one FAT32 partition (512-byte clusters, so folders span many
            clusters) holding EFI/BOOT/BOOTX64.EFI and test files: long names,
            a plain 8.3 name, nested folders, a deleted entry and a file whose
            clusters are scattered (fragmented).
 DATA_DISK: FAT32 with 4 KB clusters and no partition table ("superfloppy").
-Both are checked with fsck.fat.
+Both are checked with fsck.fat. With PROGRAMS_DIR, its *.bin files (assembled
+AsmOS programs) are copied to /programs on the boot disk.
 """
 import os, struct, subprocess, sys, tempfile
 
@@ -63,7 +64,7 @@ def fsck(img):
     if r.returncode:
         sys.exit(r.stdout + r.stderr)
 
-def boot_disk(efi, out):
+def boot_disk(efi, out, programs=None):
     part = out + ".part"
     open(part, "wb").truncate(48 << 20)
     run("mkfs.fat", "-F", "32", "-s", "1", "-n", "ASMOS BOOT", part)
@@ -82,6 +83,11 @@ def boot_disk(efi, out):
     put(part, "/Documents/fragmented.txt", lines.encode())
     run("mdel", "-i", part, "::/Documents/b.tmp")
     fragment(part, "/Documents/fragmented.txt")
+    if programs:
+        run("mmd", "-i", part, "::/programs")
+        for f in sorted(os.listdir(programs)):
+            if f.endswith(".bin"):
+                run("mcopy", "-i", part, os.path.join(programs, f), "::/programs/" + f)
     for i in range(40):                                  # make the root folder long
         put(part, f"/file number {i:02d}.txt", f"file {i}\r\n".encode())
     fsck(part)
@@ -104,6 +110,6 @@ def data_disk(out):
     fsck(out)
 
 if __name__ == "__main__":
-    boot_disk(sys.argv[1], sys.argv[2])
+    boot_disk(sys.argv[1], sys.argv[2], sys.argv[4] if len(sys.argv) > 4 else None)
     data_disk(sys.argv[3])
     print("ok")

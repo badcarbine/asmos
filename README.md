@@ -4,7 +4,7 @@ A tiny x86 operating system written entirely in NASM assembly, in two versions:
 
 | Version | File | For | Size |
 |---|---|---|---|
-| **UEFI** (64-bit) | `uefi/asmos-uefi.asm` -> `BOOTX64.EFI` | modern PCs, including UEFI-only ones | 28 KB |
+| **UEFI** (64-bit) | `uefi/asmos-uefi.asm` -> `BOOTX64.EFI` | modern PCs, including UEFI-only ones | 40 KB |
 | **Legacy BIOS** (32-bit) | `asmos.asm` -> `asmos.img` | older PCs, or newer ones with CSM/Legacy boot | 6 KB |
 
 ## UEFI version (use this on UEFI-only PCs)
@@ -40,6 +40,73 @@ is mounted at startup - normally the USB stick AsmOS booted from.
 Names are matched without regard to case. Characters outside ASCII are shown
 as `?`. Writing files is not supported yet.
 
+### Live assembler (`asm`)
+
+![asm](screenshots/uefi-asm.png)
+
+Type x86-64 instructions and they run immediately. AsmOS contains its own
+assembler: each line (several instructions separated by `;`) is encoded to
+machine code, shown, and executed with the prompt's own registers and private
+stack; the registers that changed and the flags are printed afterwards.
+
+- Instructions: `mov add sub adc sbb and or xor cmp test xchg lea inc dec neg
+  not mul imul div idiv shl sal shr sar rol ror rcl rcr push pop bswap bsf bsr
+  cqo cdq cpuid rdtsc clc stc cmc nop`
+- Operands: `rax`..`r15`, `eax`..`r15d`, numbers (`42`, `-7`, `0xff`, `'A'`)
+  and memory such as `[rsp+8]` or `[rbx+rcx*8+16]` (add `qword`/`dword` where
+  the size is not clear).
+- `? instruction` shows the machine code without running it.
+- `regs`, `stack`, `reset`, `help`, `exit`.
+- Jumps, calls and labels need a whole program (see `run`); `rsp` can only be
+  changed with `push`/`pop`.
+
+The encoder's output matches NASM byte for byte on the 82 instructions in
+`uefi/test-asm.py`, which also checks execution results.
+
+### Running programs (`run`)
+
+![run](screenshots/uefi-run.png)
+
+Write a program on your PC, assemble it with NASM, copy the `.bin` to the USB
+stick and run it:
+
+```bash
+nasm -f bin hello.asm -o hello.bin
+```
+
+```
+asmos:/> run hello.bin Ada
+```
+
+Programs start with `%include "asmos.inc"` (in `uefi/programs/`), which marks
+the file as an AsmOS program and defines the system calls. On entry `R15`
+points to the API table and `RSI` to the arguments; return with `ret` (`RAX` is
+the exit code). Call the system with `api NAME`; every call preserves all
+registers except `RAX`:
+
+| Call | Arguments |
+|---|---|
+| `PUTC`, `PUTS` | `RDI` = character / string address |
+| `PRINT_DEC`, `PRINT_HEX` | `RDI` = number |
+| `GETKEY` / `KEY` | returns a key in `RAX` (`KEY` returns 0 instead of waiting) |
+| `COLOR` | `RDI` = text colour `0xRRGGBB` |
+| `PIXEL` | `RDI` = x, `RSI` = y, `RDX` = colour |
+| `RECT` | `RDI` = x, `RSI` = y, `RDX` = width, `RCX` = height, `R8` = colour |
+| `CLEAR_SCREEN`, `CLEAR_TEXT` | - |
+| `SCREEN_SIZE` | returns width in `RAX`, height in `RDX` |
+| `SLEEP` | `RDI` = milliseconds |
+| `EXIT` | `RDI` = exit code |
+
+Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
+(arithmetic), `bounce` (animation; any key stops it) and `crash` (divides by
+zero on purpose).
+
+If a program - or a typed instruction - faults (divide by zero, bad memory
+access, invalid instruction...), AsmOS catches the CPU exception with its own
+interrupt handlers and reports it, with the offset in the file for programs,
+instead of hanging the machine. Programs run with full privileges, so a
+program that deliberately overwrites memory can still crash the PC.
+
 Build:
 
 ```bash
@@ -56,8 +123,10 @@ Put it on a USB stick (no Rufus or DD needed):
 5. Boot the PC and pick the USB stick in the boot menu.
 
 `uefi/test-uefi.py` boots it in QEMU with OVMF firmware and takes screenshots,
-and `uefi/mkfat32-test.py` builds FAT32 test disks (long names, nested
-folders, a fragmented file, a second drive) checked with `fsck.fat`.
+`uefi/mkfat32-test.py` builds FAT32 test disks (long names, nested folders, a
+fragmented file, a second drive, optionally the example programs) checked with
+`fsck.fat`, and `uefi/test-asm.py` tests the live assembler against NASM (it
+needs a build made with `-DSERIAL_TEST`).
 Both are for Linux/macOS:
 
 ```bash

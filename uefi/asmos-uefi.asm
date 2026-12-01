@@ -39,6 +39,7 @@ BS_ALLOC_POOL   equ 64
 BS_FREE_POOL    equ 72
 BS_WAIT_EVENT   equ 96
 BS_HANDLE_PROT  equ 152
+BS_STALL        equ 248
 BS_WATCHDOG     equ 256
 BS_LOCATE_HBUF  equ 312
 BS_LOCATE_PROT  equ 320
@@ -220,6 +221,7 @@ entry:
     jc .bad_format
     call mem_init
     call fs_init
+    call exec_init
     call draw_desktop
     call con_clear
     call print_banner
@@ -1056,6 +1058,16 @@ shell:
     lea rsi, [s_prompt_end]
     mov eax, 0x50FA7B
     call con_puts_color
+    call read_line
+    call run_command
+    jmp .prompt
+
+; Read a line from the keyboard into line_buf (zero-terminated, trailing
+; spaces removed), with Backspace editing.
+read_line:
+    push rax
+    push rbx
+    push rcx
     xor ecx, ecx
     lea rbx, [line_buf]
 .key:
@@ -1087,8 +1099,10 @@ shell:
     mov byte [rbx + rcx], 0
     mov al, 10
     call con_putc
-    call run_command
-    jmp .prompt
+    pop rcx
+    pop rbx
+    pop rax
+    ret
 
 run_command:
     lea rsi, [line_buf]
@@ -2676,6 +2690,2533 @@ cmd_vol:
 .ret:
     ret
 
+; =============================================================================
+;  Catching CPU exceptions in user code
+;
+;  While a program or a typed instruction runs, AsmOS loads its own copy of
+;  the firmware's interrupt table with the CPU-exception entries pointing
+;  here. A fault (divide by zero, bad memory access, invalid opcode, ...)
+;  then returns to the shell with a message instead of hanging the machine.
+; =============================================================================
+
+%macro EXC_STUB 1
+exc_stub_%1:
+%if %1 = 8 || (%1 >= 10 && %1 <= 14) || %1 = 17
+%else
+    push 0                      ; dummy error code
+%endif
+    push %1
+    jmp exc_common
+%endmacro
+
+EXC_STUB 0
+EXC_STUB 1
+EXC_STUB 3
+EXC_STUB 4
+EXC_STUB 5
+EXC_STUB 6
+EXC_STUB 7
+EXC_STUB 10
+EXC_STUB 11
+EXC_STUB 12
+EXC_STUB 13
+EXC_STUB 14
+EXC_STUB 16
+EXC_STUB 17
+EXC_STUB 19
+
+; Stack: vector, error code, RIP, CS, RFLAGS, ...
+exc_common:
+    mov rax, [rsp]
+    mov [exc_vector], rax
+    mov rax, [rsp + 16]
+    mov [exc_rip], rax
+    mov rax, cr2
+    mov [exc_cr2], rax
+    lidt [fw_idtr]
+    mov rsp, [recover_rsp]
+    jmp [recover_rip]
+
+; Copy the firmware IDT and point the exception vectors at our stubs.
+exc_install:
+    SAVE
+    sidt [fw_idtr]
+    movzx ecx, word [fw_idtr]
+    inc ecx
+    cmp ecx, 4096
+    jbe .size_ok
+    mov ecx, 4096
+.size_ok:
+    mov rsi, [fw_idtr + 2]
+    mov rdi, [idt_page]
+    push rcx
+    rep movsb
+    pop rcx
+    dec ecx
+    mov [our_idtr], cx
+    mov rax, [idt_page]
+    mov [our_idtr + 2], rax
+    mov bx, cs
+    lea rsi, [exc_vectors]
+    lea r8, [img_base]
+.loop:
+    mov eax, [rsi]
+    cmp eax, -1
+    je .load
+    mov edx, eax
+    shl edx, 4
+    add edx, 15
+    movzx ecx, word [our_idtr]
+    cmp edx, ecx
+    ja .next
+    mov edx, [rsi + 4]
+    add rdx, r8                 ; handler address
+    mov rdi, [idt_page]
+    shl eax, 4
+    add rdi, rax
+    mov [rdi], dx               ; offset 15..0
+    mov [rdi + 2], bx           ; code selector
+    mov word [rdi + 4], 0x8E00  ; present, interrupt gate
+    shr rdx, 16
+    mov [rdi + 6], dx           ; offset 31..16
+    shr rdx, 16
+    mov [rdi + 8], edx          ; offset 63..32
+    mov dword [rdi + 12], 0
+.next:
+    add rsi, 8
+    jmp .loop
+.load:
+    lidt [our_idtr]
+    RESTORE
+    ret
+
+exc_remove:
+    lidt [fw_idtr]
+    ret
+
+; Print "#GP (general protection fault)" for exc_vector
+print_exception:
+    SAVE
+    mov rax, [exc_vector]
+    cmp rax, 19
+    ja .unknown
+    lea rdx, [exc_names]
+    mov eax, [rdx + rax * 4]
+    test eax, eax
+    jz .unknown
+    lea rsi, [img_base]
+    add rsi, rax
+    jmp .p
+.unknown:
+    lea rsi, [s_exc_unknown]
+.p:
+    mov eax, 0xFF6B6B
+    call con_puts_color
+    cmp qword [exc_vector], 14  ; page fault: show the address
+    jne .done
+    lea rsi, [s_exc_addr]
+    call con_puts
+    mov rax, [exc_cr2]
+    mov ecx, 16
+    call con_print_hex
+.done:
+    RESTORE
+    ret
+
+; =============================================================================
+;  Program loader: run FILE [arguments]
+;
+;  A program is a flat binary built with  nasm -f bin  that starts with the
+;  8 bytes "ASMOSPRG" (programs/asmos.inc adds them). It is loaded into
+;  fresh memory and called at offset 8 with
+;      R15 = API table    RSI = argument string
+;  and returns with RET (RAX = exit code). See programs/asmos.inc for the API.
+; =============================================================================
+PROG_MAX equ 1024 * 1024
+
+cmd_run:
+    cmp qword [idt_page], 0
+    je .no_mem
+    call need_mount
+    jc .ret
+    cmp byte [rsi], 0
+    je .usage
+    lea rdi, [run_name]         ; first word = file name, rest = arguments
+    xor ecx, ecx
+.name:
+    mov al, [rsi]
+    test al, al
+    jz .named
+    cmp al, ' '
+    je .named
+    cmp ecx, 255
+    jae .name_skip
+    mov [rdi + rcx], al
+    inc ecx
+.name_skip:
+    inc rsi
+    jmp .name
+.named:
+    mov byte [rdi + rcx], 0
+.args:
+    cmp byte [rsi], ' '
+    jne .args_done
+    inc rsi
+    jmp .args
+.args_done:
+    mov [run_args], rsi
+    lea rsi, [run_name]
+    call resolve_arg
+    jc .ret
+    test dword [res_attr], 0x10
+    jnz .is_dir
+    mov rax, [res_size]
+    cmp rax, 8
+    jbe .not_prog
+    cmp rax, PROG_MAX
+    ja .too_big
+    add rax, 4095
+    shr rax, 12
+    mov [prog_pages], rax
+    xor ecx, ecx                ; AllocatePages(AnyPages, EfiLoaderCode, ...)
+    mov edx, 1                  ; loader *code*: executable memory
+    mov r8, rax
+    lea r9, [prog_base]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jnz .no_mem
+
+    mov eax, [res_cluster]      ; read the whole file
+    mov rdx, [res_size]
+    call stream_start
+    mov rdi, [prog_base]
+.read:
+    call stream_next
+    jc .io
+    test rcx, rcx
+    jz .loaded
+    mov rsi, [clus_buf]
+    rep movsb
+    jmp .read
+.loaded:
+    mov rax, [prog_base]
+    mov rdx, 'ASMOSPRG'
+    cmp [rax], rdx
+    je run_program
+    lea rsi, [s_not_prog]
+    call con_puts
+    jmp run_finish
+.io:
+    call io_error
+    jmp run_finish
+.ret:
+    ret
+.usage:
+    lea rsi, [s_run_usage]
+    jmp con_puts
+.is_dir:
+    lea rsi, [s_is_dir]
+    jmp con_puts
+.not_prog:
+    lea rsi, [s_not_prog]
+    jmp con_puts
+.too_big:
+    lea rsi, [s_too_big]
+    jmp con_puts
+.no_mem:
+    lea rsi, [s_no_mem]
+    jmp con_puts
+
+run_program:
+    SAVE
+    pushfq
+    pop qword [saved_flags]
+    mov [recover_rsp], rsp
+    lea rax, [run_crashed]
+    mov [recover_rip], rax
+    mov byte [gfx_used], 0
+    call exc_install
+    mov [run_rsp], rsp
+    and rsp, -16
+    lea r15, [api_table]
+    mov rsi, [run_args]
+    mov rax, [prog_base]
+    add rax, 8
+    cld
+    call rax
+run_returned:                   ; normal return, or API exit
+    mov rsp, [run_rsp]
+    mov [run_exit], rax
+    call exc_remove
+    push qword [saved_flags]
+    popfq
+    RESTORE
+    cmp qword [run_exit], 0
+    je run_finish
+    lea rsi, [s_exit_code]
+    call con_puts
+    mov rax, [run_exit]
+    call con_print_dec
+    mov al, ']'
+    call con_putc
+    mov al, 10
+    call con_putc
+    jmp run_finish
+
+run_crashed:                    ; CPU exception inside the program
+    push qword [saved_flags]
+    popfq
+    RESTORE
+    cmp dword [cur_col], 0
+    je .crash_msg
+    mov al, 10
+    call con_putc
+.crash_msg:
+    lea rsi, [s_crashed]
+    call con_puts
+    call print_exception
+    lea rsi, [s_crash_at]
+    call con_puts
+    mov rax, [exc_rip]
+    sub rax, [prog_base]
+    mov ecx, 8
+    call con_print_hex
+    lea rsi, [s_crash_end]
+    call con_puts
+
+run_finish:
+    mov rcx, [prog_base]
+    mov rdx, [prog_pages]
+    mov rax, [bs]
+    EFI [rax + BS_FREE_PAGES]
+    cmp byte [gfx_used], 0
+    je .ret
+    jmp wait_and_restore
+.ret:
+    ret
+
+; ---- API for programs: all registers preserved except RAX ----
+api_putc:                       ; RDI = character
+    push rax
+    mov eax, edi
+    call con_putc
+    pop rax
+    ret
+
+api_puts:                       ; RDI = zero-terminated string
+    push rsi
+    mov rsi, rdi
+    call con_puts
+    pop rsi
+    ret
+
+api_print_dec:                  ; RDI = unsigned number
+    push rax
+    mov rax, rdi
+    call con_print_dec
+    pop rax
+    ret
+
+api_print_hex:                  ; RDI = number (16 hex digits)
+    push rax
+    push rcx
+    mov rax, rdi
+    mov ecx, 16
+    call con_print_hex
+    pop rcx
+    pop rax
+    ret
+
+api_getkey:                     ; -> RAX = key (waits)
+    call kbd_getchar
+    movzx eax, al
+    ret
+
+api_key:                        ; -> RAX = key, or 0 if none is waiting
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+.again:
+    mov rcx, [conin]
+    lea rdx, [key]
+    EFI [rcx + CONIN_READKEY]
+    test rax, rax
+    jnz .none
+    movzx eax, word [key + 2]
+    cmp eax, 13
+    jne .not_cr
+    mov eax, 10
+.not_cr:
+    test eax, eax               ; a special key (arrows, ...): try again
+    jz .again
+    cmp eax, 126
+    ja .again
+    jmp .ret
+.none:
+    xor eax, eax
+.ret:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    ret
+
+api_color:                      ; RDI = 0xRRGGBB text colour
+    mov [con_fg], edi
+    ret
+
+api_pixel:                      ; RDI = x, RSI = y, RDX = 0xRRGGBB
+    SAVE
+    cmp rdi, [fb_w]
+    jae .done
+    cmp rsi, [fb_h]
+    jae .done
+    mov byte [gfx_used], 1
+    mov eax, edx
+    call conv
+    mov ecx, eax
+    mov eax, edi
+    mov ebx, esi
+    call pixel_addr
+    mov [rdi], ecx              ; back buffer
+    cmp byte [have_back], 0
+    je .done
+    sub rdi, [back]             ; and straight to the screen
+    add rdi, [fb_addr]
+    mov [rdi], ecx
+.done:
+    RESTORE
+    ret
+
+api_rect:                       ; RDI = x, RSI = y, RDX = w, RCX = h, R8 = colour
+    SAVE
+    mov byte [gfx_used], 1
+    mov r10, rdx
+    mov r11, rcx
+    mov eax, edi
+    mov ebx, esi
+    mov ecx, r10d
+    mov edx, r11d
+    mov esi, r8d
+    call fill_rect
+    RESTORE
+    ret
+
+api_clear_screen:               ; fill the whole screen with black
+    SAVE
+    mov byte [gfx_used], 1
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    mov edx, [fb_h]
+    xor esi, esi
+    call fill_rect
+    RESTORE
+    ret
+
+api_screen_size:                ; -> RAX = width, RDX = height
+    mov rax, [fb_w]
+    mov rdx, [fb_h]
+    ret
+
+api_sleep:                      ; RDI = milliseconds
+    SAVE
+    imul rcx, rdi, 1000         ; BS->Stall(microseconds)
+    mov rax, [bs]
+    EFI [rax + BS_STALL]
+    RESTORE
+    ret
+
+api_exit:                       ; RDI = exit code; does not return
+    mov rax, rdi
+    jmp run_returned
+
+api_clear_text:                 ; clear the terminal window
+    jmp con_clear
+
+; Fill api_table with absolute addresses (the image can load anywhere).
+api_init:
+    push rax
+    push rcx
+    push rsi
+    push rdi
+    lea rsi, [api_rvas]
+    lea rdi, [api_table]
+.l:
+    mov eax, [rsi]
+    test eax, eax
+    jz .done
+    lea rcx, [img_base]
+    add rax, rcx
+    mov [rdi], rax
+    add rsi, 4
+    add rdi, 8
+    jmp .l
+.done:
+    pop rdi
+    pop rsi
+    pop rcx
+    pop rax
+    ret
+
+; =============================================================================
+;  Live assembler: the "asm" prompt
+;
+;  Each line (one or more instructions separated by ';') is assembled into
+;  x86-64 machine code by the encoder below, run immediately with the
+;  prompt's own register set and stack, and the changed registers shown.
+; =============================================================================
+OP_TYPE  equ 0
+OP_SIZE  equ 1                  ; 64 / 32 (register), or explicit memory size
+OP_REG   equ 2
+OP_BASE  equ 3                  ; 0xFF = none
+OP_INDEX equ 4                  ; 0xFF = none
+OP_SCALE equ 5                  ; log2
+OP_VAL   equ 8                  ; immediate or displacement
+T_REG    equ 1
+T_MEM    equ 2
+T_IMM    equ 3
+T_CL     equ 4
+ENC_MAX  equ 200
+ASM_STACK_PAGES equ 4
+
+%macro ASM_FAIL 1
+    lea rax, [%1]
+    mov [asm_err], rax
+    stc
+    ret
+%endmacro
+
+; One-time setup: executable page, private stack, IDT copy buffer
+asm_init:
+    cmp byte [asm_ready], 0
+    jne .ok
+    xor ecx, ecx
+    mov edx, 1                  ; EfiLoaderCode: executable
+    mov r8d, 1
+    lea r9, [exec_page]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jnz .fail
+    xor ecx, ecx
+    mov edx, 2
+    mov r8d, ASM_STACK_PAGES
+    lea r9, [ustack_base]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jnz .fail
+    mov rax, [ustack_base]      ; start 64 bytes below the end, so [rsp]
+    add rax, ASM_STACK_PAGES * 4096 - 64  ; and [rsp+8].. stay in our memory
+    mov [ustack_top], rax
+    mov byte [asm_ready], 1
+    call asm_reset
+.ok:
+    clc
+    ret
+.fail:
+    stc
+    ret
+
+asm_reset:
+    push rax
+    push rcx
+    push rdi
+    lea rdi, [ureg]
+    xor eax, eax
+    mov ecx, 17
+    rep stosq
+    mov rdi, [ustack_base]      ; empty, zeroed stack
+    mov ecx, ASM_STACK_PAGES * 512
+    rep stosq
+    mov rax, [ustack_top]
+    mov [ureg + 4 * 8], rax
+    mov qword [ureg + 16 * 8], 0x202
+    pop rdi
+    pop rcx
+    pop rax
+    ret
+
+cmd_asm:
+    cmp qword [idt_page], 0
+    je .no_mem
+    call asm_init
+    jc .no_mem
+    lea rsi, [s_asm_intro]
+    call con_puts
+.loop:
+    lea rsi, [s_asm_prompt]
+    mov eax, 0xC792EA
+    call con_puts_color
+    call read_line
+    call asm_lowercase
+    lea rsi, [line_buf]
+.skip:
+    cmp byte [rsi], ' '
+    jne .skipped
+    inc rsi
+    jmp .skip
+.skipped:
+    cmp byte [rsi], 0
+    je .loop
+    lea rdx, [s_c_exit]
+    call word_is
+    je .ret
+    lea rdx, [s_c_quit]
+    call word_is
+    je .ret
+    lea rdx, [s_c_regs]
+    call word_is
+    je .regs
+    lea rdx, [s_c_stack]
+    call word_is
+    je .stack
+    lea rdx, [s_c_reset]
+    call word_is
+    je .reset
+    lea rdx, [s_c_help]
+    call word_is
+    je .help
+    mov byte [asm_dry], 0
+    cmp byte [rsi], '?'         ; "?" in front: show the code, don't run it
+    jne .run
+    mov byte [asm_dry], 1
+    mov byte [rsi], ' '
+.run:
+    call asm_line
+    jmp .loop
+.regs:
+    call asm_show_regs
+    jmp .loop
+.stack:
+    call asm_show_stack
+    jmp .loop
+.reset:
+    call asm_reset
+    lea rsi, [s_asm_reset]
+    call con_puts
+    jmp .loop
+.help:
+    lea rsi, [s_asm_help]
+    call con_puts
+    jmp .loop
+.ret:
+    ret
+.no_mem:
+    lea rsi, [s_no_mem]
+    jmp con_puts
+
+; ZF=1 if the line at RSI is exactly the word at RDX
+word_is:
+    push rax
+    push rcx
+    xor ecx, ecx
+.l:
+    mov al, [rdx + rcx]
+    test al, al
+    jz .end
+    cmp al, [rsi + rcx]
+    jne .ret
+    inc ecx
+    jmp .l
+.end:
+    cmp byte [rsi + rcx], 0
+.ret:
+    pop rcx
+    pop rax
+    ret
+
+; Lower-case line_buf, except inside 'quotes'
+asm_lowercase:
+    push rax
+    push rsi
+    lea rsi, [line_buf]
+    xor ah, ah                  ; inside quotes?
+.l:
+    mov al, [rsi]
+    test al, al
+    jz .done
+    cmp al, "'"
+    jne .not_quote
+    xor ah, 1
+.not_quote:
+    test ah, ah
+    jnz .next
+    cmp al, 'A'
+    jb .next
+    cmp al, 'Z'
+    ja .next
+    add byte [rsi], 32
+.next:
+    inc rsi
+    jmp .l
+.done:
+    pop rsi
+    pop rax
+    ret
+
+; Assemble, run and report one input line
+asm_line:
+    SAVE
+    mov dword [enc_len], 0
+    lea rsi, [line_buf]
+.stmt:
+    call skip_spaces
+    mov al, [rsi]
+    test al, al
+    jz .assembled
+    cmp al, ';'
+    jne .one
+    inc rsi
+    jmp .stmt
+.one:
+    call asm_statement
+    jc .error
+    cmp dword [enc_len], ENC_MAX
+    jae .too_long
+    jmp .stmt
+.assembled:
+    cmp dword [enc_len], 0
+    je .done
+%ifdef SERIAL_TEST
+    call serial_bytes
+%endif
+    call asm_show_bytes
+    cmp byte [asm_dry], 0
+    jne .done
+    mov rdi, [exec_page]        ; machine code, then  jmp [rip+0] ; dq return
+    lea rsi, [enc_buf]
+    mov ecx, [enc_len]
+    rep movsb
+    mov word [rdi], 0x25FF
+    mov dword [rdi + 2], 0
+    lea rax, [asm_exec_return]
+    mov [rdi + 6], rax
+    lea rsi, [ureg]             ; remember the registers before running
+    lea rdi, [uprev]
+    mov ecx, 17
+    rep movsq
+    call asm_exec
+    jc .fault
+    call asm_check_stack
+%ifdef SERIAL_TEST
+    call serial_regs
+%endif
+    call asm_show_changes
+    jmp .done
+.fault:
+%ifdef SERIAL_TEST
+    mov al, 'X'
+    call serial_tag
+    mov rax, [exc_vector]
+    call serial_hex
+    mov al, 10
+    call serial_out
+%endif
+    lea rsi, [s_asm_fault]
+    call con_puts
+    call print_exception
+    lea rsi, [s_asm_fault2]
+    call con_puts
+    jmp .done
+.too_long:
+    lea rax, [s_err_long]
+    mov [asm_err], rax
+.error:
+%ifdef SERIAL_TEST
+    mov al, 'E'
+    call serial_tag
+    mov al, 10
+    call serial_out
+%endif
+    lea rsi, [s_asm_error]
+    mov eax, 0xFF6B6B
+    call con_puts_color
+    mov rsi, [asm_err]
+    call con_puts
+    mov al, 10
+    call con_putc
+.done:
+    RESTORE
+    ret
+
+%ifdef SERIAL_TEST
+; Test builds only: report assembler results on COM1 for automated checks.
+serial_out:                     ; AL
+    push rax
+    push rdx
+    mov ah, al
+    mov dx, 0x3FD
+.wait:
+    in al, dx
+    test al, 0x20
+    jz .wait
+    mov dx, 0x3F8
+    mov al, ah
+    out dx, al
+    pop rdx
+    pop rax
+    ret
+serial_tag:                     ; "@@" + AL + " "
+    push rax
+    mov al, '@'
+    call serial_out
+    call serial_out
+    pop rax
+    call serial_out
+    mov al, ' '
+    jmp serial_out
+serial_hex:                     ; RAX as 16 hex digits
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    mov rdx, rax
+    lea rbx, [hex_digits]
+    mov ecx, 16
+.l:
+    rol rdx, 4
+    mov eax, edx
+    and eax, 15
+    mov al, [rbx + rax]
+    call serial_out
+    loop .l
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+serial_bytes:                   ; "@@B 4801D8"
+    SAVE
+    mov al, 'B'
+    call serial_tag
+    lea rsi, [enc_buf]
+    mov ecx, [enc_len]
+    lea rbx, [hex_digits]
+.l:
+    movzx eax, byte [rsi]
+    shr eax, 4
+    mov al, [rbx + rax]
+    call serial_out
+    movzx eax, byte [rsi]
+    and eax, 15
+    mov al, [rbx + rax]
+    call serial_out
+    inc rsi
+    loop .l
+    mov al, 10
+    call serial_out
+    RESTORE
+    ret
+serial_regs:                    ; "@@R rax rcx ... r15 flags"
+    SAVE
+    mov al, 'R'
+    call serial_tag
+    xor ecx, ecx
+    lea rsi, [ureg]
+.l:
+    mov rax, [rsi + rcx * 8]
+    call serial_hex
+    mov al, ' '
+    call serial_out
+    inc ecx
+    cmp ecx, 17
+    jb .l
+    mov al, 10
+    call serial_out
+    RESTORE
+    ret
+%endif
+
+skip_spaces:
+    cmp byte [rsi], ' '
+    jne .ret
+    inc rsi
+    jmp skip_spaces
+.ret:
+    ret
+
+; Run the code in exec_page with the prompt's registers. CF=1 on a fault.
+asm_exec:
+    SAVE
+    pushfq
+    pop qword [saved_flags]
+    mov [recover_rsp], rsp
+    lea rax, [asm_exec_fault]
+    mov [recover_rip], rax
+    call exc_install
+    mov [host_rsp], rsp
+    mov rax, [ureg + 16 * 8]
+    and eax, 0x8D5              ; arithmetic flags only; interrupts on
+    or eax, 0x202
+    mov rsp, [ureg + 4 * 8]
+    push rax
+    popfq
+    mov rax, [ureg + 0 * 8]
+    mov rcx, [ureg + 1 * 8]
+    mov rdx, [ureg + 2 * 8]
+    mov rbx, [ureg + 3 * 8]
+    mov rbp, [ureg + 5 * 8]
+    mov rsi, [ureg + 6 * 8]
+    mov rdi, [ureg + 7 * 8]
+    mov r8,  [ureg + 8 * 8]
+    mov r9,  [ureg + 9 * 8]
+    mov r10, [ureg + 10 * 8]
+    mov r11, [ureg + 11 * 8]
+    mov r12, [ureg + 12 * 8]
+    mov r13, [ureg + 13 * 8]
+    mov r14, [ureg + 14 * 8]
+    mov r15, [ureg + 15 * 8]
+    jmp [exec_page]
+asm_exec_return:
+    mov [ureg + 0 * 8], rax
+    mov [ureg + 1 * 8], rcx
+    mov [ureg + 2 * 8], rdx
+    mov [ureg + 3 * 8], rbx
+    mov [ureg + 4 * 8], rsp
+    mov [ureg + 5 * 8], rbp
+    mov [ureg + 6 * 8], rsi
+    mov [ureg + 7 * 8], rdi
+    mov [ureg + 8 * 8], r8
+    mov [ureg + 9 * 8], r9
+    mov [ureg + 10 * 8], r10
+    mov [ureg + 11 * 8], r11
+    mov [ureg + 12 * 8], r12
+    mov [ureg + 13 * 8], r13
+    mov [ureg + 14 * 8], r14
+    mov [ureg + 15 * 8], r15
+    pushfq
+    pop qword [ureg + 16 * 8]
+    mov rsp, [host_rsp]
+    call exc_remove
+    push qword [saved_flags]
+    popfq
+    RESTORE
+    clc
+    ret
+asm_exec_fault:
+    push qword [saved_flags]
+    popfq
+    RESTORE
+    stc
+    ret
+
+; Keep the private stack pointer inside its pages
+asm_check_stack:
+    push rax
+    push rdx
+    mov rax, [ureg + 4 * 8]
+    mov rdx, [ustack_base]
+    add rdx, 256
+    cmp rax, rdx
+    jb .reset
+    mov rdx, [ustack_top]
+    cmp rax, rdx
+    jbe .ok
+.reset:
+    mov rdx, [ustack_top]
+    mov [ureg + 4 * 8], rdx
+    push rsi
+    lea rsi, [s_stack_reset]
+    call con_puts
+    pop rsi
+.ok:
+    pop rdx
+    pop rax
+    ret
+
+; ---- statement parser ----
+
+; RSI = statement text -> machine code appended to enc_buf. CF=1 on error.
+asm_statement:
+    mov qword [mnemonic], 0
+    xor ecx, ecx
+.mn:
+    mov al, [rsi]
+    call is_alnum
+    jne .mn_end
+    cmp ecx, 8
+    jae .mn_skip
+    lea rdx, [mnemonic]
+    mov [rdx + rcx], al
+.mn_skip:
+    inc ecx
+    inc rsi
+    jmp .mn
+.mn_end:
+    test ecx, ecx
+    jz .expected
+    cmp ecx, 8
+    ja .unknown
+    mov rax, [mnemonic]         ; look the instruction up first
+    lea rbx, [mn_table]
+.find:
+    mov rdx, [rbx]
+    test rdx, rdx
+    jz .unknown
+    cmp rdx, rax
+    je .found
+    add rbx, 16
+    jmp .find
+.found:
+    mov [mn_entry], rbx
+    mov dword [nops], 0
+.operand:
+    call skip_spaces
+    mov al, [rsi]
+    test al, al
+    jz .dispatch
+    cmp al, ';'
+    je .dispatch
+    cmp dword [nops], 3
+    jae .too_many
+    mov eax, [nops]
+    shl eax, 4
+    lea rdi, [asm_ops]
+    add rdi, rax
+    call parse_operand
+    jc .ret
+    inc dword [nops]
+    call skip_spaces
+    mov al, [rsi]
+    cmp al, ','
+    jne .after
+    inc rsi
+    jmp .operand
+.after:
+    test al, al
+    jz .dispatch
+    cmp al, ';'
+    je .dispatch
+    ASM_FAIL s_err_syntax
+.dispatch:
+    mov rbx, [mn_entry]
+    mov r12d, [rbx + 12]        ; parameter
+    mov eax, [rbx + 8]
+    lea rdx, [img_base]
+    add rax, rdx
+    lea r13, [asm_ops]
+    lea r14, [asm_ops + 16]
+    lea r15, [asm_ops + 32]
+    push rsi
+    call rax
+    pop rsi
+.ret:
+    ret
+.expected:
+    ASM_FAIL s_err_expected
+.unknown:
+    mov rax, [mnemonic]         ; jumps, calls and returns get an explanation
+    cmp al, 'j'
+    je .flow
+    cmp rax, 'call'
+    je .flow
+    cmp rax, 'ret'
+    je .flow
+    cmp rax, 'loop'
+    je .flow
+    ASM_FAIL s_err_unknown
+.flow:
+    ASM_FAIL s_err_flow
+.too_many:
+    ASM_FAIL s_err_ops
+
+; AL -> ZF=1 if a-z or 0-9
+is_alnum:
+    cmp al, 'a'
+    jb .digit
+    cmp al, 'z'
+    jbe .yes
+    jmp .no
+.digit:
+    cmp al, '0'
+    jb .no
+    cmp al, '9'
+    jbe .yes
+.no:
+    push rax
+    or al, 1                    ; ZF=0 (AL != 0 after OR 1)
+    pop rax
+    ret
+.yes:
+    cmp al, al
+    ret
+
+; RSI -> RAX = up to 8 alphanumeric characters packed little-endian
+; (0 if longer), RSI advanced past the word.
+read_word:
+    push rcx
+    push rdx
+    xor edx, edx
+    xor ecx, ecx
+.l:
+    mov al, [rsi]
+    call is_alnum
+    jne .end
+    cmp ecx, 8
+    jae .skip
+    push rcx
+    shl ecx, 3
+    movzx rax, al
+    shl rax, cl
+    or rdx, rax
+    pop rcx
+.skip:
+    inc ecx
+    inc rsi
+    jmp .l
+.end:
+    mov rax, rdx
+    cmp ecx, 8
+    jbe .ret
+    xor eax, eax
+.ret:
+    pop rdx
+    pop rcx
+    ret
+
+; RAX = packed word -> CF=0, EDX = register number, ECX = size (64/32);
+; or ECX = 8 for "cl". CF=1 if not a register.
+lookup_reg:
+    push rbx
+    lea rbx, [reg64_names]
+    xor edx, edx
+.r64:
+    cmp rax, [rbx + rdx * 8]
+    je .is64
+    inc edx
+    cmp edx, 16
+    jb .r64
+    lea rbx, [reg32_names]
+    xor edx, edx
+.r32:
+    cmp rax, [rbx + rdx * 8]
+    je .is32
+    inc edx
+    cmp edx, 16
+    jb .r32
+    cmp rax, 'cl'
+    je .is_cl
+    pop rbx
+    stc
+    ret
+.is64:
+    mov ecx, 64
+    jmp .ok
+.is32:
+    mov ecx, 32
+    jmp .ok
+.is_cl:
+    mov edx, 1
+    mov ecx, 8
+.ok:
+    pop rbx
+    clc
+    ret
+
+; RSI = text -> RAX = number (decimal, 0x hex, 'c' character, optional '-')
+parse_number:
+    push rbx
+    push rcx
+    push rdx
+    xor ebx, ebx                ; negative?
+    cmp byte [rsi], '-'
+    jne .sign_done
+    inc ebx
+    inc rsi
+    call skip_spaces
+.sign_done:
+    xor eax, eax
+    cmp byte [rsi], "'"
+    je .char
+    cmp byte [rsi], '0'
+    jne .dec
+    cmp byte [rsi + 1], 'x'
+    jne .dec
+    add rsi, 2
+    xor ecx, ecx                ; digits seen
+.hex:
+    movzx edx, byte [rsi]
+    sub edx, '0'
+    cmp edx, 9
+    jbe .hex_digit
+    sub edx, 'a' - '0'
+    cmp edx, 5
+    ja .hex_end
+    add edx, 10
+.hex_digit:
+    shl rax, 4
+    or rax, rdx
+    inc ecx
+    inc rsi
+    jmp .hex
+.hex_end:
+    test ecx, ecx
+    jz .bad
+    jmp .end
+.dec:
+    movzx edx, byte [rsi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .bad
+.dec_loop:
+    movzx edx, byte [rsi]
+    sub edx, '0'
+    cmp edx, 9
+    ja .end
+    imul rax, rax, 10
+    add rax, rdx
+    inc rsi
+    jmp .dec_loop
+.char:
+    movzx eax, byte [rsi + 1]
+    cmp byte [rsi + 2], "'"
+    jne .bad
+    add rsi, 3
+.end:
+    push rax
+    mov al, [rsi]               ; "12abc" is not a number
+    call is_alnum
+    pop rax
+    je .bad
+    test ebx, ebx
+    jz .ok
+    neg rax
+.ok:
+    pop rdx
+    pop rcx
+    pop rbx
+    clc
+    ret
+.bad:
+    pop rdx
+    pop rcx
+    pop rbx
+    ASM_FAIL s_err_number
+
+; RSI = text, RDI = operand slot -> slot filled, RSI advanced. CF on error.
+parse_operand:
+    xor eax, eax
+    mov [rdi], rax
+    mov [rdi + 8], rax
+    mov byte [rdi + OP_BASE], 0xFF
+    mov byte [rdi + OP_INDEX], 0xFF
+    call skip_spaces
+    push rsi
+    call read_word
+    mov rdx, 'qword'
+    cmp rax, rdx
+    je .size64
+    mov rdx, 'dword'
+    cmp rax, rdx
+    je .size32
+    pop rsi                     ; not a size keyword: start again
+    jmp .kind
+.size64:
+    add rsp, 8
+    mov byte [rdi + OP_SIZE], 64
+    jmp .ptr
+.size32:
+    add rsp, 8
+    mov byte [rdi + OP_SIZE], 32
+.ptr:
+    call skip_spaces
+    push rsi
+    call read_word
+    cmp rax, 'ptr'
+    je .ptr_ok
+    pop rsi
+    jmp .need_mem
+.ptr_ok:
+    add rsp, 8
+.need_mem:
+    call skip_spaces
+    cmp byte [rsi], '['
+    jne .need_bracket
+    jmp parse_mem
+.kind:
+    mov al, [rsi]
+    cmp al, '['
+    je parse_mem
+    cmp al, 'a'
+    jb .number
+    cmp al, 'z'
+    ja .number
+    call read_word
+    call lookup_reg
+    jc .not_reg
+    cmp ecx, 8
+    je .cl
+    mov byte [rdi + OP_TYPE], T_REG
+    mov [rdi + OP_SIZE], cl
+    mov [rdi + OP_REG], dl
+    clc
+    ret
+.cl:
+    mov byte [rdi + OP_TYPE], T_CL
+    clc
+    ret
+.number:
+    call parse_number
+    jc .ret
+    mov byte [rdi + OP_TYPE], T_IMM
+    mov [rdi + OP_VAL], rax
+    clc
+.ret:
+    ret
+.not_reg:
+    ASM_FAIL s_err_operand
+.need_bracket:
+    ASM_FAIL s_err_bracket
+
+; RSI at '[' -> memory operand [base + index*scale + disp]
+parse_mem:
+    inc rsi
+    mov byte [rdi + OP_TYPE], T_MEM
+    xor r9d, r9d                ; displacement
+    xor r10d, r10d              ; terms seen
+.term:
+    call skip_spaces
+    cmp byte [rsi], ']'
+    je .close
+    xor r11d, r11d              ; sign: 0 = +, 1 = -
+    test r10d, r10d
+    jz .first
+    mov al, [rsi]
+    cmp al, '+'
+    je .plus
+    cmp al, '-'
+    jne .syntax
+    inc r11d
+.plus:
+    inc rsi
+    call skip_spaces
+.first:
+    inc r10d
+    mov al, [rsi]
+    cmp al, 'a'
+    jb .num
+    cmp al, 'z'
+    ja .num
+    call read_word              ; a register
+    call lookup_reg
+    jc .bad_reg
+    cmp ecx, 64
+    jne .bad_reg
+    test r11d, r11d
+    jnz .syntax                 ; "- reg" is not allowed
+    call skip_spaces
+    cmp byte [rsi], '*'
+    je .scaled
+    cmp byte [rdi + OP_BASE], 0xFF
+    jne .as_index
+    mov [rdi + OP_BASE], dl
+    jmp .term
+.as_index:
+    cmp byte [rdi + OP_INDEX], 0xFF
+    jne .syntax
+    mov [rdi + OP_INDEX], dl
+    jmp .term
+.scaled:
+    inc rsi
+    call skip_spaces
+    push rdx
+    call parse_number
+    pop rdx
+    jc .ret
+    cmp byte [rdi + OP_INDEX], 0xFF
+    jne .syntax
+    mov [rdi + OP_INDEX], dl
+    mov ecx, 0
+    cmp rax, 1
+    je .scale
+    inc ecx
+    cmp rax, 2
+    je .scale
+    inc ecx
+    cmp rax, 4
+    je .scale
+    inc ecx
+    cmp rax, 8
+    jne .bad_scale
+.scale:
+    mov [rdi + OP_SCALE], cl
+    jmp .term
+.num:
+    call parse_number
+    jc .ret
+    test r11d, r11d
+    jz .add
+    neg rax
+.add:
+    add r9, rax
+    jmp .term
+.close:
+    test r10d, r10d
+    jz .syntax
+    inc rsi
+    movsxd rax, r9d             ; displacement must fit 32 bits
+    cmp rax, r9
+    jne .range
+    mov [rdi + OP_VAL], r9
+    cmp byte [rdi + OP_INDEX], 4 ; [rax+rsp] -> [rsp+rax]
+    jne .ok
+    cmp byte [rdi + OP_SCALE], 0
+    jne .ok
+    mov al, [rdi + OP_BASE]
+    cmp al, 4
+    je .ok
+    mov byte [rdi + OP_BASE], 4
+    mov [rdi + OP_INDEX], al
+.ok:
+    clc
+.ret:
+    ret
+.syntax:
+    ASM_FAIL s_err_mem
+.bad_reg:
+    ASM_FAIL s_err_mem_reg
+.bad_scale:
+    ASM_FAIL s_err_scale
+.range:
+    ASM_FAIL s_err_range
+
+; ---- encoder ----
+
+emit_byte:                      ; AL
+    push rdx
+    push rbx
+    mov edx, [enc_len]
+    cmp edx, ENC_MAX
+    jae .full
+    lea rbx, [enc_buf]
+    mov [rbx + rdx], al
+.full:
+    inc dword [enc_len]
+    pop rbx
+    pop rdx
+    clc                         ; handlers tail-call this: report success
+    ret
+
+emit_imm32:                     ; EAX
+    push rax
+    push rcx
+    mov ecx, 4
+.l:
+    call emit_byte
+    shr eax, 8
+    loop .l
+    pop rcx
+    pop rax
+    clc
+    ret
+
+emit_imm64:                     ; RAX
+    push rax
+    push rcx
+    mov ecx, 8
+.l:
+    call emit_byte
+    shr rax, 8
+    loop .l
+    pop rcx
+    pop rax
+    clc
+    ret
+
+; Emit [REX] opcode ModRM [SIB] [disp] for an r/m operand.
+; RDI = r/m operand, EDX = reg field (register or /digit), R8D = REX.W,
+; ECX = opcode (two bytes if > 0xFF, high byte first). CF on error.
+enc_rm:
+    push rax
+    push rbx
+    mov eax, 0x40
+    test r8d, r8d
+    jz .w_done
+    or eax, 8
+.w_done:
+    test edx, 8
+    jz .r_done
+    or eax, 4
+.r_done:
+    cmp byte [rdi + OP_TYPE], T_MEM
+    je .mem_rex
+    test byte [rdi + OP_REG], 8
+    jz .rex
+    or eax, 1
+    jmp .rex
+.mem_rex:
+    movzx ebx, byte [rdi + OP_BASE]
+    cmp ebx, 0xFF
+    je .no_b
+    test ebx, 8
+    jz .no_b
+    or eax, 1
+.no_b:
+    movzx ebx, byte [rdi + OP_INDEX]
+    cmp ebx, 0xFF
+    je .rex
+    test ebx, 8
+    jz .rex
+    or eax, 2
+.rex:
+    cmp eax, 0x40
+    je .opcode
+    call emit_byte
+.opcode:
+    cmp ecx, 0xFF
+    jbe .op1
+    mov eax, ecx
+    shr eax, 8
+    call emit_byte
+.op1:
+    mov eax, ecx
+    call emit_byte
+    cmp byte [rdi + OP_TYPE], T_MEM
+    je .mem
+    mov eax, edx                ; register operand: mod = 11
+    and eax, 7
+    shl eax, 3
+    or eax, 0xC0
+    movzx ebx, byte [rdi + OP_REG]
+    and ebx, 7
+    or eax, ebx
+    call emit_byte
+    pop rbx
+    pop rax
+    clc
+    ret
+.mem:
+    call enc_mem
+    pop rbx
+    pop rax
+    ret
+
+; ModRM/SIB/displacement for memory operand RDI with reg field EDX
+enc_mem:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    movzx r9d, byte [rdi + OP_BASE]
+    movzx r10d, byte [rdi + OP_INDEX]
+    movzx r11d, byte [rdi + OP_SCALE]
+    mov rcx, [rdi + OP_VAL]
+    mov ebx, edx
+    and ebx, 7
+    shl ebx, 3
+    cmp r10d, 4
+    je .bad                     ; rsp cannot be an index register
+    cmp r9d, 0xFF
+    jne .base
+    mov eax, ebx                ; no base: mod 00, SIB with base 101 + disp32
+    or eax, 4
+    call emit_byte
+    mov eax, r11d
+    shl eax, 6
+    mov edx, 4
+    cmp r10d, 0xFF
+    je .nb_idx
+    mov edx, r10d
+    and edx, 7
+.nb_idx:
+    shl edx, 3
+    or eax, edx
+    or eax, 5
+    call emit_byte
+    jmp .disp32
+.base:
+    xor r8d, r8d                ; mod
+    mov eax, r9d
+    and eax, 7
+    test rcx, rcx
+    jnz .nonzero
+    cmp eax, 5                  ; rbp/r13 always need a displacement
+    jne .mod_done
+    mov r8d, 1
+    jmp .mod_done
+.nonzero:
+    movsx rax, cl
+    cmp rax, rcx
+    jne .d32
+    mov r8d, 1
+    jmp .mod_done
+.d32:
+    mov r8d, 2
+.mod_done:
+    mov eax, r8d
+    shl eax, 6
+    or eax, ebx
+    cmp r10d, 0xFF
+    jne .sib
+    mov edx, r9d
+    and edx, 7
+    cmp edx, 4                  ; rsp/r12 as base need a SIB byte
+    je .sib
+    or eax, edx
+    call emit_byte
+    jmp .disp
+.sib:
+    or eax, 4
+    call emit_byte
+    mov eax, r11d
+    shl eax, 6
+    mov edx, 4
+    cmp r10d, 0xFF
+    je .sib_idx
+    mov edx, r10d
+    and edx, 7
+.sib_idx:
+    shl edx, 3
+    or eax, edx
+    mov edx, r9d
+    and edx, 7
+    or eax, edx
+    call emit_byte
+.disp:
+    cmp r8d, 1
+    jb .ok
+    ja .disp32
+    mov eax, ecx
+    call emit_byte
+    jmp .ok
+.disp32:
+    mov eax, ecx
+    call emit_imm32
+.ok:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    clc
+    ret
+.bad:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ASM_FAIL s_err_index
+
+; R8D = 1 if operand RDI is 64-bit
+op_w:
+    xor r8d, r8d
+    cmp byte [rdi + OP_SIZE], 64
+    sete r8b
+    ret
+
+; Immediate in operand RDI checked for an operand of ECX bits (32/64):
+; RAX = value (sign-extended). CF on overflow.
+get_imm:
+    push rdx
+    mov rax, [rdi + OP_VAL]
+    cmp ecx, 32
+    je .s32
+    movsxd rdx, eax
+    cmp rdx, rax
+    jne .range
+    jmp .ok
+.s32:
+    mov rdx, rax
+    sar rdx, 32
+    jz .fits32
+    cmp rdx, -1
+    jne .range
+    test eax, eax
+    jns .range
+.fits32:
+    movsxd rax, eax
+.ok:
+    pop rdx
+    clc
+    ret
+.range:
+    pop rdx
+    ASM_FAIL s_err_imm
+
+; CF if the first operand is rsp (the prompt manages the stack pointer)
+deny_rsp:
+    cmp byte [r13 + OP_TYPE], T_REG
+    jne .ok
+    cmp byte [r13 + OP_REG], 4
+    jne .ok
+    ASM_FAIL s_err_rsp
+.ok:
+    clc
+    ret
+
+; Operand size of an r/m operand (register size, or explicit memory size)
+; -> ECX = 32/64. CF if a memory operand has no size.
+rm_size:
+    movzx ecx, byte [rdi + OP_SIZE]
+    test ecx, ecx
+    jnz .ok
+    ASM_FAIL s_err_size
+.ok:
+    clc
+    ret
+
+; Two-operand reg/mem forms: ECX = opcode for "r/m, reg", R9D = opcode for
+; "reg, r/m"
+binop_regmem:
+    movzx eax, byte [r13 + OP_TYPE]
+    movzx ebx, byte [r14 + OP_TYPE]
+    cmp ebx, T_REG
+    jne .b_not_reg
+    cmp eax, T_MEM
+    je .rm_reg_mem
+    cmp eax, T_REG
+    jne .bad
+    mov al, [r13 + OP_SIZE]
+    cmp al, [r14 + OP_SIZE]
+    jne .mismatch
+    jmp .rm_reg
+.rm_reg_mem:
+    mov al, [r13 + OP_SIZE]
+    test al, al
+    jz .rm_reg
+    cmp al, [r14 + OP_SIZE]
+    jne .mismatch
+.rm_reg:
+    mov rdi, r14
+    call op_w
+    mov rdi, r13
+    movzx edx, byte [r14 + OP_REG]
+    jmp enc_rm
+.b_not_reg:
+    cmp ebx, T_MEM
+    jne .bad
+    cmp eax, T_REG
+    jne .bad
+    mov al, [r14 + OP_SIZE]
+    test al, al
+    jz .reg_rm
+    cmp al, [r13 + OP_SIZE]
+    jne .mismatch
+.reg_rm:
+    mov rdi, r13
+    call op_w
+    mov rdi, r14
+    movzx edx, byte [r13 + OP_REG]
+    mov ecx, r9d
+    jmp enc_rm
+.bad:
+    ASM_FAIL s_err_operands
+.mismatch:
+    ASM_FAIL s_err_mismatch
+
+need2:
+    cmp dword [nops], 2
+    je .ok
+    ASM_FAIL s_err_need2
+.ok:
+    clc
+    ret
+
+need1:
+    cmp dword [nops], 1
+    je .ok
+    ASM_FAIL s_err_need1
+.ok:
+    clc
+    ret
+
+; ---- instruction handlers (R12D = table parameter) ----
+
+h_alu:                          ; add or adc sbb and sub xor cmp  (R12 = 0..7)
+    call need2
+    jc .ret
+    cmp r12d, 7                 ; cmp only reads its first operand
+    je .allowed
+    call deny_rsp
+    jc .ret
+.allowed:
+    cmp byte [r14 + OP_TYPE], T_IMM
+    je .imm
+    mov ecx, r12d
+    shl ecx, 3
+    lea r9d, [ecx + 3]
+    inc ecx
+    jmp binop_regmem
+.imm:
+    mov rdi, r13
+    cmp byte [rdi + OP_TYPE], T_IMM
+    je .bad
+    cmp byte [rdi + OP_TYPE], T_CL
+    je .bad
+    call rm_size
+    jc .ret
+    mov rdi, r14
+    call get_imm
+    jc .ret
+    mov rbx, rax
+    mov rdi, r13
+    call op_w
+    mov edx, r12d
+    movsx rax, bl
+    cmp rax, rbx
+    jne .imm32
+    mov ecx, 0x83
+    call enc_rm
+    jc .ret
+    mov eax, ebx
+    jmp emit_byte
+.imm32:
+    cmp byte [rdi + OP_TYPE], T_REG ; rax/eax: shorter 05+8n form
+    jne .long
+    cmp byte [rdi + OP_REG], 0
+    jne .long
+    test r8d, r8d
+    jz .acc
+    mov eax, 0x48
+    call emit_byte
+.acc:
+    mov eax, r12d
+    shl eax, 3
+    add eax, 5
+    call emit_byte
+    mov eax, ebx
+    jmp emit_imm32
+.long:
+    mov ecx, 0x81
+    call enc_rm
+    jc .ret
+    mov eax, ebx
+    call emit_imm32
+    clc
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+
+h_mov:
+    call need2
+    jc .ret
+    call deny_rsp
+    jc .ret
+    cmp byte [r14 + OP_TYPE], T_IMM
+    je .imm
+    mov ecx, 0x89
+    mov r9d, 0x8B
+    jmp binop_regmem
+.imm:
+    mov rdi, r13
+    cmp byte [rdi + OP_TYPE], T_REG
+    je .reg_imm
+    cmp byte [rdi + OP_TYPE], T_MEM
+    jne .bad
+    call rm_size
+    jc .ret
+    mov rdi, r14
+    call get_imm
+    jc .ret
+    mov rbx, rax
+    mov rdi, r13
+    call op_w
+    xor edx, edx
+    mov ecx, 0xC7
+    call enc_rm
+    jc .ret
+    mov eax, ebx
+    call emit_imm32
+    clc
+    ret
+.reg_imm:
+    movzx edx, byte [rdi + OP_REG]
+    cmp byte [rdi + OP_SIZE], 32
+    je .reg32
+    mov rax, [r14 + OP_VAL]
+    mov rbx, rax
+    shr rbx, 32
+    jz .reg32                   ; fits in 32 unsigned bits: mov r32 zero-extends
+    movsxd rbx, eax
+    cmp rbx, rax
+    jne .imm64
+    mov r8d, 1                  ; fits 32 bits: C7 /0 (sign-extended)
+    xor edx, edx
+    mov ecx, 0xC7
+    call enc_rm
+    mov eax, ebx
+    call emit_imm32
+    clc
+    ret
+.imm64:
+    mov rbx, rax                ; REX.W B8+r imm64
+    mov eax, 0x48
+    test edx, 8
+    jz .rex64
+    or eax, 1
+.rex64:
+    call emit_byte
+    mov eax, edx
+    and eax, 7
+    add eax, 0xB8
+    call emit_byte
+    mov rax, rbx
+    call emit_imm64
+    clc
+    ret
+.reg32:
+    mov ecx, 32
+    mov rdi, r14
+    call get_imm
+    jc .ret
+    mov rbx, rax
+    test edx, 8
+    jz .no_rex32
+    mov eax, 0x41
+    call emit_byte
+.no_rex32:
+    mov eax, edx
+    and eax, 7
+    add eax, 0xB8
+    call emit_byte
+    mov eax, ebx
+    call emit_imm32
+    clc
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+
+h_test:
+    call need2
+    jc .ret
+    cmp byte [r14 + OP_TYPE], T_IMM
+    je .imm
+    mov ecx, 0x85               ; 85 /r is symmetric: either order works
+    mov r9d, 0x85
+    jmp binop_regmem
+.imm:
+    mov rdi, r13
+    cmp byte [rdi + OP_TYPE], T_REG
+    je .imm_ok
+    cmp byte [rdi + OP_TYPE], T_MEM
+    jne .bad
+.imm_ok:
+    call rm_size
+    jc .ret
+    mov rdi, r14
+    call get_imm
+    jc .ret
+    mov rbx, rax
+    mov rdi, r13
+    call op_w
+    cmp byte [rdi + OP_TYPE], T_REG ; rax/eax: short A9 form
+    jne .long
+    cmp byte [rdi + OP_REG], 0
+    jne .long
+    test r8d, r8d
+    jz .acc
+    mov eax, 0x48
+    call emit_byte
+.acc:
+    mov eax, 0xA9
+    call emit_byte
+    mov eax, ebx
+    jmp emit_imm32
+.long:
+    xor edx, edx
+    mov ecx, 0xF7
+    call enc_rm
+    jc .ret
+    mov eax, ebx
+    call emit_imm32
+    clc
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+
+h_xchg:
+    call need2
+    jc .ret
+    call deny_rsp
+    jc .ret
+    cmp byte [r14 + OP_TYPE], T_REG
+    jne .go
+    cmp byte [r14 + OP_REG], 4
+    je .rsp
+    cmp byte [r13 + OP_TYPE], T_REG ; two registers: first one in the reg
+    jne .go                         ; field, as NASM does
+    xchg r13, r14
+.go:
+    mov ecx, 0x87
+    mov r9d, 0x87
+    jmp binop_regmem
+.ret:
+    ret
+.rsp:
+    ASM_FAIL s_err_rsp
+
+h_lea:
+    call need2
+    jc .ret
+    call deny_rsp
+    jc .ret
+    cmp byte [r13 + OP_TYPE], T_REG
+    jne .bad
+    cmp byte [r14 + OP_TYPE], T_MEM
+    jne .bad
+    mov rdi, r13
+    call op_w
+    mov rdi, r14
+    movzx edx, byte [r13 + OP_REG]
+    mov ecx, 0x8D
+    jmp enc_rm
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+
+h_imul:
+    cmp dword [nops], 1
+    jne .two
+    mov r12d, 0x0500 | 0xF7     ; imul r/m: F7 /5
+    jmp h_unary
+.two:
+    call deny_rsp
+    jc .ret
+    cmp byte [r13 + OP_TYPE], T_REG
+    jne .bad
+    mov al, [r14 + OP_TYPE]
+    cmp al, T_REG
+    je .src_ok
+    cmp al, T_MEM
+    jne .bad
+.src_ok:
+    cmp byte [r14 + OP_TYPE], T_REG
+    jne .size_ok
+    mov al, [r13 + OP_SIZE]
+    cmp al, [r14 + OP_SIZE]
+    jne .mismatch
+.size_ok:
+    mov rdi, r13
+    call op_w
+    mov rdi, r14
+    movzx edx, byte [r13 + OP_REG]
+    cmp dword [nops], 3
+    je .three
+    mov ecx, 0x0FAF             ; imul reg, r/m
+    jmp enc_rm
+.three:
+    cmp byte [r15 + OP_TYPE], T_IMM
+    jne .bad
+    push rdi
+    push rdx
+    push r8
+    movzx ecx, byte [r13 + OP_SIZE]
+    mov rdi, r15
+    call get_imm
+    pop r8
+    pop rdx
+    pop rdi
+    jc .ret
+    mov rbx, rax
+    movsx rax, bl
+    cmp rax, rbx
+    jne .imm32
+    mov ecx, 0x6B
+    call enc_rm
+    jc .ret
+    mov eax, ebx
+    jmp emit_byte
+.imm32:
+    mov ecx, 0x69
+    call enc_rm
+    jc .ret
+    mov eax, ebx
+    call emit_imm32
+    clc
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+.mismatch:
+    ASM_FAIL s_err_mismatch
+
+h_unary:                        ; R12 = opcode | /digit << 8
+    call need1
+    jc .ret
+    call deny_rsp
+    jc .ret
+    mov rdi, r13
+    mov al, [rdi + OP_TYPE]
+    cmp al, T_REG
+    je .ok
+    cmp al, T_MEM
+    jne .bad
+.ok:
+    call rm_size
+    jc .ret
+    call op_w
+    mov edx, r12d
+    shr edx, 8
+    movzx ecx, r12b
+    jmp enc_rm
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+
+h_shift:                        ; R12 = /digit
+    call need2
+    jc .ret
+    call deny_rsp
+    jc .ret
+    mov rdi, r13
+    mov al, [rdi + OP_TYPE]
+    cmp al, T_REG
+    je .ok
+    cmp al, T_MEM
+    jne .bad
+.ok:
+    call rm_size
+    jc .ret
+    call op_w
+    mov edx, r12d
+    cmp byte [r14 + OP_TYPE], T_CL
+    je .by_cl
+    cmp byte [r14 + OP_TYPE], T_IMM
+    jne .bad
+    mov rbx, [r14 + OP_VAL]
+    cmp rbx, 63
+    ja .range
+    cmp rbx, 1
+    je .by_one
+    mov ecx, 0xC1
+    call enc_rm
+    jc .ret
+    mov eax, ebx
+    jmp emit_byte
+.by_one:
+    mov ecx, 0xD1
+    jmp enc_rm
+.by_cl:
+    mov ecx, 0xD3
+    jmp enc_rm
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_shift
+.range:
+    ASM_FAIL s_err_imm
+
+h_push:
+    call need1
+    jc .ret
+    mov al, [r13 + OP_TYPE]
+    cmp al, T_REG
+    je .reg
+    cmp al, T_IMM
+    je .imm
+    cmp al, T_MEM
+    jne .bad
+    mov rdi, r13                ; push qword [mem]: FF /6
+    xor r8d, r8d
+    mov edx, 6
+    mov ecx, 0xFF
+    jmp enc_rm
+.reg:
+    cmp byte [r13 + OP_SIZE], 64
+    jne .need64
+    movzx edx, byte [r13 + OP_REG]
+    mov ebx, 0x50
+    jmp push_pop_reg
+.imm:
+    mov rdi, r13
+    mov ecx, 64
+    call get_imm
+    jc .ret
+    mov rbx, rax
+    movsx rax, bl
+    cmp rax, rbx
+    jne .imm32
+    mov eax, 0x6A
+    call emit_byte
+    mov eax, ebx
+    jmp emit_byte
+.imm32:
+    mov eax, 0x68
+    call emit_byte
+    mov eax, ebx
+    call emit_imm32
+    clc
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+.need64:
+    ASM_FAIL s_err_push64
+
+h_pop:
+    call need1
+    jc .ret
+    call deny_rsp
+    jc .ret
+    mov al, [r13 + OP_TYPE]
+    cmp al, T_REG
+    je .reg
+    cmp al, T_MEM
+    jne .bad
+    mov rdi, r13                ; pop qword [mem]: 8F /0
+    xor r8d, r8d
+    xor edx, edx
+    mov ecx, 0x8F
+    jmp enc_rm
+.reg:
+    cmp byte [r13 + OP_SIZE], 64
+    jne .need64
+    movzx edx, byte [r13 + OP_REG]
+    mov ebx, 0x58
+    jmp push_pop_reg
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+.need64:
+    ASM_FAIL s_err_push64
+
+push_pop_reg:                   ; EBX = 50/58, EDX = register
+    test edx, 8
+    jz .no_rex
+    mov eax, 0x41
+    call emit_byte
+.no_rex:
+    mov eax, edx
+    and eax, 7
+    add eax, ebx
+    call emit_byte
+    clc
+    ret
+
+h_bswap:
+    call need1
+    jc .ret
+    call deny_rsp
+    jc .ret
+    cmp byte [r13 + OP_TYPE], T_REG
+    jne .bad
+    movzx edx, byte [r13 + OP_REG]
+    mov eax, 0x40
+    cmp byte [r13 + OP_SIZE], 64
+    jne .w
+    or eax, 8
+.w:
+    test edx, 8
+    jz .b
+    or eax, 1
+.b:
+    cmp eax, 0x40
+    je .op
+    call emit_byte
+.op:
+    mov eax, 0x0F
+    call emit_byte
+    mov eax, edx
+    and eax, 7
+    add eax, 0xC8
+    call emit_byte
+    clc
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+
+h_bitscan:                      ; bsf / bsr reg, r/m  (R12 = BC / BD)
+    call need2
+    jc .ret
+    call deny_rsp
+    jc .ret
+    cmp byte [r13 + OP_TYPE], T_REG
+    jne .bad
+    mov al, [r14 + OP_TYPE]
+    cmp al, T_MEM
+    je .ok
+    cmp al, T_REG
+    jne .bad
+    mov al, [r13 + OP_SIZE]
+    cmp al, [r14 + OP_SIZE]
+    jne .bad
+.ok:
+    mov rdi, r13
+    call op_w
+    mov rdi, r14
+    movzx edx, byte [r13 + OP_REG]
+    mov ecx, 0x0F00
+    or ecx, r12d
+    jmp enc_rm
+.ret:
+    ret
+.bad:
+    ASM_FAIL s_err_operands
+
+h_fixed:                        ; R12 = length | bytes << 8
+    cmp dword [nops], 0
+    jne .bad
+    movzx ecx, r12b
+    mov ebx, r12d
+.l:
+    shr ebx, 8
+    mov eax, ebx
+    call emit_byte
+    dec ecx
+    jnz .l
+    clc
+    ret
+.bad:
+    ASM_FAIL s_err_no_ops
+
+; ---- output ----
+
+; AL -> two hex digits
+con_hex2:
+    push rax
+    push rbx
+    push rcx
+    lea rbx, [hex_digits]
+    mov ecx, eax
+    shr eax, 4
+    and eax, 15
+    mov al, [rbx + rax]
+    call con_putc
+    mov eax, ecx
+    and eax, 15
+    mov al, [rbx + rax]
+    call con_putc
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+asm_show_bytes:
+    SAVE
+    push qword [con_fg]
+    mov dword [con_fg], 0x7A8899
+    lea rsi, [s_two_spaces]
+    call con_puts
+    lea rsi, [enc_buf]
+    mov ecx, [enc_len]
+.l:
+    lodsb
+    call con_hex2
+    mov al, ' '
+    call con_putc
+    loop .l
+    mov al, 10
+    call con_putc
+    pop qword [con_fg]
+    RESTORE
+    ret
+
+; EDX = register number -> its name
+print_reg_name:
+    push rax
+    push rsi
+    lea rsi, [reg64_names]
+    mov rax, [rsi + rdx * 8]
+    mov [tmp_name], rax
+    mov byte [tmp_name + 8], 0
+    lea rsi, [tmp_name]
+    call con_puts
+    cmp edx, 8                  ; pad "r8"/"r9" to three characters
+    je .pad
+    cmp edx, 9
+    jne .done
+.pad:
+    mov al, ' '
+    call con_putc
+.done:
+    pop rsi
+    pop rax
+    ret
+
+; RAX -> signed decimal
+con_print_sdec:
+    push rax
+    test rax, rax
+    jns .pos
+    push rax
+    mov al, '-'
+    call con_putc
+    pop rax
+    neg rax
+.pos:
+    call con_print_dec
+    pop rax
+    ret
+
+print_flags:
+    SAVE
+    lea rsi, [s_flags]
+    call con_puts
+    mov rbx, [ureg + 16 * 8]
+    lea rsi, [flag_list]
+.l:
+    movzx ecx, byte [rsi]       ; bit number, then 2-letter name
+    cmp ecx, 0xFF
+    je .done
+    mov al, [rsi + 1]
+    call con_putc
+    mov al, [rsi + 2]
+    call con_putc
+    mov al, '='
+    call con_putc
+    mov eax, '0'
+    bt rbx, rcx
+    adc eax, 0
+    call con_putc
+    mov al, ' '
+    call con_putc
+    add rsi, 3
+    jmp .l
+.done:
+    mov al, 10
+    call con_putc
+    RESTORE
+    ret
+
+asm_show_changes:
+    SAVE
+    xor edx, edx
+    xor ebx, ebx                ; any change?
+.l:
+    lea rsi, [ureg]
+    mov rax, [rsi + rdx * 8]
+    lea rsi, [uprev]
+    cmp rax, [rsi + rdx * 8]
+    je .next
+    inc ebx
+    lea rsi, [s_two_spaces]
+    call con_puts
+    push rax
+    mov eax, 0x7FDBFF
+    push qword [con_fg]
+    mov [con_fg], eax
+    call print_reg_name
+    pop qword [con_fg]
+    pop rax
+    lea rsi, [s_equals]
+    call con_puts
+    mov ecx, 16
+    call con_print_hex
+    lea rsi, [s_paren]
+    call con_puts
+    call con_print_sdec
+    mov al, ')'
+    call con_putc
+    mov al, 10
+    call con_putc
+.next:
+    inc edx
+    cmp edx, 16
+    jb .l
+    test ebx, ebx
+    jnz .flags
+    lea rsi, [s_no_change]
+    call con_puts
+.flags:
+    call print_flags
+    RESTORE
+    ret
+
+asm_show_regs:
+    SAVE
+    xor edx, edx
+.l:
+    lea rsi, [s_two_spaces]
+    call con_puts
+    call print_reg_name
+    mov al, ' '
+    call con_putc
+    lea rsi, [ureg]
+    mov rax, [rsi + rdx * 8]
+    mov ecx, 16
+    call con_print_hex
+    inc edx
+    test edx, 1
+    jz .eol
+    lea rsi, [s_two_spaces]
+    call con_puts
+    jmp .next
+.eol:
+    mov al, 10
+    call con_putc
+.next:
+    cmp edx, 16
+    jb .l
+    call print_flags
+    RESTORE
+    ret
+
+asm_show_stack:
+    SAVE
+    mov rsi, [ureg + 4 * 8]
+    mov rdi, [ustack_top]
+    cmp rsi, rdi
+    jb .some
+    lea rsi, [s_stack_empty]
+    call con_puts
+    jmp .done
+.some:
+    xor ebx, ebx                ; offset
+.l:
+    cmp rsi, rdi
+    jae .done
+    cmp ebx, 8 * 12
+    jae .more
+    push rsi
+    lea rsi, [s_stack_line]
+    call con_puts
+    mov eax, ebx
+    mov ecx, 2
+    call con_print_hex
+    lea rsi, [s_stack_mid]
+    call con_puts
+    pop rsi
+    mov rax, [rsi]
+    mov ecx, 16
+    call con_print_hex
+    mov al, 10
+    call con_putc
+    add rsi, 8
+    add ebx, 8
+    jmp .l
+.more:
+    lea rsi, [s_stack_more]
+    call con_puts
+.done:
+    RESTORE
+    ret
+
+; One-time setup for user code: IDT copy buffer and the API table
+exec_init:
+    lea r9, [idt_page]
+    call alloc_page
+    jnc .ok
+    mov qword [idt_page], 0
+.ok:
+    call api_init
+    ret
+
     align 0x1000, db 0
 text_end:
 
@@ -2812,6 +5353,8 @@ cmd_table:                      ; RVAs of name and handler
     dd s_c_cat,      cmd_cat
     dd s_c_type,     cmd_cat
     dd s_c_vol,      cmd_vol
+    dd s_c_run,      cmd_run
+    dd s_c_asm,      cmd_asm
     dd 0
 
 mandel_pal:
@@ -2845,6 +5388,8 @@ s_help     db 'Commands:', 10
            db '  vol       volume details and free space', 10
            db '  disks     list FAT32 volumes (rescans for new drives)', 10
            db '  mount N   switch to volume N from "disks"', 10
+           db '  asm       live assembler: type x86-64 instructions, run them', 10
+           db '  run F     run an assembled program from the disk', 10
            db '  clear     clear the terminal', 10
            db '  about     about AsmOS', 10
            db '  reboot    restart the machine', 10
@@ -2933,6 +5478,217 @@ s_c_pwd      db 'pwd', 0
 s_c_cat      db 'cat', 0
 s_c_type     db 'type', 0
 s_c_vol      db 'vol', 0
+s_c_run      db 'run', 0
+s_c_asm      db 'asm', 0
+s_c_quit     db 'quit', 0
+s_c_regs     db 'regs', 0
+s_c_stack    db 'stack', 0
+s_c_reset    db 'reset', 0
+
+
+; ---- user code: exceptions, program loader, live assembler ----
+idt_page     dq 0
+fw_idtr      dw 0
+             dq 0
+our_idtr     dw 0
+             dq 0
+exc_vector   dq 0
+exc_rip      dq 0
+exc_cr2      dq 0
+recover_rsp  dq 0
+recover_rip  dq 0
+saved_flags  dq 0
+host_rsp     dq 0
+run_rsp      dq 0
+run_exit     dq 0
+run_args     dq 0
+prog_base    dq 0
+prog_pages   dq 0
+gfx_used     db 0
+run_name     times 256 db 0
+
+api_table    times 16 dq 0
+api_rvas:                       ; order = offsets in programs/asmos.inc
+    dd api_putc, api_puts, api_print_dec, api_print_hex
+    dd api_getkey, api_key, api_color, api_pixel
+    dd api_rect, api_clear_screen, api_screen_size, api_sleep
+    dd api_exit, api_clear_text, 0
+
+exc_vectors:
+    dd 0, exc_stub_0
+    dd 1, exc_stub_1
+    dd 3, exc_stub_3
+    dd 4, exc_stub_4
+    dd 5, exc_stub_5
+    dd 6, exc_stub_6
+    dd 7, exc_stub_7
+    dd 10, exc_stub_10
+    dd 11, exc_stub_11
+    dd 12, exc_stub_12
+    dd 13, exc_stub_13
+    dd 14, exc_stub_14
+    dd 16, exc_stub_16
+    dd 17, exc_stub_17
+    dd 19, exc_stub_19
+    dd -1, 0
+exc_names:
+    dd s_exc_0, s_exc_1, 0, s_exc_3, s_exc_4, s_exc_5, s_exc_6, s_exc_7
+    dd 0, 0, s_exc_10, s_exc_11, s_exc_12, s_exc_13, s_exc_14, 0
+    dd s_exc_16, s_exc_17, 0, s_exc_19
+
+asm_ready    db 0
+asm_dry      db 0
+exec_page    dq 0
+ustack_base  dq 0
+ustack_top   dq 0
+ureg         times 17 dq 0      ; rax rcx rdx rbx rsp rbp rsi rdi r8-r15, flags
+uprev        times 17 dq 0
+enc_len      dd 0
+enc_buf      times ENC_MAX + 16 db 0
+nops         dd 0
+asm_ops      times 48 db 0
+mnemonic     dq 0
+mn_entry     dq 0
+asm_err      dq 0
+tmp_name     times 16 db 0
+
+reg64_names  dq 'rax', 'rcx', 'rdx', 'rbx', 'rsp', 'rbp', 'rsi', 'rdi'
+             dq 'r8', 'r9', 'r10', 'r11', 'r12', 'r13', 'r14', 'r15'
+reg32_names  dq 'eax', 'ecx', 'edx', 'ebx', 'esp', 'ebp', 'esi', 'edi'
+             dq 'r8d', 'r9d', 'r10d', 'r11d', 'r12d', 'r13d', 'r14d', 'r15d'
+flag_list    db 0, 'CF', 6, 'ZF', 7, 'SF', 11, 'OF', 0xFF
+
+%macro MN 3
+    dq %1
+    dd %2, %3
+%endmacro
+mn_table:                       ; mnemonic, handler, parameter
+    MN 'add',   h_alu, 0
+    MN 'or',    h_alu, 1
+    MN 'adc',   h_alu, 2
+    MN 'sbb',   h_alu, 3
+    MN 'and',   h_alu, 4
+    MN 'sub',   h_alu, 5
+    MN 'xor',   h_alu, 6
+    MN 'cmp',   h_alu, 7
+    MN 'mov',   h_mov, 0
+    MN 'test',  h_test, 0
+    MN 'xchg',  h_xchg, 0
+    MN 'lea',   h_lea, 0
+    MN 'imul',  h_imul, 0
+    MN 'not',   h_unary, 0x2F7
+    MN 'neg',   h_unary, 0x3F7
+    MN 'mul',   h_unary, 0x4F7
+    MN 'div',   h_unary, 0x6F7
+    MN 'idiv',  h_unary, 0x7F7
+    MN 'inc',   h_unary, 0x0FF
+    MN 'dec',   h_unary, 0x1FF
+    MN 'rol',   h_shift, 0
+    MN 'ror',   h_shift, 1
+    MN 'rcl',   h_shift, 2
+    MN 'rcr',   h_shift, 3
+    MN 'shl',   h_shift, 4
+    MN 'sal',   h_shift, 4
+    MN 'shr',   h_shift, 5
+    MN 'sar',   h_shift, 7
+    MN 'push',  h_push, 0
+    MN 'pop',   h_pop, 0
+    MN 'bswap', h_bswap, 0
+    MN 'bsf',   h_bitscan, 0xBC
+    MN 'bsr',   h_bitscan, 0xBD
+    MN 'nop',   h_fixed, 0x9001
+    MN 'cqo',   h_fixed, 0x994802
+    MN 'cdq',   h_fixed, 0x9901
+    MN 'cpuid', h_fixed, 0xA20F02
+    MN 'rdtsc', h_fixed, 0x310F02
+    MN 'clc',   h_fixed, 0xF801
+    MN 'stc',   h_fixed, 0xF901
+    MN 'cmc',   h_fixed, 0xF501
+    dq 0
+
+s_exc_0  db '#DE divide error', 0
+s_exc_1  db '#DB debug trap', 0
+s_exc_3  db '#BP breakpoint (int3)', 0
+s_exc_4  db '#OF overflow', 0
+s_exc_5  db '#BR bound range exceeded', 0
+s_exc_6  db '#UD invalid instruction', 0
+s_exc_7  db '#NM floating point unavailable', 0
+s_exc_10 db '#TS invalid TSS', 0
+s_exc_11 db '#NP segment not present', 0
+s_exc_12 db '#SS stack fault', 0
+s_exc_13 db '#GP general protection fault', 0
+s_exc_14 db '#PF page fault', 0
+s_exc_16 db '#MF x87 floating point error', 0
+s_exc_17 db '#AC alignment check', 0
+s_exc_19 db '#XM SIMD floating point error', 0
+s_exc_unknown db 'CPU exception', 0
+s_exc_addr   db ', address ', 0
+s_crashed    db 'Program crashed: ', 0
+s_crash_at   db ' at offset ', 0
+s_crash_end  db ' in the file.', 10, 0
+s_exit_code  db '[exit code ', 0
+s_run_usage  db 'Usage: run FILE [arguments]', 10, 0
+s_not_prog   db 'Not an AsmOS program (it must start with "ASMOSPRG";', 10
+             db 'build it with programs/asmos.inc).', 10, 0
+s_too_big    db 'Program is too big (the limit is 1 MB).', 10, 0
+s_no_mem     db 'Out of memory.', 10, 0
+
+s_asm_intro  db 'Live assembler: type x86-64 instructions, several per line with ";".', 10
+             db 'Start a line with ? to see the machine code without running it.', 10
+             db 'Also: regs, stack, reset, help, exit.', 10, 0
+s_asm_prompt db 'asm> ', 0
+s_asm_reset  db '  Registers cleared, stack emptied.', 10, 0
+s_asm_fault  db '  Exception: ', 0
+s_asm_fault2 db 10, '  (registers unchanged)', 10, 0
+s_asm_error  db '  Error: ', 0
+s_flags      db '  flags: ', 0
+s_equals     db ' = ', 0
+s_paren      db '  (', 0
+s_no_change  db '  (no register changed)', 10, 0
+s_stack_empty db '  (stack is empty)', 10, 0
+s_stack_line db '  [rsp+', 0
+s_stack_mid  db ']  ', 0
+s_stack_more db '  ...', 10, 0
+s_stack_reset db '  The stack pointer left its stack; reset to the top.', 10, 0
+s_asm_help   db 'Instructions:', 10
+             db '  mov add sub adc sbb and or xor cmp test xchg lea', 10
+             db '  inc dec neg not mul imul div idiv push pop', 10
+             db '  shl sal shr sar rol ror rcl rcr bswap bsf bsr', 10
+             db '  cqo cdq cpuid rdtsc clc stc cmc nop', 10
+             db 'Operands: rax..r15, eax..r15d, numbers (42, -7, 0xff, ', "'A'), and", 10
+             db '  memory like [rsp+8] or [rbx+rcx*8+16], with qword/dword if needed.', 10
+             db 'Examples:', 10
+             db '  mov rax, 6; mov rbx, 7; imul rax, rbx', 10
+             db '  push rax; pop rcx', 10
+             db '  mov rax, 100; cqo; mov rbx, 7; idiv rbx', 10
+             db '  ? mov rax, [rbx+rcx*8+16]      (machine code only)', 10
+             db 'Each line runs on its own, so jumps, calls and labels are not', 10
+             db 'supported; use "run" for full programs.', 10, 0
+
+s_err_long     db 'line too long', 0
+s_err_syntax   db 'unexpected text after an operand', 0
+s_err_expected db 'expected an instruction', 0
+s_err_unknown  db 'unknown instruction (type "help")', 0
+s_err_flow     db 'jumps, calls and returns need a whole program; use "run"', 0
+s_err_ops      db 'too many operands', 0
+s_err_number   db 'bad number', 0
+s_err_operand  db 'unknown operand (labels are not supported)', 0
+s_err_bracket  db 'expected [ after qword/dword', 0
+s_err_mem      db 'bad memory operand; use e.g. [rbx+rcx*8+16]', 0
+s_err_mem_reg  db 'addresses need 64-bit registers', 0
+s_err_scale    db 'the scale must be 1, 2, 4 or 8', 0
+s_err_range    db 'displacement does not fit in 32 bits', 0
+s_err_index    db 'rsp cannot be an index register', 0
+s_err_imm      db 'number out of range for this instruction', 0
+s_err_rsp      db 'rsp is managed by the prompt; use push and pop', 0
+s_err_size     db 'say qword or dword for this memory operand', 0
+s_err_operands db 'this instruction does not take these operands', 0
+s_err_mismatch db 'operand sizes do not match', 0
+s_err_need2    db 'this instruction needs two operands', 0
+s_err_need1    db 'this instruction needs one operand', 0
+s_err_shift    db 'shift count must be a number or cl', 0
+s_err_push64   db 'push and pop take 64-bit registers', 0
+s_err_no_ops   db 'this instruction takes no operands', 0
 
 status_str times 32 db 0
 num_buf    times 24 db 0
