@@ -620,6 +620,7 @@ read_caldata:
     mov ecx, 3
     call phex0x
     call pnl
+    call raw_dump               ; diagnostics: the first 32 bytes
     mov dword [blocks], 0
     mov dword [patched], 0
     xor r13d, r13d              ; iterations (ath9k: at most 100)
@@ -648,6 +649,8 @@ read_caldata:
     shr ecx, 4
     or eax, ecx
     mov [length], eax
+    call block_line             ; diagnostics: show the header
+    mov eax, [length]
     cmp eax, 1024
     jae .bad_header
     cmp eax, [cptr]
@@ -671,7 +674,9 @@ read_caldata:
 .summed:
     and eax, 0xFFFF
     mov ecx, [length]
-    movzx edx, word [block + 4 + rcx]
+    lea rsi, [block + 4]        ; (label + register needs LEA first in
+    movzx edx, word [rsi + rcx] ;  position-independent code)
+    call sum_line               ; diagnostics: both checksums
     cmp eax, edx
     jne .skip_block
     inc dword [blocks]
@@ -698,6 +703,12 @@ read_caldata:
     js .summary
     jmp .block
 .bad_header:
+    cmp dword [shown], 12
+    ja .bad_quiet
+    lea rsi, [s_bad_len]
+    call ps
+    call pnl
+.bad_quiet:
     sub dword [cptr], 4
     js .summary
     jmp .block
@@ -732,6 +743,103 @@ read_caldata:
     lea rsi, [s_no_mac]
     call ps
     call pnl
+    ret
+
+; ---- diagnostics ----
+raw_dump:                       ; 32 bytes from cptr downwards
+    lea rsi, [s_raw]
+    call ps
+    mov eax, [cptr]
+    mov ecx, 32
+    lea rdi, [block]
+    call read_bytes
+    jc .err
+    xor ebx, ebx
+    lea r8, [block]
+.l:
+    movzx eax, byte [r8 + rbx]
+    mov ecx, 2
+    call phex
+    mov rdi, ' '
+    api PUTC
+    inc ebx
+    cmp ebx, 16
+    jne .not_mid
+    call pnl
+    lea rsi, [s_raw_indent]
+    call ps
+.not_mid:
+    cmp ebx, 32
+    jb .l
+    jmp pnl
+.err:
+    lea rsi, [s_read_err]
+    call ps
+    jmp pnl
+
+block_line:                     ; "  Block at 0x3FF: header .. .. .. .., code, ref, length"
+    inc dword [shown]
+    cmp dword [shown], 12       ; keep the screen readable
+    ja .ret
+    lea rsi, [s_block_at]
+    call ps
+    mov eax, [cptr]
+    mov ecx, 3
+    call phex0x
+    lea rsi, [s_header]
+    call ps
+    xor ebx, ebx
+    lea r8, [hdr]
+.h:
+    movzx eax, byte [r8 + rbx]
+    mov ecx, 2
+    call phex
+    mov rdi, ' '
+    api PUTC
+    inc ebx
+    cmp ebx, 4
+    jb .h
+    lea rsi, [s_code]
+    call ps
+    mov eax, [code]
+    call pdec
+    lea rsi, [s_ref]
+    call ps
+    movzx eax, byte [hdr]       ; reference = (b0 & 0x1F) | ((b1 >> 2) & 0x20)
+    and eax, 0x1F
+    movzx ecx, byte [hdr + 1]
+    shr ecx, 2
+    and ecx, 0x20
+    or eax, ecx
+    call pdec
+    lea rsi, [s_len]
+    call ps
+    mov eax, [length]
+    call pdec
+.ret:
+    ret
+
+sum_line:                       ; EAX = computed, EDX = stored checksum
+    cmp dword [shown], 12
+    ja .ret
+    push rax
+    lea rsi, [s_sum]
+    call ps
+    mov ecx, 4
+    call phex0x
+    lea rsi, [s_stored]
+    call ps
+    mov eax, edx
+    call phex0x
+    pop rax
+    lea rsi, [s_sum_ok]
+    cmp eax, edx
+    je .p
+    lea rsi, [s_sum_bad]
+.p:
+    call ps
+    call pnl
+.ret:
     ret
 
 apply_patches:                  ; block data: (offset, length, bytes) ...
@@ -1025,7 +1133,7 @@ p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 s_0x        db '0x', 0
-s_title     db 'AR9462 wireless adapter - stage 1: detect and identify', 0
+s_title     db 'AR9462 wireless adapter - stage 1: detect and identify (v3, diagnostics)', 0
 s_no_card   db '  No AR9462 (PCI ID 168C:0034) found.', 0
 s_found     db '  Found the card at PCI ', 0
 s_ids       db ' [168C:0034]', 0
@@ -1068,6 +1176,19 @@ s_blocks    db '  Valid data blocks: ', 0
 s_mac       db '  MAC address: ', 0
 s_no_mac    db '(not in the stored patches)', 0
 s_done      db '  Stage 1 complete.', 0
+s_raw       db '  Raw bytes, from the base address down:', 10, '    ', 0
+s_raw_indent db '    ', 0
+s_read_err  db '(read error)', 0
+s_block_at  db '  Block at ', 0
+s_header    db ': header ', 0
+s_code      db '-> code ', 0
+s_ref       db ', template ', 0
+s_len       db ', length ', 0
+s_bad_len   db ' - length not plausible, skipped', 0
+s_sum       db ', sum ', 0
+s_stored    db ' stored ', 0
+s_sum_ok    db ' OK', 0
+s_sum_bad   db ' MISMATCH', 0
 s_photo     db '  Please send a photo of this screen.', 10, 0
 
 sources:                        ; kind (0 = EEPROM, 1 = OTP), base address
@@ -1096,6 +1217,7 @@ code        dd 0
 length      dd 0
 blocks      dd 0
 patched     dd 0
+shown       dd 0
 cached_word dd -1
 cached_val  dd 0
 hdr         dd 0

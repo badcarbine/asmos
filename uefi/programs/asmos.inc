@@ -14,6 +14,10 @@
 ;  and LOAD_FILE also set RDX). Your code runs in 64-bit mode and is loaded
 ;  at an unknown address, so use RIP-relative addressing, e.g.
 ;  lea rdi, [message]   ("default rel" is on).
+;  With an index register, load the address first:
+;      lea rbx, [table]
+;      mov al, [rbx + rcx]
+;  ([table + rcx] silently becomes a fixed address that is wrong here.)
 ;  If the program crashes (bad memory access, divide by zero, ...), AsmOS
 ;  catches it and shows where in the file it happened.
 ; =============================================================================
