@@ -90,6 +90,16 @@ fields = {
  'EEP_XATTEN_MARGIN': 'modalHeader2G.xatten1Margin', 'EEP_XPA_BIAS': 'modalHeader2G.xpaBiasLvl',
  'EEP_TXEND_XPA_OFF': 'modalHeader2G.txEndToXpaOff', 'EEP_SWITCH_SPDT': 'modalHeader2G.switchcomspdt',
  'EEP_NF_THRESH': 'modalHeader2G.noiseFloorThreshCh', 'EEP_MISC_ENABLE': 'base_ext1.misc_enable',
+ 'EEP_OPFLAGS': 'baseEepHeader.opCapFlags.opFlags',
+ 'EEP_MODAL_2G': 'modalHeader2G', 'EEP_MODAL_5G': 'modalHeader5G',
+ 'EXT2_XATTEN_DB_LOW': 'base_ext2.xatten1DBLow', 'EXT2_XATTEN_MARGIN_LOW': 'base_ext2.xatten1MarginLow',
+ 'EXT2_XATTEN_DB_HIGH': 'base_ext2.xatten1DBHigh', 'EXT2_XATTEN_MARGIN_HIGH': 'base_ext2.xatten1MarginHigh',
+}
+# fields inside a modal header (the same layout for 2.4 and 5 GHz)
+modal_fields = {
+ 'M_ANT_COMMON': 'antCtrlCommon', 'M_ANT_COMMON2': 'antCtrlCommon2', 'M_ANT_CHAIN': 'antCtrlChain',
+ 'M_XATTEN_DB': 'xatten1DB', 'M_XATTEN_MARGIN': 'xatten1Margin', 'M_NF_THRESH': 'noiseFloorThreshCh',
+ 'M_XPA_BIAS': 'xpaBiasLvl', 'M_TXEND_XPA_OFF': 'txEndToXpaOff', 'M_SWITCH_SPDT': 'switchcomspdt',
 }
 code = STUBS + '\n'.join(defs) + '''
 #define LE16(x) cpu_to_le16(x)
@@ -105,7 +115,9 @@ static const struct ar9300_eeprom *t[] = { &ar9300_default, &ar9300_x112, &ar930
 int main(void) {
 '''
 for k, v in fields.items():
-    code += f'printf("{k:18} equ %zu\\n", offsetof(struct ar9300_eeprom, {v}));\n'
+    code += f'printf("{k:24} equ %zu\\n", offsetof(struct ar9300_eeprom, {v}));\n'
+for k, v in modal_fields.items():
+    code += f'printf("{k:24} equ %zu\\n", offsetof(struct ar9300_modal_eep_header, {v}));\n'
 code += '''printf("EEP_SIZE           equ %zu\\n", sizeof(struct ar9300_eeprom));
 printf("\\neep_templates:                  ; template id, then the structure\\n");
 for (int i = 0; i < 5; i++) {

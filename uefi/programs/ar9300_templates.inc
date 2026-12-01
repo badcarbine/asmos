@@ -5,22 +5,38 @@
 ; copyright notice and this permission notice appear in all copies.
 ; THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES.
 ; AR9300-family calibration templates and field offsets
-EEP_TXRXMASK       equ 32
-EEP_FEATURE        equ 42
-EEP_MISC           equ 43
-EEP_TXRXGAIN       equ 48
-EEP_SWREG          equ 49
-EEP_TUNING         equ 40
-EEP_ANT_COMMON     equ 53
-EEP_ANT_COMMON2    equ 57
-EEP_ANT_CHAIN      equ 61
-EEP_XATTEN_DB      equ 67
-EEP_XATTEN_MARGIN  equ 70
-EEP_XPA_BIAS       equ 95
-EEP_TXEND_XPA_OFF  equ 102
-EEP_SWITCH_SPDT    equ 114
-EEP_NF_THRESH      equ 80
-EEP_MISC_ENABLE    equ 127
+EEP_TXRXMASK             equ 32
+EEP_FEATURE              equ 42
+EEP_MISC                 equ 43
+EEP_TXRXGAIN             equ 48
+EEP_SWREG                equ 49
+EEP_TUNING               equ 40
+EEP_ANT_COMMON           equ 53
+EEP_ANT_COMMON2          equ 57
+EEP_ANT_CHAIN            equ 61
+EEP_XATTEN_DB            equ 67
+EEP_XATTEN_MARGIN        equ 70
+EEP_XPA_BIAS             equ 95
+EEP_TXEND_XPA_OFF        equ 102
+EEP_SWITCH_SPDT          equ 114
+EEP_NF_THRESH            equ 80
+EEP_MISC_ENABLE          equ 127
+EEP_OPFLAGS              equ 33
+EEP_MODAL_2G             equ 53
+EEP_MODAL_5G             equ 418
+EXT2_XATTEN_DB_LOW       equ 491
+EXT2_XATTEN_MARGIN_LOW   equ 494
+EXT2_XATTEN_DB_HIGH      equ 497
+EXT2_XATTEN_MARGIN_HIGH  equ 500
+M_ANT_COMMON             equ 0
+M_ANT_COMMON2            equ 4
+M_ANT_CHAIN              equ 8
+M_XATTEN_DB              equ 14
+M_XATTEN_MARGIN          equ 17
+M_NF_THRESH              equ 27
+M_XPA_BIAS               equ 42
+M_TXEND_XPA_OFF          equ 49
+M_SWITCH_SPDT            equ 61
 EEP_SIZE           equ 1088
 
 eep_templates:                  ; template id, then the structure

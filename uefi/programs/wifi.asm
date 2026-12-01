@@ -1,13 +1,17 @@
 ; =============================================================================
 ;  wifi.asm - Qualcomm Atheros AR9462 wireless adapter driver for AsmOS
 ;
-;  Stage 2: receiver bring-up.
-;      run wifi.bin
-;  Finds and wakes the card (stage 1), rebuilds its calibration data, then for
-;  channels 1, 6 and 11 runs the ath9k chip reset (register tables, board
-;  values, channel, calibration, noise floor), receives for a few seconds
-;  using the card's DMA, counts frames and lists the networks whose beacons
-;  were heard. It only listens: nothing is transmitted.
+;  Stage 3: network scanner.
+;      run wifi.bin          live scan of every 2.4 and 5 GHz channel the
+;                            card supports, strongest networks first;
+;                            press q to stop and page through the full list
+;      run wifi.bin test     the stage 2 receive test (channels 1, 6, 11
+;                            with frame counts and diagnostics)
+;  Finds and wakes the card, rebuilds its calibration data, then for each
+;  channel runs the ath9k chip reset (register tables, board values, channel,
+;  calibration, noise floor) and listens using the card's DMA, collecting
+;  beacons and probe responses (SSID, channel, signal, security). It only
+;  listens: nothing is transmitted. Long output pauses after each screen.
 ;
 ;  Build: nasm -f bin wifi.asm -o wifi.bin   (needs the three .inc files:
 ;  ar9462_regs.inc, ar9462_tables.inc, ar9300_templates.inc, generated from
@@ -106,10 +110,36 @@ BUF_SIZE    equ 4096
 RXS_LEN     equ 48              ; struct ar9003_rxs written by the card
 LISTEN_MS   equ 3000            ; time on each channel
 RX_FILTER   equ 0x00080037      ; UCAST MCAST BCAST BEACON PROM CONTROL_WRAPPER
-MAX_NETS    equ 40
-NET_SIZE    equ 48              ; bssid 6, ssid len 1, ssid 32, channel 1, rssi 1
+MAX_NETS    equ 128             ; (order[] holds byte indexes)
+NET_SIZE    equ 64
+; network entry: bssid 6, ssid length 1, ssid 32, then:
+N_CHAN      equ 39              ; channel (from the DS element)
+N_SIGNAL    equ 40              ; strongest signal in the latest sweep, dBm
+N_MAX       equ 41              ; strongest signal ever, dBm
+N_SEC       equ 42              ; security: SEC_*
+N_SWEEP     equ 44              ; dword: sweep it was last heard in
+N_COUNT     equ 48              ; dword: frames heard
+SEC_OPEN    equ 0
+SEC_WEP     equ 1
+SEC_WPA     equ 2
+SEC_WPA2    equ 3
+SEC_WPA3    equ 4
+SEC_WPA23   equ 5
 DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
 
+    mov [args], rsi
+    mov byte [paging], 1        ; pause after each screen
+    api TEXT_SIZE
+    sub edx, 1                  ; leave the last row for the prompt
+    cmp edx, 4
+    jge .rows_ok
+    mov edx, 4
+.rows_ok:
+%ifdef PAGE_TEST
+    mov edx, 8                  ; test builds only: short pages
+%endif
+    mov [page_rows], edx
+    api CLEAR_TEXT
     lea rsi, [s_title]
     call ptitle
 %ifdef SELFTEST
@@ -204,8 +234,66 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
     jz .no_dma
     mov [dma_base], rax
 
-    ; ---- 5. channels 1, 6 and 11: full reset, then listen ----
+    ; ---- 5. scan (default) or the detailed receive test ----
     mov dword [net_count], 0
+    mov rsi, [args]
+    lea rdi, [w_test]
+    call arg_is
+    je .test_mode
+
+    call build_channels         ; every channel the card supports
+    mov byte [paging], 0        ; the live view redraws itself
+    mov byte [scanning], 1
+    mov dword [sweep], 0
+.sweep:
+    inc dword [sweep]
+    lea rbx, [chan_list]
+.scan_chan:
+    movzx eax, word [rbx]
+    test eax, eax
+    jz .sweep_done
+    mov [freq], eax
+    movzx eax, byte [rbx + 2]
+    mov [chan_num], eax
+    push rbx
+    call hw_reset
+    jc .reset_bad
+    mov dword [dwell_ms], SCAN_DWELL_MS
+    call rx_start
+    call listen
+    call rx_stop
+    jmp .drawn
+.reset_bad:
+    inc dword [resets_failed]
+.drawn:
+    call draw_live
+    call poll_quit
+    pop rbx
+    cmp byte [quit], 0
+    jne .scan_end
+    add rbx, 4
+    jmp .scan_chan
+.sweep_done:
+    jmp .sweep
+.scan_end:
+    api CLEAR_TEXT              ; final list, one screen at a time
+    mov dword [lines], 0
+    mov byte [paging], 1
+    mov byte [scanning], 0
+    lea rsi, [s_final]
+    call ptitle
+    lea rsi, [s_sweeps]
+    call ps
+    mov eax, [sweep]
+    call pdec
+    call show_bands
+    call pnl
+    call show_networks
+    xor eax, eax
+    ret
+
+.test_mode:                     ; channels 1, 6, 11 with full diagnostics
+    mov byte [paging], 1
     lea rbx, [channels]
 .channel:
     movzx eax, word [rbx]
@@ -217,6 +305,8 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
     push rbx
     call do_channel
     pop rbx
+    cmp byte [quit], 0
+    jne .channels_done
     add rbx, 4
     jmp .channel
 .channels_done:
@@ -261,6 +351,7 @@ do_channel:
     call pdec
     lea rsi, [s_mhz]
     call ps
+    mov dword [dwell_ms], LISTEN_MS
     call hw_reset
     jc .reset_failed
     lea rsi, [s_reset_ok]
@@ -296,10 +387,11 @@ do_channel:
     ret
 
 ; =============================================================================
-;  Chip reset for a channel (ath9k_hw_reset, AR9462, 2.4 GHz HT20)
+;  Chip reset for a channel (ath9k_hw_reset, AR9462, HT20, either band)
 ;  CF=1 on failure, with fail_step pointing to a description.
 ; =============================================================================
 hw_reset:
+    call set_band
     mov edx, AR_DEF_ANTENNA     ; saved across the reset, as ath9k does
     call rd
     test eax, eax
@@ -345,7 +437,13 @@ hw_reset:
     lea rcx, [s_step_tables]
     call alive
     jc .fail
-    WR AR_PHY_MODE, AR_PHY_MODE_DYNAMIC     ; set_rfmode (2.4 GHz)
+    mov eax, AR_PHY_MODE_DYNAMIC            ; set_rfmode: 2.4 GHz
+    cmp byte [is5g], 0
+    je .rfmode
+    mov eax, AR_PHY_MODE_OFDM | AR_PHY_MODE_DYNAMIC | AR_PHY_MODE_DYN_CCK_DISABLE
+.rfmode:                                    ; (5 GHz: OFDM, fast clock)
+    mov edx, AR_PHY_MODE
+    call wr
     call set_delta_slope
     call board_values
     lea rcx, [s_step_board]
@@ -457,10 +555,15 @@ set_power_awake:
     clc
     ret
 
-; ar9003_hw_process_ini for 2.4 GHz HT20, then override_ini,
+; ar9003_hw_process_ini for HT20 in the current band, then override_ini,
 ; set_channel_regs and set_chain_masks
 process_ini:
-    lea rsi, [ini_main]
+    mov r9b, [is5g]
+    lea rsi, [ini_main_2g]
+    test r9b, r9b
+    jz .main
+    lea rsi, [ini_main_5g]
+.main:
     call write_table
     movzx eax, byte [caldata + EEP_TXRXGAIN]   ; rx gain table: bits 3:0
     and eax, 0x0F
@@ -471,27 +574,45 @@ process_ini:
 .rx2:
     cmp eax, 2
     jne .rx3
-    lea rsi, [ini_rxgain2]
+    lea rsi, [ini_rxgain2_2g]
+    test r9b, r9b
+    jz .rx3
+    lea rsi, [ini_rxgain2_5g]
 .rx3:
     cmp eax, 3
     jne .rx_go
-    lea rsi, [ini_rxgain3]
+    lea rsi, [ini_rxgain3_2g]
+    test r9b, r9b
+    jz .rx_go
+    lea rsi, [ini_rxgain3_5g]
 .rx_go:
     call write_table
     movzx eax, byte [caldata + EEP_TXRXGAIN]   ; tx gain table: bits 7:4
     shr eax, 4
-    lea rsi, [ini_txgain0]
+    lea rsi, [ini_txgain0_2g]
+    lea rdx, [ini_txgain0_5g]
     test eax, eax
     jz .tx_go
-    lea rsi, [ini_txgain1]
+    lea rsi, [ini_txgain1_2g]
+    lea rdx, [ini_txgain1_5g]
     cmp eax, 1
     je .tx_go
-    lea rsi, [ini_txgain4]
+    lea rsi, [ini_txgain4_2g]
+    lea rdx, [ini_txgain4_5g]
     cmp eax, 4
     jne .tx_none
 .tx_go:
+    test r9b, r9b
+    jz .tx_write
+    mov rsi, rdx
+.tx_write:
     call write_table
 .tx_none:
+    test r9b, r9b               ; 5 GHz runs on the fast clock
+    jz .override
+    lea rsi, [ini_fastclock_5g]
+    call write_table
+.override:
     ; override_ini
     SETB AR_DIAG_SW, AR_DIAG_RX_DIS | AR_DIAG_RX_ABORT
     mov edx, AR_PCU_MISC_MODE2
@@ -619,15 +740,27 @@ reset_opmode:
     or eax, AR_STA_ID1_KSRCH_MODE
     jmp wr
 
-; ar9003_hw_set_channel: fractional synthesizer, 2 GHz mode
+; ar9003_hw_set_channel: fractional synthesizer
 set_channel:
-    mov eax, [freq]             ; CHANSEL_2G = freq * 0x10000 / 15
-    shl eax, 16
+    mov eax, [freq]
+    cmp byte [is5g], 0
+    jne .five
+    shl eax, 16                 ; CHANSEL_2G = freq * 0x10000 / 15
     xor edx, edx
     mov ecx, 15
     div ecx
     mov r12d, eax
-    WR AR_PHY_SYNTH_CONTROL, 1 << 29
+    WR AR_PHY_SYNTH_CONTROL, 1 << 29        ; bMode = 1 (2 GHz)
+    jmp .program
+.five:
+    shl eax, 15                 ; CHANSEL_5G = freq * 0x8000 / 15,
+    xor edx, edx                ; halved because the doubler is on
+    mov ecx, 15
+    div ecx
+    shr eax, 1
+    mov r12d, eax
+    WR AR_PHY_SYNTH_CONTROL, 0              ; bMode = 0 (5 GHz)
+.program:
     RMWF AR_PHY_65NM_CH0_SYNTH4, AR_PHY_SYNTH4_LONG_SHIFT_SELECT, 1
     mov eax, r12d
     shl eax, 2
@@ -1390,33 +1523,35 @@ otp_word:                       ; EAX = word number -> EAX
 ;  the parts that apply to the AR9462 on 2.4 GHz)
 ; =============================================================================
 board_values:
+    push rsi
+    mov rsi, [modal_ptr]        ; this band's modal header (not R15: API)
     ; xpa_bias_level_apply (AR9462: CH0_TOP)
-    movzx r9d, byte [caldata + EEP_XPA_BIAS]
+    movzx r9d, byte [rsi + M_XPA_BIAS]
     RMWF AR_CH0_TOP, AR_CH0_TOP_XPABIASLVL, r9d
 
     ; ant_ctrl_apply: antenna switch tables
-    mov r9d, [caldata + EEP_ANT_COMMON]
+    mov r9d, [rsi + M_ANT_COMMON]
     RMWF AR_PHY_SWITCH_COM, AR_SWITCH_TABLE_COM_AR9462_ALL, r9d
-    movzx r9d, word [caldata + EEP_SWITCH_SPDT]     ; WLAN/BT shared antenna
+    movzx r9d, word [rsi + M_SWITCH_SPDT]           ; WLAN/BT shared antenna
     RMWF AR_PHY_GLB_CONTROL, AR_SWITCH_TABLE_COM_SPDT_ALL, r9d
     SETB AR_PHY_GLB_CONTROL, AR_BTCOEX_CTRL_SPDT_ENABLE
-    mov r9d, [caldata + EEP_ANT_COMMON2]
+    mov r9d, [rsi + M_ANT_COMMON2]
     RMWF AR_PHY_SWITCH_COM_2, AR_SWITCH_TABLE_COM2_ALL, r9d
     cmp dword [rxmask], 2       ; only chain 1: it drives chain 0's switch
     jne .chains
-    movzx r9d, word [caldata + EEP_ANT_CHAIN + 2]
+    movzx r9d, word [rsi + M_ANT_CHAIN + 2]
     RMWF AR_PHY_SWITCH_CHAIN_0, AR_SWITCH_TABLE_ALL, r9d
 .chains:
     mov r10d, [rxmask]
     or r10d, [txmask]
     test r10d, 1
     jz .chain1
-    movzx r9d, word [caldata + EEP_ANT_CHAIN]
+    movzx r9d, word [rsi + M_ANT_CHAIN]
     RMWF AR_PHY_SWITCH_CHAIN_0, AR_SWITCH_TABLE_ALL, r9d
 .chain1:
     test r10d, 2
     jz .drive
-    movzx r9d, word [caldata + EEP_ANT_CHAIN + 2]
+    movzx r9d, word [rsi + M_ANT_CHAIN + 2]
     RMWF AR_PHY_SWITCH_CHAIN_1, AR_SWITCH_TABLE_ALL, r9d
 
 .drive:                         ; drive_strength_apply
@@ -1441,24 +1576,24 @@ board_values:
 .atten:                         ; atten_apply: external attenuation per chain
     cmp dword [rxmask], 2
     jne .atten_chains
-    movzx r9d, byte [caldata + EEP_XATTEN_DB + 1]
-    RMWF AR_PHY_EXT_ATTEN_CTL_0, AR_PHY_EXT_ATTEN_CTL_XATTEN1_DB, r9d
-    movzx r9d, byte [caldata + EEP_XATTEN_MARGIN + 1]
-    RMWF AR_PHY_EXT_ATTEN_CTL_0, AR_PHY_EXT_ATTEN_CTL_XATTEN1_MARGIN, r9d
+    mov ecx, 1
+    call atten_regs
+    mov ebx, AR_PHY_EXT_ATTEN_CTL_0
+    call atten_write
 .atten_chains:
     test dword [txmask], 1
     jz .atten1
-    movzx r9d, byte [caldata + EEP_XATTEN_DB]
-    RMWF AR_PHY_EXT_ATTEN_CTL_0, AR_PHY_EXT_ATTEN_CTL_XATTEN1_DB, r9d
-    movzx r9d, byte [caldata + EEP_XATTEN_MARGIN]
-    RMWF AR_PHY_EXT_ATTEN_CTL_0, AR_PHY_EXT_ATTEN_CTL_XATTEN1_MARGIN, r9d
+    xor ecx, ecx
+    call atten_regs
+    mov ebx, AR_PHY_EXT_ATTEN_CTL_0
+    call atten_write
 .atten1:
     test dword [txmask], 2
     jz .regulator
-    movzx r9d, byte [caldata + EEP_XATTEN_DB + 1]
-    RMWF AR_PHY_EXT_ATTEN_CTL_1, AR_PHY_EXT_ATTEN_CTL_XATTEN1_DB, r9d
-    movzx r9d, byte [caldata + EEP_XATTEN_MARGIN + 1]
-    RMWF AR_PHY_EXT_ATTEN_CTL_1, AR_PHY_EXT_ATTEN_CTL_XATTEN1_MARGIN, r9d
+    mov ecx, 1
+    call atten_regs
+    mov ebx, AR_PHY_EXT_ATTEN_CTL_1
+    call atten_write
 
 .regulator:                     ; internal_regulator_apply (AR9462)
     test byte [caldata + EEP_FEATURE], 0x10
@@ -1478,23 +1613,50 @@ board_values:
     RMWF AR_CH0_XTAL, AR_CH0_XTAL_CAPINDAC, r9d
     RMWF AR_CH0_XTAL, AR_CH0_XTAL_CAPOUTDAC, r9d
 
-.mincca:                        ; apply_minccapwr_thresh (2.4 GHz: bit 2)
-    test byte [caldata + EEP_MISC_ENABLE], 4
+.mincca:                        ; apply_minccapwr_thresh (2.4 GHz: bit 2,
+    mov al, 4                   ;  5 GHz: bit 3)
+    cmp byte [is5g], 0
+    je .mincca_bit
+    mov al, 8
+.mincca_bit:
+    test [caldata + EEP_MISC_ENABLE], al
     jz .xpa_off
     test dword [txmask], 1
     jz .mincca1
-    movzx r9d, byte [caldata + EEP_NF_THRESH]
+    movzx r9d, byte [rsi + M_NF_THRESH]
     RMWF AR_PHY_CCA_CTRL_0, AR_PHY_EXT_CCA0_THRESH62_1, r9d
 .mincca1:
     test dword [txmask], 2
     jz .xpa_off
-    movzx r9d, byte [caldata + EEP_NF_THRESH + 1]
+    movzx r9d, byte [rsi + M_NF_THRESH + 1]
     RMWF AR_PHY_CCA_CTRL_1, AR_PHY_EXT_CCA0_THRESH62_1, r9d
 
 .xpa_off:                       ; txend_to_xpa_off_apply
-    movzx r9d, byte [caldata + EEP_TXEND_XPA_OFF]
+    movzx r9d, byte [rsi + M_TXEND_XPA_OFF]
     RMWF AR_PHY_XPA_TIMING_CTL, AR_PHY_XPA_TIMING_CTL_TX_END_XPAB_OFF, r9d
     RMWF AR_PHY_XPA_TIMING_CTL, AR_PHY_XPA_TIMING_CTL_TX_END_XPAA_OFF, r9d
+    pop rsi
+    ret
+
+; ECX = chain -> R9D = attenuation, R10D = margin
+atten_regs:
+    push rcx
+    push rdx
+    xor edx, edx
+    call atten_get
+    mov r9d, eax
+    mov ecx, [rsp + 8]
+    mov edx, 1
+    call atten_get
+    mov r10d, eax
+    pop rdx
+    pop rcx
+    ret
+
+; EBX = EXT_ATTEN_CTL register; R9D = attenuation, R10D = margin
+atten_write:
+    RMWF ebx, AR_PHY_EXT_ATTEN_CTL_XATTEN1_DB, r9d
+    RMWF ebx, AR_PHY_EXT_ATTEN_CTL_XATTEN1_MARGIN, r10d
     ret
 
 ; =============================================================================
@@ -1552,7 +1714,7 @@ init_cal:
 .restore:
     jmp set_chain_masks
 
-; ar9003_hw_manual_peak_cal for chain EBX (0 or 1), 2.4 GHz
+; ar9003_hw_manual_peak_cal for chain EBX (0 or 1), current band
 peak_cal:
     push r12
     push r13
@@ -1566,7 +1728,13 @@ peak_cal:
     ; LNA/switch off
     RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_RX_OVERRIDE, 1
     RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_LNAON_CALDC, 0
+    cmp byte [is5g], 0
+    jne .lna5
     RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_LNA2G_GAIN_OVR, 0
+    jmp .lna_done
+.lna5:
+    RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_LNA5G_GAIN_OVR, 0
+.lna_done:
     ; RXON off
     RMWF r14d, AR_PHY_65NM_RXTX2_RXON_OVR, 1
     RMWF r14d, AR_PHY_65NM_RXTX2_RXON, 0
@@ -1574,7 +1742,13 @@ peak_cal:
     RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC_OVERRIDE, 1
     RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC_ON_OVR, 1
     RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC_CAL_OVR, 1
+    cmp byte [is5g], 0
+    jne .dbdac5
     RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC2G_DBDAC_OVR, 0
+    jmp .dbdac_done
+.dbdac5:
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC5G_DBDAC_OVR, 0
+.dbdac_done:
     ; successive approximation of the 6-bit DAC
     xor r12d, r12d                  ; total
     mov ebx, 6
@@ -1584,7 +1758,7 @@ peak_cal:
     mov r9d, 1
     shl r9d, cl                     ; this bit
     lea r9d, [r12d + r9d]           ; test value
-    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC2G_CALDAC_OVR, r9d
+    call caldac_write
     DELAY_MS 1
     mov edx, [pk_agc]
     call rd
@@ -1598,7 +1772,8 @@ peak_cal:
 .next:
     dec ebx
     jnz .bit
-    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC2G_CALDAC_OVR, r12d
+    mov r9d, r12d
+    call caldac_write
     ; back to normal
     RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_RX_OVERRIDE, 0
     RMWF r14d, AR_PHY_65NM_RXTX2_RXON_OVR, 0
@@ -1606,6 +1781,15 @@ peak_cal:
     pop r14
     pop r13
     pop r12
+    ret
+
+caldac_write:                   ; R9D -> this band's CALDAC override field
+    cmp byte [is5g], 0
+    jne .five
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC2G_CALDAC_OVR, r9d
+    ret
+.five:
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC5G_CALDAC_OVR, r9d
     ret
 
 ; ath9k_hw_loadnf with no history: nominal floor (-127), then -50 as cap
@@ -1691,6 +1875,7 @@ rx_start:
     inc ebx
     cmp ebx, NBUF
     jb .clear
+    mov byte [rx_on], 1
     WR AR_CR, AR_CR_RXE         ; ath9k_hw_rxena
     xor ebx, ebx                ; hand the buffers to the card
 .hp:
@@ -1730,6 +1915,7 @@ buf_addr:
 
 ; Stop the receiver (ath9k_hw_abortpcurecv + ath9k_hw_stopdmarecv)
 rx_stop:
+    mov byte [rx_on], 0
     SETB AR_DIAG_SW, AR_DIAG_RX_ABORT | AR_DIAG_RX_DIS
     WR AR_CR, AR_CR_RXD
     mov edx, AR_CR
@@ -1743,7 +1929,7 @@ rx_stop:
 ; A key press ends it early.
 listen:
     push rbp
-    mov r14d, LISTEN_MS
+    mov r14d, [dwell_ms]
 .tick:
     xor esi, esi                ; HP: buffers 0..15
     mov edi, NBUF_HP
@@ -1755,9 +1941,18 @@ listen:
     lea rbp, [lp_head]
     mov r13d, AR_LP_RXDP
     call drain
-    api KEY
-    test rax, rax
-    jnz .done
+    api KEY                     ; q stops; in the test any key skips ahead
+    test eax, eax
+    jz .wait
+    or al, 0x20
+    cmp al, 'q'
+    jne .other_key
+    mov byte [quit], 1
+    jmp .done
+.other_key:
+    cmp byte [scanning], 0
+    je .done
+.wait:
     DELAY_MS 1
     dec r14d
     jnz .tick
@@ -1855,6 +2050,11 @@ handle_frame:
     jge .rssi_in_range
     mov r9d, -127
 .rssi_in_range:
+    mov byte [sec_flags], 0
+    test byte [rsi + 34], 0x10  ; capability: privacy (encryption required)
+    jz .no_privacy
+    mov byte [sec_flags], SF_PRIVACY
+.no_privacy:
     mov r10d, [chan_num]        ; channel: DS parameter set if present
     xor r11d, r11d              ; SSID pointer (0 = none)
     xor r8d, r8d                ; SSID length
@@ -1877,20 +2077,121 @@ handle_frame:
     jmp .next_ie
 .not_ssid:
     cmp byte [rdi], 3           ; DS parameter set: current channel
-    jne .next_ie
+    je .chan_ie
+    cmp byte [rdi], 61          ; HT operation: primary channel (5 GHz
+    jne .not_chan               ;  beacons often have no DS element)
+.chan_ie:
     test eax, eax
     jz .next_ie
     movzx r10d, byte [rdi + 2]
+    jmp .next_ie
+.not_chan:
+    cmp byte [rdi], 48          ; RSN: WPA2 / WPA3
+    jne .not_rsn
+    call parse_rsn
+    jmp .next_ie
+.not_rsn:
+    cmp byte [rdi], 221         ; vendor: Microsoft 00:50:F2 type 1 = WPA
+    jne .next_ie
+    cmp eax, 4
+    jb .next_ie
+    cmp dword [rdi + 2], 0x01F25000
+    jne .next_ie
+    or byte [sec_flags], SF_WPA
 .next_ie:
     mov rdi, rbx
     jmp .ie
 .ies_done:
+    mov al, [sec_flags]         ; security from what was found
+    mov ah, SEC_WPA2
+    test al, SF_RSN
+    jz .no_rsn
+    test al, SF_SAE
+    jz .sec_set
+    mov ah, SEC_WPA3
+    test al, SF_OTHER_AKM
+    jz .sec_set
+    mov ah, SEC_WPA23
+    jmp .sec_set
+.no_rsn:
+    mov ah, SEC_WPA
+    test al, SF_WPA
+    jnz .sec_set
+    mov ah, SEC_WEP
+    test al, SF_PRIVACY
+    jnz .sec_set
+    mov ah, SEC_OPEN
+.sec_set:
+    mov [sec_code], ah
     lea rbx, [rsi + 16]         ; BSSID (address 3)
     call add_network
 .ret:
     ret
 
-; RBX = BSSID, R11 = SSID (R8D bytes), R10D = channel, R9D = signal dBm
+SF_RSN       equ 1              ; sec_flags bits
+SF_SAE       equ 2
+SF_OTHER_AKM equ 4
+SF_WPA       equ 8
+SF_PRIVACY   equ 16
+
+; RDI = RSN element, EAX = its length: note SAE (WPA3) and other key
+; management suites (WPA2). Keeps every register.
+parse_rsn:
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    or byte [sec_flags], SF_RSN
+    lea rsi, [rdi + 2]
+    mov edx, eax                ; bytes left
+    sub edx, 8                  ; version 2, group cipher 4, pairwise count 2
+    jl .ret
+    movzx ecx, word [rsi + 6]
+    add rsi, 8
+    shl ecx, 2                  ; pairwise ciphers
+    sub edx, ecx
+    jl .ret
+    add rsi, rcx
+    sub edx, 2                  ; key management count
+    jl .ret
+    movzx ecx, word [rsi]
+    add rsi, 2
+.akm:
+    test ecx, ecx
+    jz .ret
+    sub edx, 4
+    jl .ret
+    cmp word [rsi], 0x0F00      ; 00:0F:AC (IEEE)
+    jne .other
+    cmp byte [rsi + 2], 0xAC
+    jne .other
+    mov al, [rsi + 3]
+    cmp al, 8                   ; SAE
+    je .sae
+    cmp al, 9                   ; FT over SAE
+    je .sae
+    cmp al, 24                  ; SAE with group-dependent hash
+    je .sae
+    cmp al, 25
+    je .sae
+.other:
+    or byte [sec_flags], SF_OTHER_AKM
+    jmp .next
+.sae:
+    or byte [sec_flags], SF_SAE
+.next:
+    add rsi, 4
+    dec ecx
+    jmp .akm
+.ret:
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+; RBX = BSSID, R11 = SSID (R8D bytes), R10D = channel, R9D = signal dBm,
+; [sec_code] = security
 add_network:
     push rsi
     lea rsi, [nets]
@@ -1903,40 +2204,77 @@ add_network:
     jne .next
     mov ax, [rsi + 4]
     cmp ax, [rbx + 4]
-    je .update
+    je .found
 .next:
     add rsi, NET_SIZE
     inc ecx
     jmp .find
+.found:                         ; learn a hidden network's name from a
+    test r8d, r8d               ; probe response
+    jz .update
+    test r11, r11
+    jz .update
+    cmp byte [r11], 0
+    je .update
+    cmp byte [rsi + 6], 0
+    je .ssid
+    cmp byte [rsi + 7], 0
+    jne .update
+    jmp .ssid
 .new:
     cmp ecx, MAX_NETS
     jae .ret
     inc dword [net_count]
+    push rdi                    ; clear the entry
+    push rcx
+    mov rdi, rsi
+    xor eax, eax
+    mov ecx, NET_SIZE / 4
+    rep stosd
+    pop rcx
+    pop rdi
     mov eax, [rbx]
     mov [rsi], eax
     mov ax, [rbx + 4]
     mov [rsi + 4], ax
-    mov byte [rsi + 40], -128
-    mov [rsi + 6], r8b          ; SSID
+    mov byte [rsi + N_SIGNAL], -128
+    mov byte [rsi + N_MAX], -128
+    mov dword [rsi + N_SWEEP], -1
+.ssid:
+    mov [rsi + 6], r8b
+    test r11, r11
+    jz .update
     push rcx
     push rdi
-    lea rdi, [rsi + 7]
     push rsi
+    lea rdi, [rsi + 7]
     mov rsi, r11
     mov ecx, r8d
-    test rsi, rsi
-    jz .no_ssid
     rep movsb
-.no_ssid:
     pop rsi
     pop rdi
     pop rcx
 .update:
-    mov [rsi + 39], r10b        ; channel
-    movsx eax, byte [rsi + 40]  ; keep the strongest signal seen
+    mov [rsi + N_CHAN], r10b
+    mov al, [sec_code]
+    mov [rsi + N_SEC], al
+    inc dword [rsi + N_COUNT]
+    mov eax, [sweep]            ; signal: strongest in this sweep
+    cmp eax, [rsi + N_SWEEP]
+    je .same_sweep
+    mov [rsi + N_SWEEP], eax
+    mov [rsi + N_SIGNAL], r9b
+    jmp .max
+.same_sweep:
+    movsx eax, byte [rsi + N_SIGNAL]
+    cmp r9d, eax
+    jle .max
+    mov [rsi + N_SIGNAL], r9b
+.max:
+    movsx eax, byte [rsi + N_MAX]
     cmp r9d, eax
     jle .ret
-    mov [rsi + 40], r9b
+    mov [rsi + N_MAX], r9b
 .ret:
     pop rsi
     ret
@@ -2005,91 +2343,6 @@ show_regs:                      ; table: register, label offset in the file
     jmp .l
 .done:
     jmp pnl
-
-show_networks:
-    lea rsi, [s_nets]
-    call ps
-    mov eax, [net_count]
-    call pdec
-    call pnl
-    cmp dword [net_count], 0
-    je .ret
-    lea rsi, [s_net_head]
-    call ps
-    lea rbx, [nets]
-    xor r12d, r12d
-.l:
-    cmp r12d, [net_count]
-    jae .ret
-    lea rsi, [s_indent4]
-    call ps
-    movzx ecx, byte [rbx + 6]   ; SSID, or "(hidden)"
-    xor edx, edx                ; printable characters written
-    test ecx, ecx
-    jz .hidden
-    cmp byte [rbx + 7], 0
-    je .hidden
-    lea rsi, [rbx + 7]
-.ssid:
-    movzx edi, byte [rsi]
-    cmp edi, 32
-    jb .q
-    cmp edi, 126
-    jbe .p
-.q:
-    mov edi, '?'
-.p:
-    api PUTC
-    inc rsi
-    inc edx
-    dec ecx
-    jnz .ssid
-    jmp .pad
-.hidden:
-    lea rsi, [s_hidden]
-    call ps
-    mov edx, 8
-.pad:
-    cmp edx, 34
-    jae .chan
-    mov rdi, ' '
-    api PUTC
-    inc edx
-    jmp .pad
-.chan:
-    movzx eax, byte [rbx + 39]
-    cmp eax, 10
-    jae .two
-    mov rdi, ' '
-    api PUTC
-.two:
-    call pdec
-    lea rsi, [s_two_sp]
-    call ps
-    movsx rax, byte [rbx + 40]
-    call psdec
-    lea rsi, [s_dbm_sp]
-    call ps
-    xor ecx, ecx                ; BSSID
-.mac:
-    movzx eax, byte [rbx + rcx]
-    push rcx
-    mov ecx, 2
-    call phex
-    pop rcx
-    inc ecx
-    cmp ecx, 6
-    je .mac_done
-    mov rdi, ':'
-    api PUTC
-    jmp .mac
-.mac_done:
-    call pnl
-    add rbx, NET_SIZE
-    inc r12d
-    jmp .l
-.ret:
-    ret
 
 psdec:                          ; RAX = signed number
     test rax, rax
@@ -2176,6 +2429,504 @@ compute_chainmasks:             ; from txrxMask (ath9k caps), chip has 2 chains
     mov [txmask], ecx
     ret
 
+; =============================================================================
+;  Stage 3: scanner support
+; =============================================================================
+SCAN_DWELL_MS equ 250           ; per channel while scanning (beacons: ~102 ms)
+
+; ZF=1 if the argument at RSI is the word at RDI
+arg_is:
+    push rsi
+    push rdi
+.l:
+    mov al, [rdi]
+    test al, al
+    jz .end
+    mov ah, [rsi]
+    or ah, 0x20
+    cmp al, ah
+    jne .ret
+    inc rsi
+    inc rdi
+    jmp .l
+.end:
+    mov al, [rsi]
+    test al, al
+    jz .ret
+    cmp al, ' '
+.ret:
+    pop rdi
+    pop rsi
+    ret
+
+; chan_list: 2.4 GHz channels 1-13 and the 5 GHz channels, as the card's
+; calibration data allows (opFlags bit 1 = 2.4 GHz, bit 0 = 5 GHz)
+build_channels:
+    lea rdi, [chan_list]
+    movzx r8d, byte [caldata + EEP_OPFLAGS]
+    test r8d, 3                 ; no band flags at all: assume 2.4 GHz
+    jnz .flags_ok
+    mov r8d, 2
+.flags_ok:
+    mov [bands], r8d
+    test r8d, 2
+    jz .five
+    mov ecx, 1
+.two:
+    imul eax, ecx, 5
+    add eax, 2407
+    mov [rdi], ax
+    mov [rdi + 2], cl
+    mov byte [rdi + 3], 0
+    add rdi, 4
+    inc ecx
+    cmp ecx, 13
+    jbe .two
+.five:
+    test r8d, 1
+    jz .done
+    lea rsi, [chans_5g]
+.five_l:
+    movzx ecx, byte [rsi]
+    test ecx, ecx
+    jz .done
+    imul eax, ecx, 5
+    add eax, 5000
+    mov [rdi], ax
+    mov [rdi + 2], cl
+    mov byte [rdi + 3], 0
+    add rdi, 4
+    inc rsi
+    jmp .five_l
+.done:
+    mov word [rdi], 0
+    ret
+
+; Band for the current frequency: is5g and the matching modal header
+set_band:
+    mov byte [is5g], 0
+    lea rax, [caldata + EEP_MODAL_2G]
+    cmp dword [freq], 4800
+    jb .store
+    mov byte [is5g], 1
+    lea rax, [caldata + EEP_MODAL_5G]
+.store:
+    mov [modal_ptr], rax
+    ret
+
+; xatten value for chain ECX: EDX = 0 for the attenuation, 1 for the margin.
+; 5 GHz values are interpolated between 5180, 5500 and 5785 MHz when the
+; calibration data has the low/high points (ar9003_hw_atten_chain_get*).
+atten_get:
+    push rbx
+    push rsi
+    push r8
+    push r9
+    push r10
+    mov rsi, [modal_ptr]
+    lea rbx, [rsi + M_XATTEN_DB]
+    lea r8, [caldata + EXT2_XATTEN_DB_LOW]
+    lea r9, [caldata + EXT2_XATTEN_DB_HIGH]
+    test edx, edx
+    jz .kind
+    lea rbx, [rsi + M_XATTEN_MARGIN]
+    lea r8, [caldata + EXT2_XATTEN_MARGIN_LOW]
+    lea r9, [caldata + EXT2_XATTEN_MARGIN_HIGH]
+.kind:
+    movzx eax, byte [rbx + rcx]     ; value at 5500 MHz (or the 2.4 GHz value)
+    cmp byte [is5g], 0
+    je .ret
+    movzx r10d, byte [r8 + rcx]     ; low point; 0 means not calibrated
+    test r10d, r10d
+    jz .ret
+    movzx r9d, byte [r9 + rcx]      ; high point
+    mov r8d, eax                    ; mid
+    mov ebx, [freq]
+    cmp ebx, 5180
+    ja .above_low
+    mov eax, r10d
+    jmp .ret
+.above_low:
+    cmp ebx, 5785
+    jb .inside
+    mov eax, r9d
+    jmp .ret
+.inside:
+    cmp ebx, 5500
+    je .ret                         ; exactly the mid point
+    jb .lower_half
+    mov r10d, r8d                   ; 5500..5785: ya = mid, yb = high
+    mov r8d, r9d
+    mov r9d, 5500
+    jmp .interp
+.lower_half:                        ; 5180..5500: ya = low, yb = mid
+    mov r9d, 5180
+.interp:
+    ; interpolate(x, xa, xb, ya, yb): bf = 2*(yb-ya)*(x-xa)/(xb-xa);
+    ; y = ya + bf/2 + bf%2   (r10 = ya, r8 = yb, r9 = xa)
+    mov eax, r8d
+    sub eax, r10d
+    shl eax, 1
+    mov ecx, ebx
+    sub ecx, r9d
+    imul eax, ecx
+    mov ecx, 5500                   ; xb - xa: 320 or 285
+    cmp r9d, 5180
+    je .span
+    mov ecx, 5785
+.span:
+    sub ecx, r9d
+    cdq
+    idiv ecx                        ; bf (truncates toward zero, like C)
+    mov ecx, eax
+    cdq
+    mov ebx, 2
+    idiv ebx                        ; eax = bf / 2, edx = bf % 2
+    add eax, edx
+    add eax, r10d
+.ret:
+    pop r10
+    pop r9
+    pop r8
+    pop rsi
+    pop rbx
+    ret
+
+; order[] = network indexes, strongest signal (this sweep) first
+sort_nets:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    lea rdi, [order]
+    lea rbx, [nets]
+    mov ecx, [net_count]
+    xor eax, eax
+.init:
+    cmp eax, ecx
+    jae .sort
+    mov [rdi + rax], al
+    inc eax
+    jmp .init
+.sort:
+    mov esi, 1                  ; insertion sort
+.outer:
+    cmp esi, ecx
+    jae .done
+    movzx r10d, byte [rdi + rsi]    ; the element to place
+    imul eax, r10d, NET_SIZE
+    movsx r9d, byte [rbx + rax + N_SIGNAL]
+    mov edx, esi
+.inner:
+    test edx, edx
+    jz .place
+    movzx r8d, byte [rdi + rdx - 1]
+    imul eax, r8d, NET_SIZE
+    movsx eax, byte [rbx + rax + N_SIGNAL]
+    cmp eax, r9d
+    jge .place
+    mov [rdi + rdx], r8b
+    dec edx
+    jmp .inner
+.place:
+    mov [rdi + rdx], r10b
+    inc esi
+    jmp .outer
+.done:
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; One table row for network RBX
+print_net_row:
+    push rbx
+    push r12
+    lea rsi, [s_indent4]
+    call ps
+    movzx ecx, byte [rbx + 6]       ; SSID, or "(hidden)"
+    xor edx, edx
+    test ecx, ecx
+    jz .hidden
+    cmp byte [rbx + 7], 0
+    je .hidden
+    lea r12, [rbx + 7]
+.ssid:
+    movzx edi, byte [r12]
+    cmp edi, 32
+    jb .q
+    cmp edi, 126
+    jbe .p
+.q:
+    mov edi, '?'
+.p:
+    api PUTC
+    inc r12
+    inc edx
+    dec ecx
+    jnz .ssid
+    jmp .pad
+.hidden:
+    lea rsi, [s_hidden]
+    call ps
+    mov edx, 8
+.pad:
+    cmp edx, 33
+    jae .chan
+    mov rdi, ' '
+    api PUTC
+    inc edx
+    jmp .pad
+.chan:
+    movzx eax, byte [rbx + N_CHAN]  ; channel, right-aligned in 3
+    cmp eax, 100
+    jae .c3
+    mov rdi, ' '
+    api PUTC
+    cmp eax, 10
+    jae .c3
+    api PUTC
+.c3:
+    call pdec
+    lea rsi, [s_two_sp]
+    call ps
+    movsx rax, byte [rbx + N_SIGNAL] ; signal
+    cmp rax, -100
+    jle .sig
+    mov rdi, ' '
+    api PUTC
+.sig:
+    call psdec
+    lea rsi, [s_dbm_sp]
+    call ps
+    movzx eax, byte [rbx + N_SEC]   ; security
+    cmp eax, SEC_WPA23
+    jbe .sec
+    xor eax, eax
+.sec:
+    shl eax, 4
+    lea rsi, [sec_names]
+    add rsi, rax
+    call ps
+    xor ecx, ecx                    ; BSSID
+.mac:
+    movzx eax, byte [rbx + rcx]
+    push rcx
+    mov ecx, 2
+    call phex
+    pop rcx
+    inc ecx
+    cmp ecx, 6
+    je .mac_done
+    mov rdi, ':'
+    api PUTC
+    jmp .mac
+.mac_done:
+    call pnl
+    pop r12
+    pop rbx
+    ret
+
+; The live view, redrawn after every channel
+draw_live:
+    api CLEAR_TEXT
+    mov dword [lines], 0
+    lea rsi, [s_title]
+    call ptitle
+    lea rsi, [s_live_sweep]
+    call ps
+    mov eax, [sweep]
+    call pdec
+    lea rsi, [s_live_chan]
+    call ps
+    mov eax, [chan_num]
+    call pdec
+    lea rsi, [s_open_paren]
+    call ps
+    mov eax, [freq]
+    call pdec
+    lea rsi, [s_live_mhz]
+    call ps
+    mov eax, [frames]
+    call pdec
+    lea rsi, [s_live_frames]
+    call ps
+    mov eax, [net_count]
+    call pdec
+    lea rsi, [s_live_nets]
+    call ps
+    mov r12d, [page_rows]           ; rows left for the table: all but the
+    sub r12d, 4                     ; title, status, heading, "+N more"
+    cmp dword [resets_failed], 0
+    je .no_fail
+    dec r12d
+    lea rsi, [s_live_fail1]         ; and a line about failed resets
+    call ps
+    mov eax, [resets_failed]
+    call pdec
+    lea rsi, [s_live_fail2]
+    call ps
+    mov rsi, [fail_step]
+    call ps
+    mov rdi, ')'
+    api PUTC
+    call pnl
+.no_fail:
+    lea rsi, [s_net_head]
+    call ps
+    call sort_nets
+    cmp r12d, 1
+    jge .rows_ok
+    mov r12d, 1
+.rows_ok:
+    xor r13d, r13d
+.l:
+    cmp r13d, [net_count]
+    jae .done
+    cmp r13d, r12d
+    jae .more
+    lea rax, [order]
+    movzx eax, byte [rax + r13]
+    imul eax, eax, NET_SIZE
+    lea rbx, [nets]
+    add rbx, rax
+    call print_net_row
+    inc r13d
+    jmp .l
+.more:
+    lea rsi, [s_more_nets1]
+    call ps
+    mov eax, [net_count]
+    sub eax, r13d
+    call pdec
+    lea rsi, [s_more_nets2]
+    call ps
+    call pnl
+.done:
+    ret
+
+; The full list (final screen and test mode), paged
+show_networks:
+    lea rsi, [s_nets]
+    call ps
+    mov eax, [net_count]
+    call pdec
+    call pnl
+    cmp dword [net_count], 0
+    je .ret
+    lea rsi, [s_net_head]
+    call ps
+    call sort_nets
+    xor r13d, r13d
+.l:
+    cmp r13d, [net_count]
+    jae .ret
+    lea rax, [order]
+    movzx eax, byte [rax + r13]
+    imul eax, eax, NET_SIZE
+    lea rbx, [nets]
+    add rbx, rax
+    call print_net_row
+    inc r13d
+    jmp .l
+.ret:
+    ret
+
+; ---- paging ----
+; After ps: count the line breaks in the text at RSI
+count_lines:
+    push rax
+    push rsi
+.l:
+    lodsb
+    test al, al
+    jz .done
+    cmp al, 10
+    jne .l
+    inc dword [lines]
+    jmp .l
+.done:
+    pop rsi
+    pop rax
+    ret
+
+; Before more output on a full screen: wait for a key (q quits), then clear
+
+page_check:
+    cmp byte [paging], 0
+    je .ret
+    push rax
+    mov eax, [lines]
+    cmp eax, [page_rows]
+    pop rax
+    jb .ret
+    push rdi
+    push rax
+    lea rdi, [s_page]
+    api PUTS
+    api GETKEY
+    or al, 0x20
+    cmp al, 'q'
+    je safe_quit
+    api CLEAR_TEXT
+    mov dword [lines], 0
+    pop rax
+    pop rdi
+.ret:
+    ret
+
+show_bands:                     ; ", bands: 2.4 GHz + 5 GHz"
+    lea rsi, [s_bands]
+    call ps
+    test byte [bands], 2
+    jz .five
+    lea rsi, [s_band_2]
+    call ps
+    test byte [bands], 1
+    jz .ret
+    lea rsi, [s_band_and]
+    call ps
+.five:
+    test byte [bands], 1
+    jz .ret
+    lea rsi, [s_band_5]
+    call ps
+.ret:
+    ret
+
+; q pressed? (sets quit)
+poll_quit:
+    api KEY
+    test eax, eax
+    jz .ret
+    or al, 0x20
+    cmp al, 'q'
+    jne .ret
+    mov byte [quit], 1
+.ret:
+    ret
+
+; Leave from anywhere, with the receiver stopped first
+safe_quit:
+    cmp byte [rx_on], 0
+    je .exit
+    call rx_stop
+.exit:
+    mov rdi, 10
+    api PUTC
+    xor edi, edi
+    api EXIT
+
+
 %ifdef SELFTEST
 ; Test build only: exercise the parts that need no hardware.
 selftest:
@@ -2241,6 +2992,10 @@ selftest:
     call handle_frame
     lea r12, [st_frame3]
     call handle_frame
+    lea r12, [st_frame4]        ; WPA2/WPA3 network on channel 36
+    call handle_frame
+    lea r12, [st_frame5]        ; WPA network, privacy bit
+    call handle_frame
     lea rsi, [st_counts]
     call ps
     mov eax, [frames]
@@ -2258,10 +3013,64 @@ selftest:
     mov eax, [beacons]
     call pdec
     call pnl
+    ; 5 GHz: synthesizer value and attenuation interpolation
+    mov dword [freq], 5180
+    mov byte [is5g], 1          ; (set_channel's arithmetic)
+    mov eax, [freq]
+    shl eax, 15
+    xor edx, edx
+    mov ecx, 15
+    div ecx
+    shr eax, 1
+    lea rsi, [st_chansel5]
+    call ps
+    call pdec
+    call pnl
+    mov byte [caldata + EXT2_XATTEN_DB_LOW], 10
+    mov byte [caldata + EEP_MODAL_5G + M_XATTEN_DB], 20
+    mov byte [caldata + EXT2_XATTEN_DB_HIGH], 30
+    lea rsi, [st_atten]
+    call ps
+    lea rbx, [st_atten_freqs]
+.atten:
+    movzx eax, word [rbx]
+    test eax, eax
+    jz .atten_done
+    mov [freq], eax
+    call set_band
+    xor ecx, ecx
+    xor edx, edx
+    call atten_get
+    call pdec
+    mov rdi, ' '
+    api PUTC
+    add rbx, 2
+    jmp .atten
+.atten_done:
+    call pnl
+    mov byte [caldata + EEP_OPFLAGS], 3
+    call build_channels
+    lea rsi, [st_chans]
+    call ps
+    lea rbx, [chan_list]
+    xor eax, eax
+.count:
+    cmp word [rbx + rax * 4], 0
+    je .counted
+    inc eax
+    jmp .count
+.counted:
+    call pdec
+    call show_bands
+    call pnl
     call show_networks
     xor eax, eax
     ret
 
+st_chansel5 db '  CHANSEL_5G(5180)/2: ', 0
+st_atten    db '  xatten 10/20/30 at 5000 5180 5300 5500 5600 5785 5825: ', 0
+st_chans    db '  channels: ', 0
+st_atten_freqs dw 5000, 5180, 5300, 5500, 5600, 5785, 5825, 0
 st_masks    db '  rx/tx chain masks: ', 0
 st_delta    db '  delta slope 2412 MHz man/exp: ', 0
 st_sgi      db ', short GI: ', 0
@@ -2286,6 +3095,28 @@ st_frame2:                      ; probe response, hidden SSID, no DS element
     db 0, 0
     db 0, 0, 0, 0
 align 8
+st_frame4:                      ; beacon "Home5G", privacy, RSN PSK+SAE, HT op ch 36
+    dd 0x168C0000, 0, 24 + 12 + 8 + 26 + 3 + 4, 0, 0, 0x30000000
+    dd 0, 0, 0, 0, 0, 3
+    db 0x80, 0x00, 0, 0, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0x02,0x00,0x00,0x00,0x00,0x36
+    db 0x02,0x00,0x00,0x00,0x00,0x36, 0, 0
+    db 0,0,0,0,0,0,0,0, 0x64,0, 0x11,0x04
+    db 0, 6, 'Home5G'
+    db 48, 24, 1,0, 0,0x0F,0xAC,4, 1,0, 0,0x0F,0xAC,4, 2,0, 0,0x0F,0xAC,2, 0,0x0F,0xAC,8, 0x80,0
+    db 61, 1, 36
+    db 0, 0, 0, 0
+align 8
+st_frame5:                      ; beacon "OldWPA", privacy, WPA vendor element
+    dd 0x168C0000, 0, 24 + 12 + 8 + 6 + 3 + 4, 0, 0, 0x10000000
+    dd 0, 0, 0, 0, 0, 3
+    db 0x80, 0x00, 0, 0, 0xFF,0xFF,0xFF,0xFF,0xFF,0xFF, 0x02,0x00,0x00,0x00,0x00,0x77
+    db 0x02,0x00,0x00,0x00,0x00,0x77, 0, 0
+    db 0,0,0,0,0,0,0,0, 0x64,0, 0x11,0x04
+    db 0, 6, 'OldWPA'
+    db 221, 4, 0x00,0x50,0xF2,0x01
+    db 3, 1, 11
+    db 0, 0, 0, 0
+align 8
 st_frame3:                      ; CRC error
     dd 0x168C0000, 0, 30, 0, 0, 0
     dd 0, 0, 0, 0, 0, 5
@@ -2296,17 +3127,20 @@ st_frame3:                      ; CRC error
 ;  Output
 ; =============================================================================
 ps:                             ; RSI = string
+    call page_check             ; screen full: wait before writing more
     push rdi
     mov rdi, rsi
     api PUTS
     pop rdi
-    ret
+    jmp count_lines
 
 pnl:
+    call page_check
     push rdi
     mov rdi, 10
     api PUTC
     pop rdi
+    inc dword [lines]
     ret
 
 pcolor_line:                    ; RSI = string, EDI = colour; then newline
@@ -2398,7 +3232,7 @@ p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 s_0x        db '0x', 0
-s_title     db 'AR9462 wireless adapter - stage 2: receive test (v6)', 0
+s_title     db 'AR9462 wireless adapter - stage 3: network scanner (v7)', 0
 s_no_card   db '  No AR9462 (PCI ID 168C:0034) found.', 0
 s_found     db '  Found the card at PCI ', 0
 s_ids       db ' [168C:0034]', 0
@@ -2469,7 +3303,7 @@ s_dbm       db ' dBm', 0
 s_nf_busy   db 'not measured yet', 0
 s_regs      db '    Registers:', 0
 s_nets      db '  Networks heard: ', 0
-s_net_head  db '    SSID                              Ch Signal   BSSID', 10, 0
+s_net_head  db '    SSID', 29 dup (' '), ' Ch  Signal    Security BSSID', 10, 0
 s_indent4   db '    ', 0
 s_hidden    db '(hidden)', 0
 s_two_sp    db '  ', 0
@@ -2490,6 +3324,34 @@ s_r_active  db ' ACTIVE=', 0
 s_r_isr     db ' ISR=', 0
 s_r_rtc     db ' RTC=', 0
 s_photo     db '  Please send a photo of this screen.', 10, 0
+s_more_nets1 db '    ... and ', 0
+s_more_nets2 db ' more (press q to stop and see them all)', 0
+s_page      db '-- more: press a key (q to quit) --', 0
+s_live_sweep db '  Sweep ', 0
+s_live_chan db ', channel ', 0
+s_live_mhz  db ' MHz), ', 0
+s_live_frames db ' frames, ', 0
+s_live_nets db ' networks - press q to stop', 10, 0
+s_live_fail1 db '  ', 0
+s_live_fail2 db ' channel resets failed (last: ', 0
+s_final     db 'AR9462 wireless adapter - scan results', 0
+s_sweeps    db '  Sweeps: ', 0
+s_bands     db ', bands: ', 0
+s_band_2    db '2.4 GHz', 0
+s_band_5    db '5 GHz', 0
+s_band_and  db ' + ', 0
+w_test      db 'test', 0
+sec_names:                      ; 16 bytes each, by SEC_* code
+    db 'Open     ', 0, 0, 0, 0, 0, 0, 0
+    db 'WEP      ', 0, 0, 0, 0, 0, 0, 0
+    db 'WPA      ', 0, 0, 0, 0, 0, 0, 0
+    db 'WPA2     ', 0, 0, 0, 0, 0, 0, 0
+    db 'WPA3     ', 0, 0, 0, 0, 0, 0, 0
+    db 'WPA2/3   ', 0, 0, 0, 0, 0, 0, 0
+chans_5g:                       ; UNII-1, UNII-2, UNII-2e, UNII-3 (20 MHz)
+    db 36, 40, 44, 48, 52, 56, 60, 64
+    db 100, 104, 108, 112, 116, 120, 124, 128, 132, 136, 140
+    db 149, 153, 157, 161, 165, 0
 
 sources:                        ; kind (0 = EEPROM, 1 = OTP), base address
     db 0
@@ -2574,4 +3436,24 @@ src_kind    db 0
 align 8
 caldata     times CAL_SIZE db 0
 block       times 1024 + 16 db 0
+align 8
+args        dq 0
+modal_ptr   dq 0
+page_rows   dd 24
+lines       dd 0
+sweep       dd 0
+dwell_ms    dd LISTEN_MS
+resets_failed dd 0
+bands       dd 0
+paging      db 1
+quit        db 0
+scanning    db 0
+rx_on       db 0
+is5g        db 0
+sec_flags   db 0
+sec_code    db 0
+align 8
+chan_list   times (13 + 24 + 1) * 4 db 0
+order       times MAX_NETS db 0
+align 8
 nets        times MAX_NETS * NET_SIZE db 0

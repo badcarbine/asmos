@@ -175,32 +175,46 @@ python3 uefi/test-uefi.py - out --disk=boot.img --disk=data.img "ls
 " "@shot"
 ```
 
-### Wireless: AR9462 driver (in progress)
+### Wireless: AR9462 network scanner
 
-`uefi/programs/wifi.asm` is the start of a driver for the Qualcomm Atheros
-AR9462 (PCI ID `168C:0034`), aiming at a passive Wi-Fi scanner that lists
-nearby networks (SSID, channel) without transmitting.
+`uefi/programs/wifi.asm` is a driver for the Qualcomm Atheros AR9462
+(PCI ID `168C:0034`) and a passive Wi-Fi scanner that lists nearby networks
+without transmitting anything.
 
-- **Stage 1 (done, works on a real AR9462 rev 2.0):** find the card,
-  enable its registers, read the chip revision, wake the chip with the ath9k
-  power-on sequence, and read the MAC address from its calibration data (OTP
-  or EEPROM). `run wifi.bin`
-- **Stage 2 (written, awaiting a hardware test):** for channels 1, 6 and
-  11, the ath9k chip reset - AR9462 2.0 register tables, board values from
-  the calibration data (antenna switches, attenuation, regulator, crystal),
-  channel synthesizer, AGC and peak-detector calibration, noise floor - then
-  receive DMA (EDMA FIFOs) for 3 seconds per channel. It counts frames
-  (good, CRC and PHY errors), reports the measured noise floor and lists
-  networks from their beacons (SSID, channel, signal, BSSID). `run wifi.bin`
-- Stage 3: a full scanner (all channels, 5 GHz, repeated sweeps).
+```
+run wifi.bin          live scan, press q to stop
+run wifi.bin test     receive test with diagnostics (channels 1, 6, 11)
+```
+
+- **Stage 1 (works on a real AR9462 rev 2.0):** find the card, enable its
+  registers, read the chip revision, wake the chip with the ath9k power-on
+  sequence, and rebuild its calibration data from OTP or EEPROM.
+- **Stage 2 (works on real hardware):** the ath9k chip reset for a channel
+  (AR9462 2.0 register tables, board values from the calibration data,
+  channel synthesizer, AGC and peak-detector calibration, noise floor), then
+  receive DMA (EDMA FIFOs), frame counting and beacon decoding. Kept as
+  `run wifi.bin test`.
+- **Stage 3 (new, awaiting a hardware test):** the scanner. It sweeps 2.4 GHz
+  channels 1-13 and the 5 GHz channels 36-64, 100-140 and 149-165 (only the
+  bands the card's calibration data enables), about a quarter of a second
+  per channel, over and over. A live table shows each network's SSID,
+  channel, signal (strongest first), security (Open, WEP, WPA, WPA2, WPA3,
+  WPA2/3, from the RSN and WPA elements) and BSSID. Press `q` to stop and
+  page through the full list. 5 GHz uses the 5 GHz register tables, the fast
+  clock, the 5 GHz synthesizer setting and the 5 GHz calibration values
+  (with attenuation interpolated between 5180, 5500 and 5785 MHz, as ath9k
+  does).
+- Long output pauses after each screen: `-- more: press a key (q to quit) --`.
 
 The register tables, calibration templates and register constants are
 generated from the Linux sources by `uefi/tools/gen-ar9462-tables.py` and
 `uefi/tools/gen-ar9462-consts.py`. `nasm -DSELFTEST` builds a version that
-checks the template, synthesizer, delta-slope and beacon-parsing code
-without the card, and `nasm -DDRYRUN` runs the whole reset/calibration/
+checks the template, synthesizer (both bands), delta-slope, attenuation
+interpolation, beacon and security parsing and sorting code without the
+card, and `nasm -DDRYRUN` runs the whole reset/calibration/
 receive sequence against simulated registers in memory, so code paths that
-normally need the hardware can be checked for crashes in QEMU.
+normally need the hardware can be checked for crashes in QEMU (add
+`-DPAGE_TEST` for 8-line pages to exercise the pager).
 
 Register addresses and sequences come from the Linux ath9k driver (ISC
 licence, Copyright (c) 2008-2011 Atheros Communications Inc.).
