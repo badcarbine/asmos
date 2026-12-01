@@ -27,7 +27,8 @@ else:
 vars_ = os.path.join(tmp, "vars.fd")
 shutil.copy("/usr/share/OVMF/OVMF_VARS_4M.fd", vars_)
 sock = os.path.join(tmp, "mon.sock")
-p = subprocess.Popen(["qemu-system-x86_64", "-m", "256",
+extra = os.environ.get("QEMU_ARGS", "").split()   # e.g. QEMU_ARGS="-machine q35"
+p = subprocess.Popen(["qemu-system-x86_64", "-m", "256", *extra,
     "-drive", "if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd",
     "-drive", f"if=pflash,format=raw,file={vars_}",
     "-device", "qemu-xhci", "-device", "usb-kbd",

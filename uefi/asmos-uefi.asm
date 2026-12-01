@@ -2986,6 +2986,7 @@ run_crashed:                    ; CPU exception inside the program
     call con_puts
 
 run_finish:
+    call free_loaded_files
     mov rcx, [prog_base]
     mov rdx, [prog_pages]
     mov rax, [bs]
@@ -3139,6 +3140,101 @@ api_exit:                       ; RDI = exit code; does not return
 
 api_clear_text:                 ; clear the terminal window
     jmp con_clear
+
+api_system_table:               ; -> RAX = UEFI system table
+    mov rax, [systab]
+    ret
+
+api_text_size:                  ; -> RAX = terminal columns, RDX = rows
+    mov eax, [con_cols]
+    mov edx, [con_rows]
+    ret
+
+; RDI = path (relative to the current folder) -> RAX = address of the whole
+; file in memory, zero-terminated, RDX = size; RAX = 0 if it can't be loaded.
+; The memory is freed automatically when the program ends.
+LF_MAX equ 8
+api_load_file:
+    SAVE
+    mov qword [lf_addr], 0
+    mov qword [lf_size], 0
+    cmp byte [mounted], 0
+    je .done
+    cmp dword [lf_count], LF_MAX
+    jae .done
+    mov rsi, rdi
+    call make_path
+    lea rsi, [path_buf]
+    call resolve_path
+    jc .done
+    test dword [res_attr], 0x10
+    jnz .done
+    mov rax, [res_size]
+    add rax, 4096               ; room for the terminating zero
+    shr rax, 12
+    mov r12, rax                ; pages
+    xor ecx, ecx
+    mov edx, 2                  ; EfiLoaderData
+    mov r8, rax
+    lea r9, [tmp_ptr]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jnz .done
+    mov r13, [tmp_ptr]
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    call stream_start
+    mov rdi, r13
+.read:
+    call stream_next
+    jc .io
+    test rcx, rcx
+    jz .loaded
+    mov rsi, [clus_buf]
+    rep movsb
+    jmp .read
+.loaded:
+    mov byte [rdi], 0
+    mov eax, [lf_count]
+    lea rdx, [lf_bases]
+    mov [rdx + rax * 8], r13
+    lea rdx, [lf_pages]
+    mov [rdx + rax * 8], r12
+    inc dword [lf_count]
+    mov [lf_addr], r13
+    mov rax, [res_size]
+    mov [lf_size], rax
+    jmp .done
+.io:
+    mov rcx, r13
+    mov rdx, r12
+    mov rax, [bs]
+    EFI [rax + BS_FREE_PAGES]
+.done:
+    RESTORE
+    mov rax, [lf_addr]
+    mov rdx, [lf_size]
+    ret
+
+; Free everything LOAD_FILE handed out
+free_loaded_files:
+    SAVE
+.l:
+    cmp dword [lf_count], 0
+    je .done
+    dec dword [lf_count]
+    mov eax, [lf_count]
+    lea rdx, [lf_bases]
+    mov rcx, [rdx + rax * 8]
+    lea rdx, [lf_pages]
+    mov rdx, [rdx + rax * 8]
+    mov rax, [bs]
+    EFI [rax + BS_FREE_PAGES]
+    jmp .l
+.done:
+    RESTORE
+    ret
 
 ; Fill api_table with absolute addresses (the image can load anywhere).
 api_init:
@@ -5505,6 +5601,11 @@ run_args     dq 0
 prog_base    dq 0
 prog_pages   dq 0
 gfx_used     db 0
+lf_count     dd 0
+lf_addr      dq 0
+lf_size      dq 0
+lf_bases     times LF_MAX dq 0
+lf_pages     times LF_MAX dq 0
 run_name     times 256 db 0
 
 api_table    times 16 dq 0
@@ -5512,7 +5613,8 @@ api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_putc, api_puts, api_print_dec, api_print_hex
     dd api_getkey, api_key, api_color, api_pixel
     dd api_rect, api_clear_screen, api_screen_size, api_sleep
-    dd api_exit, api_clear_text, 0
+    dd api_exit, api_clear_text, api_system_table, api_text_size
+    dd api_load_file, 0
 
 exc_vectors:
     dd 0, exc_stub_0

@@ -96,10 +96,41 @@ registers except `RAX`:
 | `SCREEN_SIZE` | returns width in `RAX`, height in `RDX` |
 | `SLEEP` | `RDI` = milliseconds |
 | `EXIT` | `RDI` = exit code |
+| `SYSTEM_TABLE` | returns the UEFI system table (for ACPI, SMBIOS, ...) in `RAX` |
+| `TEXT_SIZE` | returns terminal columns in `RAX`, rows in `RDX` |
+| `LOAD_FILE` | `RDI` = path; returns the whole file in memory in `RAX` (zero-terminated, freed when the program ends) and its size in `RDX`, or `RAX` = 0 |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
-(arithmetic), `bounce` (animation; any key stops it) and `crash` (divides by
-zero on purpose).
+(arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
+zero on purpose) and `hwinfo` (below).
+
+### Hardware information (`hwinfo`)
+
+![hwinfo](screenshots/uefi-hwinfo.png)
+
+`run hwinfo.bin` (or `run hwinfo.bin cpu`, `pci` or `acpi` for one section)
+shows:
+
+- **CPU**: model name, vendor, family/model/stepping, logical processors and
+  common features, from the `cpuid` instruction.
+- **PCI devices**: every function on every bus, read through the standard
+  configuration ports `0xCF8`/`0xCFC`: bus address, class, vendor, device and
+  subsystem names, revision, memory ranges, I/O ports, IRQ, and the buses
+  behind bridges.
+- **ACPI**: the RSDP and every table (including the DSDT and FACS pointed to
+  by the FADT), plus decoded details: power-management and reset ports
+  (FADT), processors, I/O APICs and IRQ routing (MADT), PCI Express
+  configuration space (MCFG) and the HPET timer.
+
+Names come from `pci.ids`, the [PCI ID database](https://pci-ids.ucw.cz/)
+(GPL-2.0+ or BSD-3-Clause; a copy dated 2026-11-30 is in `uefi/programs/`).
+Put it in the folder you run `hwinfo` from, in the root of the stick or in
+`/programs`; without it, numeric IDs are shown. Output pauses after each
+screenful (`q` stops).
+
+It only reads: it does not size BARs (that means writing to device
+registers) or decode the DSDT's AML bytecode, and it cannot see devices
+attached behind USB or storage controllers, which would need those drivers.
 
 If a program - or a typed instruction - faults (divide by zero, bad memory
 access, invalid instruction...), AsmOS catches the CPU exception with its own

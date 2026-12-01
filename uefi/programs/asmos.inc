@@ -10,9 +10,10 @@
 ;  Finish with RET; RAX is the exit code (0 = success).
 ;
 ;  Call the system with   api NAME   after putting arguments in registers.
-;  Every API call preserves all registers except RAX (SCREEN_SIZE also sets
-;  RDX). Your code runs in 64-bit mode and is loaded at an unknown address,
-;  so use RIP-relative addressing:  lea rdi, [message]  (default rel is on).
+;  Every API call preserves all registers except RAX (SCREEN_SIZE, TEXT_SIZE
+;  and LOAD_FILE also set RDX). Your code runs in 64-bit mode and is loaded
+;  at an unknown address, so use RIP-relative addressing, e.g.
+;  lea rdi, [message]   ("default rel" is on).
 ;  If the program crashes (bad memory access, divide by zero, ...), AsmOS
 ;  catches it and shows where in the file it happened.
 ; =============================================================================
@@ -35,6 +36,11 @@ API_SCREEN_SIZE  equ 80         ; -> RAX = width, RDX = height (pixels)
 API_SLEEP        equ 88         ; RDI = milliseconds
 API_EXIT         equ 96         ; RDI = exit code; ends the program from anywhere
 API_CLEAR_TEXT   equ 104        ; clear the terminal window
+API_SYSTEM_TABLE equ 112        ; -> RAX = the UEFI system table (ACPI, SMBIOS, ...)
+API_TEXT_SIZE    equ 120        ; -> RAX = terminal columns, RDX = rows
+API_LOAD_FILE    equ 128        ; RDI = path -> RAX = file in memory (zero-terminated)
+                                ;   and RDX = size, or RAX = 0 if it can't be read.
+                                ;   Freed automatically when the program ends.
 
 %macro api 1
     call [r15 + API_%1]
