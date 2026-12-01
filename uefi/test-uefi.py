@@ -33,7 +33,7 @@ p = subprocess.Popen(["qemu-system-x86_64", "-m", "256", *extra,
     "-drive", f"if=pflash,format=raw,file={vars_}",
     "-device", "qemu-xhci", "-device", "usb-kbd",
     *drives,
-    "-net", "none", *(["-serial", f"file:{serial[0]}"] if serial else []), "-display", "none", "-monitor", f"unix:{sock},server,nowait"])
+    *([] if "-netdev" in extra or "-device e1000" in " ".join(extra) else ["-net", "none"]), *(["-serial", f"file:{serial[0]}"] if serial else []), "-display", "none", "-monitor", f"unix:{sock},server,nowait"])
 time.sleep(8)
 s = socket.socket(socket.AF_UNIX); s.connect(sock); s.recv(4096)
 KEY_DELAY = float(os.environ.get("KEY_DELAY", "0.15"))
