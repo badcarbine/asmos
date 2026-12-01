@@ -115,6 +115,22 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
 %ifdef SELFTEST
     jmp selftest
 %endif
+%ifdef DRYRUN
+    ; Test build only: run the whole sequence against RAM standing in for
+    ; the card's registers (revision, "chip on" and "OTP ready" preset), to
+    ; catch crashes in code paths that otherwise only run on the hardware.
+    mov rdi, 0x20000
+    api ALLOC_DMA
+    test rax, rax
+    jz .no_dma
+    mov [bar0], rax
+    mov dword [rax + AR_SREV], 0x0028F2FF
+    mov dword [rax + AR_RTC_STATUS], RTC_ON
+    mov dword [rax + AR9300_OTP_STATUS], 4
+    lea rsi, [s_dryrun]
+    call pwarn
+    jmp .dry_start
+%endif
 
     ; ---- 1. find the card, enable memory and bus mastering ----
     call find_card
@@ -174,6 +190,7 @@ DEFAULT_NF  equ -95             ; ath9k's ATH_DEFAULT_NOISE_FLOOR, for dBm
     call pnl
 
     ; ---- 3. wake the chip, read the calibration data ----
+.dry_start:
     call chip_wake
     jc .wake_failed
     call read_caldata
@@ -994,6 +1011,7 @@ read_caldata:
     mov eax, [cptr]
     mov ecx, 3
     call phex0x
+    call pnl
     mov dword [blocks], 0
     mov dword [patched], 0
     xor r13d, r13d              ; iterations (ath9k: at most 100)
@@ -1511,12 +1529,12 @@ peak_cal:
     push r12
     push r13
     push r14
-    push r15
     lea r12d, [ebx * 4]
     lea rax, [peak_regs]
     mov r13d, [rax + r12]           ; RXRF_GAINSTAGES(chain)
     mov r14d, [rax + r12 + 8]       ; RXTX2(chain)
-    mov r15d, [rax + r12 + 16]      ; RXRF_AGC(chain)
+    mov eax, [rax + r12 + 16]       ; RXRF_AGC(chain) (not in R15: that
+    mov [pk_agc], eax               ;  register holds the API table)
     ; LNA/switch off
     RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_RX_OVERRIDE, 1
     RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_LNAON_CALDC, 0
@@ -1525,10 +1543,10 @@ peak_cal:
     RMWF r14d, AR_PHY_65NM_RXTX2_RXON_OVR, 1
     RMWF r14d, AR_PHY_65NM_RXTX2_RXON, 0
     ; AGC on for the calibration
-    RMWF r15d, AR_PHY_65NM_RXRF_AGC_AGC_OVERRIDE, 1
-    RMWF r15d, AR_PHY_65NM_RXRF_AGC_AGC_ON_OVR, 1
-    RMWF r15d, AR_PHY_65NM_RXRF_AGC_AGC_CAL_OVR, 1
-    RMWF r15d, AR_PHY_65NM_RXRF_AGC_AGC2G_DBDAC_OVR, 0
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC_OVERRIDE, 1
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC_ON_OVR, 1
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC_CAL_OVR, 1
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC2G_DBDAC_OVR, 0
     ; successive approximation of the 6-bit DAC
     xor r12d, r12d                  ; total
     mov ebx, 6
@@ -1538,9 +1556,9 @@ peak_cal:
     mov r9d, 1
     shl r9d, cl                     ; this bit
     lea r9d, [r12d + r9d]           ; test value
-    RMWF r15d, AR_PHY_65NM_RXRF_AGC_AGC2G_CALDAC_OVR, r9d
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC2G_CALDAC_OVR, r9d
     DELAY_MS 1
-    mov edx, r15d
+    mov edx, [pk_agc]
     call rd
     test eax, AR_PHY_65NM_RXRF_AGC_AGC_OUT
     jnz .next                       ; agc_out set: this bit stays 0
@@ -1552,12 +1570,11 @@ peak_cal:
 .next:
     dec ebx
     jnz .bit
-    RMWF r15d, AR_PHY_65NM_RXRF_AGC_AGC2G_CALDAC_OVR, r12d
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC2G_CALDAC_OVR, r12d
     ; back to normal
     RMWF r13d, AR_PHY_65NM_RXRF_GAINSTAGES_RX_OVERRIDE, 0
     RMWF r14d, AR_PHY_65NM_RXTX2_RXON_OVR, 0
-    RMWF r15d, AR_PHY_65NM_RXRF_AGC_AGC_CAL_OVR, 0
-    pop r15
+    RMWF [pk_agc], AR_PHY_65NM_RXRF_AGC_AGC_CAL_OVR, 0
     pop r14
     pop r13
     pop r12
@@ -1697,16 +1714,17 @@ rx_stop:
 ; Receive for LISTEN_MS milliseconds, checking both FIFOs every millisecond.
 ; A key press ends it early.
 listen:
+    push rbp
     mov r14d, LISTEN_MS
 .tick:
     xor esi, esi                ; HP: buffers 0..15
     mov edi, NBUF_HP
-    lea r15, [hp_head]
+    lea rbp, [hp_head]
     mov r13d, AR_HP_RXDP
     call drain
     mov esi, NBUF_HP            ; LP: buffers 16..79
     mov edi, NBUF_LP
-    lea r15, [lp_head]
+    lea rbp, [lp_head]
     mov r13d, AR_LP_RXDP
     call drain
     api KEY
@@ -1716,14 +1734,15 @@ listen:
     dec r14d
     jnz .tick
 .done:
+    pop rbp
     ret
 
 ; Process finished buffers of one FIFO, in order.
-; ESI = first buffer, EDI = count, R15 = &head, R13D = FIFO register
+; ESI = first buffer, EDI = count, RBP = &head, R13D = FIFO register
 drain:
     push rbx
 .l:
-    mov ebx, [r15]
+    mov ebx, [rbp]
     add ebx, esi
     call buf_addr
     mov r12, rax                ; buffer
@@ -1750,13 +1769,13 @@ drain:
     mov edx, r13d
     mov eax, r12d
     call wr
-    mov eax, [r15]              ; head = (head + 1) % count
+    mov eax, [rbp]              ; head = (head + 1) % count
     inc eax
     cmp eax, edi
     jb .store
     xor eax, eax
 .store:
-    mov [r15], eax
+    mov [rbp], eax
     jmp .l
 .done:
     pop rbx
@@ -2351,7 +2370,7 @@ p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
 s_0x        db '0x', 0
-s_title     db 'AR9462 wireless adapter - stage 2: receive test (v4)', 0
+s_title     db 'AR9462 wireless adapter - stage 2: receive test (v5)', 0
 s_no_card   db '  No AR9462 (PCI ID 168C:0034) found.', 0
 s_found     db '  Found the card at PCI ', 0
 s_ids       db ' [168C:0034]', 0
@@ -2399,6 +2418,7 @@ s_wrong_chip db '  This driver needs an AR9462 revision 2.0.', 0
 s_wake_failed db '  The chip did not wake up.', 0
 s_no_dma    db '  Could not get DMA memory below 4 GB (is BOOTX64.EFI up to date?)', 0
 s_template  db ', template ', 0
+s_dryrun    db '  DRY RUN: no card, registers are simulated in memory', 0
 s_channel   db '  Channel ', 0
 s_mhz       db ' MHz): ', 0
 s_reset_ok  db 'reset OK', 0
@@ -2510,6 +2530,7 @@ rxmask      dd 3
 txmask      dd 3
 ini_writes  dd 0
 agc_ok      db 0
+pk_agc      dd 0
 align 8
 dma_base    dq 0
 fail_step   dq 0

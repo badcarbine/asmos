@@ -198,7 +198,9 @@ The register tables, calibration templates and register constants are
 generated from the Linux sources by `uefi/tools/gen-ar9462-tables.py` and
 `uefi/tools/gen-ar9462-consts.py`. `nasm -DSELFTEST` builds a version that
 checks the template, synthesizer, delta-slope and beacon-parsing code
-without the card.
+without the card, and `nasm -DDRYRUN` runs the whole reset/calibration/
+receive sequence against simulated registers in memory, so code paths that
+normally need the hardware can be checked for crashes in QEMU.
 
 Register addresses and sequences come from the Linux ath9k driver (ISC
 licence, Copyright (c) 2008-2011 Atheros Communications Inc.).
