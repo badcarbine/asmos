@@ -180,10 +180,10 @@ python3 uefi/test-uefi.py - out --disk=boot.img --disk=data.img "ls
 AR9462 (PCI ID `168C:0034`), aiming at a passive Wi-Fi scanner that lists
 nearby networks (SSID, channel) without transmitting.
 
-- **Stage 1 (done, untested on hardware):** find the card, enable its
-  registers, read the chip revision, wake the chip with the ath9k power-on
-  sequence, and read the MAC address from its calibration data (OTP or
-  EEPROM). `run wifi.bin`
+- **Stage 1 (done, works on a real AR9462 rev 2.0):** find the card,
+  enable its registers, read the chip revision, wake the chip with the ath9k
+  power-on sequence, and read the MAC address from its calibration data (OTP
+  or EEPROM). `run wifi.bin`
 - Stage 2: radio initialisation (register tables, channel tuning,
   calibration, receive DMA) and counting received frames.
 - Stage 3: channel-hopping scan that decodes beacons.
