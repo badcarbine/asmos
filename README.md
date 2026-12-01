@@ -99,6 +99,7 @@ registers except `RAX`:
 | `SYSTEM_TABLE` | returns the UEFI system table (for ACPI, SMBIOS, ...) in `RAX` |
 | `TEXT_SIZE` | returns terminal columns in `RAX`, rows in `RDX` |
 | `LOAD_FILE` | `RDI` = path; returns the whole file in memory in `RAX` (zero-terminated, freed when the program ends) and its size in `RDX`, or `RAX` = 0 |
+| `ALLOC_DMA` | `RDI` = bytes; returns page-aligned memory below 4 GB for device DMA in `RAX` (never freed, so a device still writing to it is harmless) |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
@@ -184,9 +185,20 @@ nearby networks (SSID, channel) without transmitting.
   enable its registers, read the chip revision, wake the chip with the ath9k
   power-on sequence, and read the MAC address from its calibration data (OTP
   or EEPROM). `run wifi.bin`
-- Stage 2: radio initialisation (register tables, channel tuning,
-  calibration, receive DMA) and counting received frames.
-- Stage 3: channel-hopping scan that decodes beacons.
+- **Stage 2 (written, awaiting a hardware test):** for channels 1, 6 and
+  11, the ath9k chip reset - AR9462 2.0 register tables, board values from
+  the calibration data (antenna switches, attenuation, regulator, crystal),
+  channel synthesizer, AGC and peak-detector calibration, noise floor - then
+  receive DMA (EDMA FIFOs) for 3 seconds per channel. It counts frames
+  (good, CRC and PHY errors), reports the measured noise floor and lists
+  networks from their beacons (SSID, channel, signal, BSSID). `run wifi.bin`
+- Stage 3: a full scanner (all channels, 5 GHz, repeated sweeps).
+
+The register tables, calibration templates and register constants are
+generated from the Linux sources by `uefi/tools/gen-ar9462-tables.py` and
+`uefi/tools/gen-ar9462-consts.py`. `nasm -DSELFTEST` builds a version that
+checks the template, synthesizer, delta-slope and beacon-parsing code
+without the card.
 
 Register addresses and sequences come from the Linux ath9k driver (ISC
 licence, Copyright (c) 2008-2011 Atheros Communications Inc.).

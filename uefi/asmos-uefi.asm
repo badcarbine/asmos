@@ -3217,6 +3217,39 @@ api_load_file:
     mov rdx, [lf_size]
     ret
 
+; RDI = bytes -> RAX = page-aligned memory below 4 GB for device DMA, or 0.
+; Deliberately never freed: a device might still be writing to it after the
+; program ends (for example if the program crashed mid-transfer).
+api_alloc_dma:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    mov eax, 0xFFFFFFFF         ; AllocateMaxAddress: highest allowed address
+    mov [dma_addr], rax         ; (32-bit write zero-extends: below 4 GB)
+    mov r8, rdi
+    add r8, 4095
+    shr r8, 12                  ; pages
+    mov ecx, 1                  ; AllocateMaxAddress
+    mov edx, 2                  ; EfiLoaderData
+    lea r9, [dma_addr]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jz .ok
+    mov qword [dma_addr], 0
+.ok:
+    mov rax, [dma_addr]
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    ret
+
 ; Free everything LOAD_FILE handed out
 free_loaded_files:
     SAVE
@@ -5602,6 +5635,7 @@ prog_base    dq 0
 prog_pages   dq 0
 gfx_used     db 0
 lf_count     dd 0
+dma_addr     dq 0
 lf_addr      dq 0
 lf_size      dq 0
 lf_bases     times LF_MAX dq 0
@@ -5614,7 +5648,7 @@ api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_getkey, api_key, api_color, api_pixel
     dd api_rect, api_clear_screen, api_screen_size, api_sleep
     dd api_exit, api_clear_text, api_system_table, api_text_size
-    dd api_load_file, 0
+    dd api_load_file, api_alloc_dma, 0
 
 exc_vectors:
     dd 0, exc_stub_0

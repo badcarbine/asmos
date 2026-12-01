@@ -45,6 +45,9 @@ API_TEXT_SIZE    equ 120        ; -> RAX = terminal columns, RDX = rows
 API_LOAD_FILE    equ 128        ; RDI = path -> RAX = file in memory (zero-terminated)
                                 ;   and RDX = size, or RAX = 0 if it can't be read.
                                 ;   Freed automatically when the program ends.
+API_ALLOC_DMA    equ 136        ; RDI = bytes -> RAX = page-aligned memory below
+                                ;   4 GB for device DMA (0 if none). Not freed,
+                                ;   so a device still writing to it is harmless.
 
 %macro api 1
     call [r15 + API_%1]
