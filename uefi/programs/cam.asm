@@ -6,6 +6,7 @@
 ;                           show live video
 ;      run cam.bin info     only the report, no video
 ;      run cam.bin demo     the video pipeline and filters on a test pattern
+;      run cam.bin usb      take over the USB controller, list its devices
 ;
 ;  Keys while video runs: 1 normal, 2 grayscale, 3 negative, 4 wave,
 ;  5 edges, m mirror, q quit.
@@ -13,8 +14,9 @@
 ;  Stage 1. The camera is reached through the firmware's USB stack (the
 ;  UEFI USB I/O protocol), which AsmOS already relies on for the boot stick.
 ;  Control and bulk transfers are part of every UEFI USB stack; isochronous
-;  transfers (what most laptop cameras stream with) often are not. This
-;  program finds out which case your laptop is.
+;  transfers (what most laptop cameras stream with) often are not.
+;  Stage 2: when the firmware cannot, AsmOS drives the USB controller
+;  itself (cam_xhci.inc) and streams isochronously.
 ;
 ;  Build: nasm -f bin cam.asm -o cam.bin
 ; =============================================================================
@@ -40,6 +42,13 @@ EFI_UNSUPPORTED equ 3           ; (low bits; high bit set = error)
 USB_IN          equ 0           ; EFI_USB_DATA_DIRECTION
 USB_OUT         equ 1
 USB_NODATA      equ 2
+
+%macro DELAY_MS 1
+    push rdi
+    mov rdi, %1
+    api SLEEP
+    pop rdi
+%endmacro
 
 MAX_W           equ 640         ; largest frame used
 MAX_H           equ 480
@@ -152,6 +161,13 @@ start:
     ret
 %endif
 
+    mov rsi, [args]
+    lea rdi, [w_usb]
+    call arg_is
+    jne .not_usb
+    call usb_list_mode
+    jmp .done
+.not_usb:
     call find_camera
     jc .done
     call read_config
@@ -163,6 +179,7 @@ start:
     je .done
     call stream_test
 .done:
+    call xhci_release               ; (if AsmOS had the controller)
     call free_all
     xor eax, eax
     ret
@@ -486,6 +503,18 @@ class_name:                     ; EAX = class -> RSI
 ; RDI = 8-byte setup packet, RSI = data, ECX = length, EDX = direction.
 ; CF=1 on failure.
 control:
+    cmp byte [own_hc], 0            ; our own controller driver
+    je .firmware
+    push rbp
+    mov rbp, [cam_dev]
+    call xcontrol
+    pop rbp
+    pushf
+    mov eax, [last_cc]
+    mov [last_efi], rax
+    popf
+    ret
+.firmware:
     push rbx
     mov [xargs], rsi                ; data
     mov [xargs + 8], rcx            ; length
@@ -956,9 +985,9 @@ stream_test:
     and eax, 0xFF
     cmp eax, EFI_UNSUPPORTED
     jne .reset
-    lea rsi, [s_iso_unsup]
-    call ps
-    jmp .reset
+    mov byte [sel_alt], 0           ; streaming off before handing over
+    call set_alt
+    jmp stage2
 .bulk:
     mov ecx, [max_payload]          ; one payload per bulk transfer
     test ecx, ecx
@@ -1943,6 +1972,407 @@ upscale:
     ret
 
 ; =============================================================================
+;  Stage 2: AsmOS drives the USB controller
+; =============================================================================
+; Take the controller from the firmware -> CF=1 (with a message) if not
+take_controller:
+    call xhci_find
+    jnc .found
+    lea rsi, [s_x_nohc]
+    call pbad
+    stc
+    ret
+.found:
+    lea rsi, [s_x_at]
+    call ps
+    mov eax, [x_pci]
+    call p_bdf
+    call pnl
+    call xhci_take
+    jnc .ok
+    lea rsi, [s_x_fail]
+    call pbad
+    stc
+    ret
+.ok:
+    lea rsi, [s_x_running]
+    call ps
+    mov eax, [x_ports]
+    call pdec
+    lea rsi, [s_x_ports]
+    call ps
+    mov eax, [x_slots]
+    call pdec
+    lea rsi, [s_x_slots]
+    call ps
+    mov eax, [x_csz]
+    call pdec
+    lea rsi, [s_x_ctx]
+    call ps
+    call pnl
+    call xhci_enumerate
+    call xhci_list
+    clc
+    ret
+
+usb_list_mode:
+    lea rsi, [s_x_warn]
+    call ps
+    api GETKEY
+    or al, 0x20
+    cmp al, 'q'
+    je .ret
+    call take_controller
+%ifdef ISO_TEST
+    jc .ret
+    call iso_selftest
+%endif
+.ret:
+    lea rsi, [s_x_remount_soon]
+    jmp ps
+
+%ifdef ISO_TEST
+; Test builds only: stream to the first device with an isochronous
+; endpoint (QEMU's USB sound card) to exercise the isochronous path
+iso_selftest:
+    xor r12d, r12d
+.dev:
+    cmp r12d, [dev_count]
+    jae .none
+    imul eax, r12d, DEV_SIZE
+    lea rbp, [dev_tab]
+    add rbp, rax
+    call get_config
+    jc .next
+    call find_iso_any
+    jnc .found
+.next:
+    inc r12d
+    jmp .dev
+.none:
+    lea rsi, [st_noiso]
+    jmp ps
+.found:
+    mov [cam_dev], rbp
+    lea rsi, [xcfg_buf]
+    lea rdi, [cfg_buf]
+    mov ecx, [xcfg_len]
+    mov [cfg_len], ecx
+    rep movsb
+    mov al, [cfg_buf + 5]
+    call set_config_al
+    call iso_configure
+    lea rsi, [st_cfgep]
+    call ps
+    mov eax, [last_cc]
+    call pdec
+    mov byte [sel_kind], 1
+    call set_alt
+    mov byte [frame_size], 0
+    call iso_start
+    mov r13d, 2000                  ; 2 s of events
+.l:
+    call evt_next
+    jz .idle
+    mov eax, [ev3]
+    shr eax, 10
+    and eax, 63
+    cmp eax, T_EV_XFER
+    jne .l
+    call iso_event
+    jmp .l
+.idle:
+    DELAY_MS 1
+    dec r13d
+    jnz .l
+    mov byte [streaming], 0
+    lea rsi, [st_isoev]
+    call ps
+    mov eax, [iso_events]
+    call pdec
+    lea rsi, [st_esit]
+    call ps
+    mov eax, [iso_esit]
+    call pdec
+    lea rsi, [st_ival]
+    call ps
+    mov eax, [iso_ival]
+    call pdec
+    call pnl
+    lea rsi, [s_st_codes]
+    call ps
+    xor ecx, ecx
+.cc:
+    lea rax, [cc_counts]
+    mov eax, [rax + rcx * 4]
+    test eax, eax
+    jz .ccn
+    push rax
+    mov eax, ecx
+    call pdec
+    mov rdi, '='
+    api PUTC
+    pop rax
+    call pdec
+    mov rdi, ' '
+    api PUTC
+.ccn:
+    inc ecx
+    cmp ecx, 64
+    jb .cc
+    jmp pnl
+
+find_iso_any:                   ; xcfg_buf: an isochronous endpoint -> sel_*
+    lea rsi, [xcfg_buf]
+    mov ecx, [xcfg_len]
+    add rcx, rsi
+.l:
+    lea rax, [rsi + 2]
+    cmp rax, rcx
+    ja .no
+    movzx eax, byte [rsi]
+    cmp eax, 2
+    jb .no
+    cmp byte [rsi + 1], 4
+    jne .ep
+    mov al, [rsi + 2]
+    mov [vs_iface], al
+    mov al, [rsi + 3]
+    mov [sel_alt], al
+    jmp .next
+.ep:
+    cmp byte [rsi + 1], 5
+    jne .next
+    mov al, [rsi + 3]
+    and al, 3
+    cmp al, 1
+    jne .next
+    mov al, [rsi + 2]
+    mov [sel_ep], al
+    clc
+    ret
+.next:
+    movzx eax, byte [rsi]
+    add rsi, rax
+    jmp .l
+.no:
+    stc
+    ret
+%endif
+
+stage2:
+    lea rsi, [s_x_stage2]
+    call ps
+    lea rsi, [s_x_warn]
+    call ps
+    api GETKEY
+    or al, 0x20
+    cmp al, 'q'
+    je .ret
+    call take_controller
+    jc .ret
+    cmp qword [cam_dev], 0
+    jne .cam
+    lea rsi, [s_x_nocam]
+    call pbad
+    ret
+.cam:
+    call parse_config               ; its configuration, read by us
+    mov rbp, [cam_dev]
+    mov al, [cfg_buf + 5]
+    call set_config_al
+    jnc .configured
+    lea rsi, [s_x_setcfg]
+    call pbad
+    ret
+.configured:
+    call pick_frame
+    jnc .frame
+    lea rsi, [s_no_yuy2]
+    call pbad
+    ret
+.frame:
+    call negotiate
+    jc .ret
+    call pick_alt
+    jc .ret
+    cmp byte [sel_kind], 1
+    je .iso
+    lea rsi, [s_x_bulk]
+    call pbad
+    ret
+.iso:
+    call iso_configure
+    jnc .ep_ok
+    lea rsi, [s_x_epfail]
+    call ps
+    mov eax, [last_cc]
+    call pdec
+    call pnl
+    ret
+.ep_ok:
+    call set_alt
+    jc .ret
+    lea rsi, [s_x_stream]
+    call ps
+    movzx eax, byte [sel_alt]
+    call pdec
+    lea rsi, [s_x_ep]
+    call ps
+    movzx eax, byte [sel_ep]
+    mov ecx, 2
+    call phex
+    lea rsi, [s_x_esit]
+    call ps
+    mov eax, [iso_esit]
+    call pdec
+    lea rsi, [s_x_ival]
+    call ps
+    mov eax, [iso_ival]
+    call pdec
+    call pnl
+    lea rsi, [s_press_video]
+    call ps
+    api GETKEY
+    call video_init
+    jc .ret
+    call xhci_video
+    call show_stats
+.ret:
+    ret
+
+; Stream until q, nothing arrives for 10 s, or 5 minutes have passed
+xhci_video:
+    rdtsc                           ; time stamp counter ticks per ms
+    mov r12d, eax
+    mov r13d, edx
+    DELAY_MS 50
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    shl r13, 32
+    or r12, r13
+    sub rax, r12
+    xor edx, edx
+    mov ecx, 50
+    div rcx
+    mov [tsc_ms], rax
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov [t_start], rax
+    mov dword [frame_pos], 0
+    mov byte [last_fid], 0xFF
+    call iso_start
+.loop:
+    mov r12d, 256                   ; events, then a look at the keyboard
+.ev:
+    call evt_next
+    jz .keys
+    mov eax, [ev3]
+    shr eax, 10
+    and eax, 63
+    cmp eax, T_EV_XFER
+    jne .ev_next
+    call iso_event
+.ev_next:
+    dec r12d
+    jnz .ev
+.keys:
+    call poll_keys
+    cmp byte [quit], 0
+    jne .stop
+    rdtsc                           ; seconds since the start
+    shl rdx, 32
+    or rax, rdx
+    sub rax, [t_start]
+    xor edx, edx
+    mov rcx, [tsc_ms]
+    test rcx, rcx
+    jz .loop
+    div rcx
+    cmp rax, 300000                 ; 5 minutes
+    jae .stop
+    cmp rax, 10000                  ; 10 s without a single frame
+    jb .loop
+    cmp dword [frames_done], 0
+    je .stop
+    jmp .loop
+.stop:
+    mov byte [streaming], 0
+    ret
+
+; After the video: what happened (shown on the cleared screen)
+show_stats:
+    mov dword [lines], 0
+    lea rsi, [s_st_frames]
+    call ps
+    mov eax, [frames_done]
+    call pdec
+    lea rsi, [s_st_short]
+    call ps
+    mov eax, [short_frames]
+    call pdec
+    lea rsi, [s_st_events]
+    call ps
+    mov eax, [iso_events]
+    call pdec
+    lea rsi, [s_st_bytes]
+    call ps
+    mov rax, [iso_bytes]
+    call pdec
+    call pnl
+    lea rsi, [s_st_codes]
+    call ps
+    xor ecx, ecx
+.cc:
+    lea rax, [cc_counts]
+    mov eax, [rax + rcx * 4]
+    test eax, eax
+    jz .next
+    push rax
+    mov eax, ecx
+    call pdec
+    mov rdi, '='
+    api PUTC
+    pop rax
+    call pdec
+    mov rdi, ' '
+    api PUTC
+.next:
+    inc ecx
+    cmp ecx, 64
+    jb .cc
+    call pnl
+    lea rsi, [s_st_codes2]
+    call ps
+    lea rsi, [s_x_remount]
+    jmp ps
+
+p_bdf:                          ; EAX = bus/dev/fn << 8 -> "bb:dd.f"
+    push rax
+    shr eax, 16
+    and eax, 0xFF
+    mov ecx, 2
+    call phex
+    mov rdi, ':'
+    api PUTC
+    mov eax, [rsp]
+    shr eax, 11
+    and eax, 31
+    mov ecx, 2
+    call phex
+    mov rdi, '.'
+    api PUTC
+    pop rax
+    shr eax, 8
+    and eax, 7
+    mov ecx, 1
+    jmp phex
+
+%include "cam_xhci.inc"
+
+; =============================================================================
 ;  Output (with a pause at the end of each screen)
 ; =============================================================================
 ps:
@@ -2101,7 +2531,7 @@ arg_is:                         ; ZF=1 if the argument at RSI is the word at RDI
 ;  Data
 ; =============================================================================
 hexd        db '0123456789ABCDEF'
-s_title     db 'USB webcam viewer - stage 1 (v1)', 0
+s_title     db 'USB webcam viewer - stage 2 (v2)', 0
 s_no_gop    db '  No graphics output protocol.', 0
 s_connecting db '  No camera yet; asking the firmware to start every USB device...', 0
 s_usb_list  db '  USB interfaces the firmware offers: ', 0
@@ -2155,6 +2585,59 @@ s_e_timeout db ' (timeout)', 0
 s_page      db '-- more: press a key --', 0
 w_demo      db 'demo', 0
 w_info      db 'info', 0
+w_usb       db 'usb', 0
+s_x_remount_soon db '  (The controller goes back to the firmware now: then "disks" and "mount N".)', 10, 0
+%ifdef ISO_TEST
+st_noiso    db '  no isochronous endpoint found', 10, 0
+st_cfgep    db '  configure endpoint: code ', 0
+st_isoev    db 10, '  isochronous events: ', 0
+st_esit     db ', bytes per interval ', 0
+st_ival     db ', interval code ', 0
+%endif
+s_x_stage2  db 10, '  Stage 2: AsmOS can drive the USB controller itself and stream from the camera.', 10, 0
+s_x_warn    db '  While it does, the USB stick (and any USB keyboard) belong to AsmOS, not the', 10
+            db '  firmware. Afterwards type "disks" and "mount N" to use the stick again.', 10
+            db '  If the keyboard stops answering, the video stops by itself after 5 minutes.', 10
+            db '  Press a key to go on, q to cancel.', 10, 0
+s_x_nohc    db '  No xHCI USB controller found (or no firmware handle for it).', 0
+s_x_at      db '  USB controller (xHCI) at PCI ', 0
+s_x_fail    db '  The controller did not reset or start.', 0
+s_x_running db '  Controller running: ', 0
+s_x_ports   db ' ports, ', 0
+s_x_slots   db ' device slots, ', 0
+s_x_ctx     db '-byte contexts', 0
+s_x_devs    db '  Devices found: ', 0
+s_x_port    db '    port ', 0
+s_x_via     db ' via hub port ', 0
+s_x_cam     db '  <- camera', 0
+s_x_nocam   db '  The camera did not show up on the controller (behind a second hub?).', 0
+s_x_setcfg  db '  The camera did not accept its configuration.', 0
+s_x_bulk    db '  This camera streams with bulk transfers (stage 1 handles those).', 0
+s_x_epfail  db '  The controller refused the streaming endpoint: completion code ', 0
+s_x_stream  db '  Streaming: setting ', 0
+s_x_ep      db ', endpoint 0x', 0
+s_x_esit    db ', ', 0
+s_x_ival    db ' bytes per interval, interval code ', 0
+s_x_remount db '  The USB controller is back with the firmware: type "disks", then "mount N".', 10, 0
+s_st_frames db '  Frames shown ', 0
+s_st_short  db ', incomplete ', 0
+s_st_events db ', packets ', 0
+s_st_bytes  db ', bytes ', 0
+s_st_codes  db '  Packet results (code=count): ', 0
+s_st_codes2 db '  (1 ok, 13 short, 23 missed, 14/15 ring empty/full, 4 transaction error, 3 babble)', 10, 0
+speed_names:                    ; 16 bytes each, by xHCI speed code
+    db ' ?             ', 0
+    db ' full speed    ', 0
+    db ' low speed     ', 0
+    db ' high speed    ', 0
+    db ' super speed   ', 0
+    db ' super speed+  ', 0
+    db ' ?             ', 0
+    db ' ?             ', 0
+pciio_guid:                     ; EFI_PCI_IO_PROTOCOL
+    dd 0x4CF5B200
+    dw 0x68B8, 0x4CA5
+    db 0x9E, 0xEC, 0xB2, 0x3E, 0x3F, 0x50, 0x02, 0x9A
 
 gop_guid:
     dd 0x9042A9DE
@@ -2255,3 +2738,66 @@ alts        times MAX_ALTS * 8 db 0
 fmts        times MAX_FMT * 8 db 0
 frames      times MAX_FRAMES * 16 db 0
 cfg_buf     times CFG_MAX db 0
+xcfg_buf    times CFG_MAX db 0
+align 8
+x_base      dq 0
+x_op        dq 0
+x_rt        dq 0
+x_db        dq 0
+x_handle    dq 0
+x_disc_status dq 0
+x_dcbaa     dq 0
+x_input     dq 0
+x_data      dq 0
+cmd_ring    dq 0
+evt_ring    dq 0
+evt_erst    dq 0
+iso_ring    dq 0
+iso_bufs    dq 0
+iso_bytes   dq 0
+cam_dev     dq 0
+tsc_ms      dq 0
+t_start     dq 0
+loc_seg     dq 0
+loc_bus     dq 0
+loc_dev     dq 0
+loc_fn      dq 0
+cmd_idx     dd 0
+cmd_cyc     dd 1
+evt_idx     dd 0
+evt_cyc     dd 1
+iso_idx     dd 0
+iso_cyc     dd 1
+ev0         dd 0
+ev1         dd 0
+ev2         dd 0
+ev3         dd 0
+x_pci       dd 0
+x_slots     dd 0
+x_ports     dd 0
+x_hcc       dd 0
+x_csz       dd 32
+x_scratch   dd 0
+xcfg_len    dd 0
+last_cc     dd 0
+dev_count   dd 0
+en_route    dd 0
+iso_mps     dd 0
+iso_burst   dd 0
+iso_esit    dd 0
+iso_ival    dd 0
+iso_dci     dd 0
+iso_events  dd 0
+hub_status  dd 0
+own_hc      db 0
+hc_running  db 0
+streaming   db 0
+en_port     db 0
+en_speed    db 0
+en_hubslot  db 0
+en_hubport  db 0
+align 8
+hubd        times 16 db 0
+cc_counts   times 64 dd 0
+port_usb2   times 256 db 0
+dev_tab     times MAX_DEVS * DEV_SIZE db 0

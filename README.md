@@ -263,13 +263,14 @@ licence, Copyright (c) 2008-2011 Atheros Communications Inc.).
 run cam.bin          find the camera, report it, try the transfers, show video if possible
 run cam.bin info     report only
 run cam.bin demo     the video pipeline and filters on an animated test pattern
+run cam.bin usb      take over the USB controller and list its devices
 ```
 
 Keys while video runs: `1` normal, `2` grayscale, `3` negative, `4` wave
 (rows and columns slide along moving sine waves), `5` edges (brightness
 differences drawn as a cyan glow), `m` mirror, `q` quit.
 
-- **Stage 1 (new, awaiting a hardware test):** the camera is reached through
+- **Stage 1 (works on real hardware):** the camera is reached through
   the firmware's USB stack (UEFI USB I/O, the same stack AsmOS uses for the
   boot stick). It lists the USB interfaces (starting every device first if
   the firmware only started the ones it needed to boot), reads the camera's
@@ -283,6 +284,25 @@ differences drawn as a cyan glow), `m` mirror, `q` quit.
   which many UEFI USB stacks do not support; then stage 2 is an AsmOS xHCI
   (USB controller) driver. `nasm -DSELFTEST` checks the descriptor parser,
   stream choice and frame assembly on a stored camera descriptor.
+- **Stage 2 (new, awaiting a hardware test):** AsmOS's own xHCI driver
+  (`cam_xhci.inc`), used when the firmware has no isochronous transfers.
+  The firmware's drivers are detached from the controller (UEFI
+  DisconnectController); the controller is taken from the BIOS (legacy
+  support capability), reset and started with a command ring, a 1024-entry
+  event ring, scratchpad buffers and device contexts. Root ports are reset
+  and enumerated (USB 2 ports by port reset, USB 3 ports by link training),
+  with one level of USB 2 hubs (port power, reset, speed, transaction
+  translator fields). The camera is configured, the stream negotiated with
+  control transfers on endpoint 0 (with stall recovery), the isochronous
+  endpoint added with Configure Endpoint and a 1024-entry ring of
+  isochronous TDs kept full, one page per buffer; each completion event's
+  data goes into the same UVC frame assembly and filters as stage 1. On
+  exit the controller is reset and given back to the firmware; then
+  `disks` and `mount N` make the stick usable again. The video stops by
+  itself after 5 minutes, or after 10 s without a frame, in case the
+  keyboard was a USB one. Tested in QEMU (`qemu-xhci`): takeover,
+  enumeration through a hub, hand-back, and isochronous streaming
+  (`nasm -DISO_TEST`, to QEMU's USB sound card).
 
 ## Legacy BIOS version
 
