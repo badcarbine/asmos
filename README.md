@@ -255,6 +255,35 @@ normally need the hardware can be checked for crashes in QEMU (add
 Register addresses and sequences come from the Linux ath9k driver (ISC
 licence, Copyright (c) 2008-2011 Atheros Communications Inc.).
 
+### Webcam viewer (in progress)
+
+`uefi/programs/cam.asm` is a USB webcam (UVC) viewer with live filters.
+
+```
+run cam.bin          find the camera, report it, try the transfers, show video if possible
+run cam.bin info     report only
+run cam.bin demo     the video pipeline and filters on an animated test pattern
+```
+
+Keys while video runs: `1` normal, `2` grayscale, `3` negative, `4` wave
+(rows and columns slide along moving sine waves), `5` edges (brightness
+differences drawn as a cyan glow), `m` mirror, `q` quit.
+
+- **Stage 1 (new, awaiting a hardware test):** the camera is reached through
+  the firmware's USB stack (UEFI USB I/O, the same stack AsmOS uses for the
+  boot stick). It lists the USB interfaces (starting every device first if
+  the firmware only started the ones it needed to boot), reads the camera's
+  descriptors (UVC version, streaming settings and endpoints, formats and
+  frame sizes), negotiates YUY2 up to 640x480 with UVC probe/commit, selects
+  the streaming setting and tries a real transfer. Bulk cameras, and
+  firmware that supports isochronous transfers, go straight to live video:
+  UVC payloads are assembled into frames (frame-ID toggles, end-of-frame and
+  error flags), converted from YUY2 to RGB, filtered, scaled to fit and
+  drawn with the GOP Blt call. Most laptop cameras stream isochronously,
+  which many UEFI USB stacks do not support; then stage 2 is an AsmOS xHCI
+  (USB controller) driver. `nasm -DSELFTEST` checks the descriptor parser,
+  stream choice and frame assembly on a stored camera descriptor.
+
 ## Legacy BIOS version
 
 ![terminal](screenshots/terminal.png)
