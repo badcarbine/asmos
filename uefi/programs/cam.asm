@@ -9,7 +9,9 @@
 ;      run cam.bin usb      take over the USB controller, list its devices
 ;
 ;  Keys while video runs: 1 normal, 2 grayscale, 3 negative, 4 wave,
-;  5 edges, m mirror, q quit.
+;  5 edges, 6 ripple, 7 kaleidoscope, 8 thermal, 9 night vision,
+;  0 RGB split; n / space next filter (also sepia, posterize, pixelate,
+;  twin), b previous; m mirror, q quit. Extra filters: cam_fx.inc.
 ;
 ;  Stage 1. The camera is reached through the firmware's USB stack (the
 ;  UEFI USB I/O protocol), which AsmOS already relies on for the boot stick.
@@ -62,6 +64,8 @@ FLT_GRAY        equ 1
 FLT_NEGATIVE    equ 2
 FLT_WAVE        equ 3
 FLT_EDGES       equ 4
+FLT_FX          equ 5           ; 5.. = cam_fx.inc effects 1..
+FLT_COUNT       equ 4 + CF_FILTER_COUNT
 
 ; =============================================================================
 start:
@@ -1599,12 +1603,36 @@ poll_keys:
 .1: cmp al, 'm'
     jne .2
     xor byte [mirror], 1
-.2: sub al, '1'
-    cmp al, 4
+.2: cmp al, 'n'
+    je .next
+    cmp al, ' '
+    je .next
+    cmp al, 'b'
+    je .back
+    cmp al, '0'                     ; 0 = the tenth filter
+    jne .3
+    mov al, '9' + 1
+.3: sub al, '1'
+    cmp al, 9
     ja .ret
     mov [filter], al
 .ret:
     ret
+.next:
+    movzx eax, byte [filter]
+    inc eax
+    cmp eax, FLT_COUNT
+    jb .set
+    xor eax, eax
+.set:
+    mov [filter], al
+    ret
+.back:
+    movzx eax, byte [filter]
+    dec eax
+    jns .set
+    mov eax, FLT_COUNT - 1
+    jmp .set
 
 show_frame:
     push rbx
@@ -1629,8 +1657,19 @@ show_frame:
     call f_wave
 .f4:
     cmp eax, FLT_EDGES
-    jne .scaled
+    jne .f5
     call f_edges
+.f5:
+    cmp eax, FLT_FX                 ; the cam_fx.inc effects
+    jb .scaled
+    lea r9d, [rax - FLT_FX + 1]
+    mov rdi, [rgb_buf]
+    mov rsi, [out_buf]
+    mov edx, [vid_w]
+    mov ecx, [vid_h]
+    mov r8d, [tick]
+    call cf_apply
+    mov rsi, [out_buf]
 .scaled:                        ; RSI = picture to show
     cmp dword [scale], 1
     je .blt
@@ -2574,7 +2613,7 @@ s_iso_bytes db '  First bytes received: ', 0
 s_iso_no    db '  The firmware cannot do isochronous transfers for us.', 0
 s_iso_unsup db '  ("unsupported": its USB driver lacks them. Live video will need an', 10
             db '   AsmOS USB controller driver - stage 2. Try "run cam.bin demo" for the filters.)', 10, 0
-s_press_video db '  Press a key for video. Keys: 1 normal 2 gray 3 negative 4 wave 5 edges, m mirror, q quit', 10, 0
+s_press_video db '  Press a key for video. Keys: 1-9, 0 filters, n next, b back, m mirror, q quit', 10, 0
 s_nomem     db '  Not enough memory.', 0
 s_efi_ok    db 'OK', 0
 s_efi_err   db 'error ', 0
@@ -2649,6 +2688,7 @@ usbio_guid:                     ; EFI_USB_IO_PROTOCOL
     db 0x8E, 0x8B, 0xBB, 0xA2, 0x0B, 0x1B, 0x5B, 0x75
 
 %include "cam_sine.inc"
+%include "cam_fx.inc"
 %ifdef SELFTEST
 st_pk1 db 2, 0x80, 1,2,3,4,5,6,7,8,9,10
 st_pk2 db 2, 0x80, 11,12,13,14,15,16

@@ -268,7 +268,12 @@ run cam.bin usb      take over the USB controller and list its devices
 
 Keys while video runs: `1` normal, `2` grayscale, `3` negative, `4` wave
 (rows and columns slide along moving sine waves), `5` edges (brightness
-differences drawn as a cyan glow), `m` mirror, `q` quit.
+differences drawn as a cyan glow), `6` ripple (rings spreading from the
+centre), `7` kaleidoscope, `8` thermal, `9` night vision (green, grain and
+scanlines), `0` RGB split (red and blue drift apart); `n` or space steps to
+the next filter, which also reaches sepia, posterize, pixelate and twin (left
+half mirrored), `b` goes back; `m` mirror, `q` quit. Filters 6 and up live in
+`cam_fx.inc`.
 
 - **Stage 1 (works on real hardware):** the camera is reached through
   the firmware's USB stack (UEFI USB I/O, the same stack AsmOS uses for the
