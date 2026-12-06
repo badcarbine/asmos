@@ -5368,13 +5368,18 @@ exec_init:
 ; =============================================================================
 G_MAX       equ 1024            ; entries shown per folder
 G_ENT       equ 272             ; name[256], attributes @256, size @264
-G_PMAX      equ 32              ; programs in the launcher
-G_PENT      equ 320             ; path[256], size @256, name offset @264
-G_BUF_SIZE  equ G_MAX * G_ENT + G_MAX * 4 + G_PMAX * G_PENT
+G_PMAX      equ 160             ; launcher entries: programs and schemes
+G_PENT      equ 320             ; path[256], size @256, name offset @264, kind @268
+G_PKIND     equ 268
+PK_PROG     equ 0               ; kinds of launcher entry
+PK_SCHEME   equ 1               ; a file with Kaleidoscope schemes in it
+PK_BUILTIN  equ 2               ; the built-in look
+G_BUF_SIZE  equ G_MAX * G_ENT + G_MAX * 4 + 2 * G_PMAX * G_PENT
 G_VIEW_MAX  equ 256 * 1024      ; the viewer shows the first 256 KB
 G_ROW       equ 20              ; file list row height
 G_PROW      equ 36              ; program list row height
 TOPBAR_H    equ 32
+G_GAP       equ 10              ; clear space between windows
 BOTBAR_H    equ 28
 G_MARGIN    equ 16
 CUR_W       equ 11
@@ -5400,6 +5405,11 @@ C_IRON      equ 0x2B2622
 C_PANEL     equ 0x15120F
 C_SEL       equ 0x2E5A22        ; selection, focused panel
 C_SEL_OFF   equ 0x3A322A        ; selection, other panel
+
+KS_LIST_MAX     equ 32          ; pieces per window side in a scheme
+KS_TBAR_MAX     equ 40          ; tallest title bar for older schemes
+KS_NIMGS        equ 10          ; images kept for the current scheme
+KS_DESK_DEFAULT equ 0x6B7BA5    ; desktop when a scheme has no pattern
 
 cmd_gui:
     call gui_init
@@ -5471,6 +5481,8 @@ gui_init:
     mov [g_order], rax
     add rax, G_MAX * 4
     mov [g_progs], rax
+    add rax, G_PMAX * G_PENT
+    mov [g_schs], rax
 .view:
     cmp qword [g_vbuf], 0       ; no viewer buffer is not fatal
     jne .ptr
@@ -5513,41 +5525,77 @@ gui_init:
     clc
     ret
 
+; RSI = x, y, w, h: copy that part of the back buffer to the screen
+end_draw_rect:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    mov eax, [rsi]
+    mov ebx, [rsi + 4]
+    mov ecx, [rsi + 8]
+    mov edx, [rsi + 12]
+    call end_draw
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
 ; Window and list geometry from the screen size
 gui_layout:
     SAVE
-    mov eax, [fb_w]             ; files: left 55 %
-    sub eax, 3 * G_MARGIN
+    call win_insets
+    ; outer rectangles (everything a window draws, shadow included):
+    ; files on the left 55 %, clock above programs on the right,
+    ; G_GAP between windows, G_MARGIN to the screen edges and bars
+    mov r8d, [fb_w]             ; usable width and height
+    sub r8d, 2 * G_MARGIN
+    mov r9d, [fb_h]
+    sub r9d, TOPBAR_H + BOTBAR_H + 2 * G_MARGIN
+    lea eax, [r8d - G_GAP]
     imul eax, 55
     xor edx, edx
     mov ecx, 100
     div ecx
-    mov [g_fw], eax
-    mov dword [g_fx], G_MARGIN
-    mov dword [g_fy], TOPBAR_H + G_MARGIN
-    mov ecx, [fb_h]
-    sub ecx, TOPBAR_H + BOTBAR_H + 2 * G_MARGIN
-    mov [g_fh], ecx
-    lea edx, [eax + 2 * G_MARGIN]   ; right column: clock above programs
-    mov [g_cx], edx
-    mov [g_px], edx
-    mov ebx, [fb_w]
-    sub ebx, edx
-    sub ebx, G_MARGIN
-    mov [g_cw], ebx
-    mov [g_pw], ebx
-    mov dword [g_cy], TOPBAR_H + G_MARGIN
-    lea eax, [ecx - G_MARGIN]
+    lea rdi, [g_fo]             ; files
+    mov dword [rdi], G_MARGIN
+    mov dword [rdi + 4], TOPBAR_H + G_MARGIN
+    mov [rdi + 8], eax
+    mov [rdi + 12], r9d
+    lea r10d, [eax + G_MARGIN + G_GAP]  ; right column x
+    mov r11d, r8d
+    add r11d, G_MARGIN
+    sub r11d, r10d              ; and width
+    lea eax, [r9d - G_GAP]
     imul eax, 45
     xor edx, edx
-    mov ebx, 100
-    div ebx
-    mov [g_ch], eax
-    lea edx, [eax + TOPBAR_H + 2 * G_MARGIN]
-    mov [g_py], edx
-    sub ecx, eax
-    sub ecx, G_MARGIN
-    mov [g_ph], ecx
+    mov ecx, 100
+    div ecx
+    lea rdi, [g_co]             ; clock
+    mov [rdi], r10d
+    mov dword [rdi + 4], TOPBAR_H + G_MARGIN
+    mov [rdi + 8], r11d
+    mov [rdi + 12], eax
+    lea rdi, [g_po]             ; programs
+    mov [rdi], r10d
+    lea edx, [eax + TOPBAR_H + G_MARGIN + G_GAP]
+    mov [rdi + 4], edx
+    mov [rdi + 8], r11d
+    sub r9d, eax
+    sub r9d, G_GAP
+    mov [rdi + 12], r9d
+    ; frame arguments from them: the content area is the outer rectangle
+    ; less the look's borders, and frame() puts it at (x + 6, y + 30)
+    lea rsi, [g_fo]
+    lea rdi, [g_fx]
+    call .frame_args
+    lea rsi, [g_co]
+    lea rdi, [g_cx]
+    call .frame_args
+    lea rsi, [g_po]
+    lea rdi, [g_px]
+    call .frame_args
 
     mov eax, [g_fx]             ; file list
     add eax, 12
@@ -5597,6 +5645,186 @@ gui_layout:
     jg .r
     mov eax, 1
 .r:
+    ret
+; RSI = outer x, y, w, h -> RDI = frame x, y, w, h
+.frame_args:
+    mov eax, [rsi]
+    add eax, [win_il]
+    sub eax, 6
+    mov [rdi], eax
+    mov eax, [rsi + 4]
+    add eax, [win_it]
+    sub eax, 30
+    mov [rdi + 4], eax
+    mov eax, [rsi + 8]          ; content width, at least 64
+    sub eax, [win_il]
+    sub eax, [win_ir]
+    cmp eax, 64
+    jge .fw
+    mov eax, 64
+.fw:
+    add eax, 12
+    mov [rdi + 8], eax
+    mov eax, [rsi + 12]         ; content height, at least 64
+    sub eax, [win_it]
+    sub eax, [win_ib]
+    cmp eax, 64
+    jge .fh
+    mov eax, 64
+.fh:
+    add eax, 38
+    mov [rdi + 12], eax
+    ret
+
+; RAX = image: ks_marg (left, top, right, bottom) = how many columns and
+; rows at each edge are fully transparent. Called for the second picture,
+; it keeps the smaller margins of the two. (First call: set ks_marg_first.)
+ks_clear_margins:
+    test rax, rax
+    jz .ret
+    SAVE
+    mov r8d, [rax]              ; w
+    mov r9d, [rax + 4]          ; h
+    lea r10, [rax + 8]
+    mov r11d, r8d               ; opaque bounds: x0, y0, x1, y1
+    mov r12d, r9d
+    mov r13d, -1
+    mov r14d, -1
+    xor ebx, ebx                ; y
+.y:
+    cmp ebx, r9d
+    jae .done
+    xor ecx, ecx                ; x
+.x:
+    cmp ecx, r8d
+    jae .ny
+    test dword [r10], 0xFF000000
+    jz .nx
+    cmp ecx, r11d
+    jge .a
+    mov r11d, ecx
+.a:
+    cmp ebx, r12d
+    jge .b
+    mov r12d, ebx
+.b:
+    cmp ecx, r13d
+    jle .c
+    mov r13d, ecx
+.c:
+    mov r14d, ebx
+.nx:
+    add r10, 4
+    inc ecx
+    jmp .x
+.ny:
+    inc ebx
+    jmp .y
+.done:
+    test r13d, r13d
+    js .out                     ; nothing opaque: no margins
+    mov eax, r11d               ; margins of this picture
+    mov ebx, r12d
+    mov ecx, r8d
+    sub ecx, r13d
+    dec ecx
+    mov edx, r9d
+    sub edx, r14d
+    dec edx
+    cmp byte [ks_marg_first], 0
+    jne .set
+    cmp eax, [ks_marg]
+    jae .k1
+    mov [ks_marg], eax
+.k1:
+    cmp ebx, [ks_marg + 4]
+    jae .k2
+    mov [ks_marg + 4], ebx
+.k2:
+    cmp ecx, [ks_marg + 8]
+    jae .k3
+    mov [ks_marg + 8], ecx
+.k3:
+    cmp edx, [ks_marg + 12]
+    jae .out
+    mov [ks_marg + 12], edx
+    jmp .out
+.set:
+    mov [ks_marg], eax
+    mov [ks_marg + 4], ebx
+    mov [ks_marg + 8], ecx
+    mov [ks_marg + 12], edx
+    mov byte [ks_marg_first], 0
+.out:
+    RESTORE
+.ret:
+    ret
+
+; How far each window reaches past its content area, on each side, in the
+; look in use: win_il, win_it, win_ir, win_ib
+win_insets:
+    push rax
+    push rcx
+    cmp byte [ks_on], 0
+    jne .scheme
+    mov dword [win_il], 6       ; built-in: frame() plus its 6-pixel shadow
+    mov dword [win_it], 30
+    mov dword [win_ir], 6 + 6
+    mov dword [win_ib], 8 + 6
+    jmp .r
+.scheme:
+    cmp dword [ks_kind], 1
+    jne .old
+    mov rcx, [ks_win_a]         ; Kaleidoscope 2: the window picture around
+    mov eax, [ks_ct_l]          ; its content rectangle...
+    mov [win_il], eax
+    mov eax, [ks_ct_t]
+    mov [win_it], eax
+    mov eax, [rcx]
+    sub eax, [ks_ct_r]
+    mov [win_ir], eax
+    mov eax, [rcx + 4]
+    sub eax, [ks_ct_b]
+    mov [win_ib], eax
+    push rdx                    ; ...less margins that are see-through in
+    push rsi                    ; both the active and the inactive picture
+    push rdi
+    mov dword [ks_marg], 0
+    mov dword [ks_marg + 4], 0
+    mov dword [ks_marg + 8], 0
+    mov dword [ks_marg + 12], 0
+    mov byte [ks_marg_first], 1
+    mov rax, [ks_win_a]
+    call ks_clear_margins
+    mov rax, [ks_win_i]
+    call ks_clear_margins
+    lea rsi, [ks_marg]
+    lea rdi, [win_il]
+    mov ecx, 4
+.m:
+    mov eax, [rdi]
+    sub eax, [rsi]
+    jns .m_ok
+    xor eax, eax
+.m_ok:
+    mov [rdi], eax
+    add rsi, 4
+    add rdi, 4
+    loop .m
+    pop rdi
+    pop rsi
+    pop rdx
+    jmp .r
+.old:
+    call ks_old_tbar            ; older schemes: outline + title bar
+    add eax, 2
+    mov [win_it], eax
+    mov dword [win_il], 2
+    mov dword [win_ir], 2
+    mov dword [win_ib], 2
+.r:
+    pop rcx
+    pop rax
     ret
 
 ; ---- drawing helpers ---------------------------------------------------------
@@ -5901,8 +6129,10 @@ text_n:
     RESTORE
     ret
 
-; Same with a dark drop shadow
+; Same with a dark drop shadow (none on a scheme's panels)
 text_sh:
+    cmp byte [ks_on], 0
+    jne text_n
     SAVE
     mov edi, esi
     inc eax
@@ -5934,8 +6164,9 @@ text_big:
     mov r8d, eax
     mov r9d, ebx
     mov r10d, ecx
+    mov r15, rdx                ; (RDX is fill_rect's height below)
 .ch:
-    movzx eax, byte [rdx]
+    movzx eax, byte [r15]
     test eax, eax
     jz .done
     sub eax, 32
@@ -5977,7 +6208,7 @@ text_big:
     mov eax, r10d
     shl eax, 3
     add r8d, eax
-    inc rdx
+    inc r15
     jmp .ch
 .done:
     RESTORE
@@ -6060,7 +6291,7 @@ icon:
     lea ebx, [r9d + 4]
     mov ecx, 2
     mov edx, 10
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     call fill_rect
     lea eax, [r8d + 6]
     lea ebx, [r9d + 5]
@@ -6081,6 +6312,8 @@ icon:
 
 ; EAX x, EBX y, ECX w, EDX h, RSI title, EDI 1 = focused
 frame:
+    cmp byte [ks_on], 0
+    jne ks_frame
     SAVE
     mov r8d, eax
     mov r9d, ebx
@@ -6132,7 +6365,7 @@ frame:
     lea eax, [r8d + 24]         ; title
     lea ebx, [r9d + 8]
     mov rdx, r12
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     test r13d, r13d
     jnz .tc
     mov esi, 0xC8BCA8
@@ -6145,7 +6378,7 @@ frame:
     lea ebx, [r9d + 30]
     lea ecx, [r10d - 12]
     lea edx, [r11d - 38]
-    mov esi, C_PANEL
+    mov esi, [tc_panel]
     call fill_rect
     mov esi, 0x050403
     mov edi, 0x4A423A
@@ -6161,6 +6394,8 @@ frame:
 ; Riveted steel plates with noise and a little rust, straight into the
 ; back buffer
 draw_plates:
+    cmp byte [ks_on], 0
+    jne ks_draw_desktop
     SAVE
     xor ebx, ebx                ; y
     xor r10d, r10d              ; y inside the plate
@@ -6330,6 +6565,8 @@ flange:
     ret
 
 draw_topbar:
+    cmp byte [ks_on], 0
+    jne ks_topbar
     SAVE
     mov ecx, 0xC87A40           ; copper pipe
     xor ebx, ebx
@@ -6361,6 +6598,8 @@ draw_topbar:
     ret
 
 draw_bottombar:
+    cmp byte [ks_on], 0
+    jne ks_botbar
     SAVE
     mov ecx, 0xA8A49C           ; steel pipe
     mov ebx, [fb_h]
@@ -6551,6 +6790,11 @@ gui_fmt_time:
 
 gui_draw_clock:
     SAVE
+    cmp byte [ks_on], 0
+    je .pipe_top
+    call ks_clockbar
+    jmp .gauge
+.pipe_top:
     call begin_draw             ; ---- top bar: date and a lit display
     mov eax, [fb_w]
     sub eax, 8 * 8 + 24
@@ -6586,7 +6830,7 @@ gui_draw_clock:
     sub ecx, eax
     mov edx, TOPBAR_H
     call end_draw
-
+.gauge:
     call begin_draw             ; ---- the gauge
     mov eax, [g_cx]
     add eax, 8
@@ -6596,7 +6840,7 @@ gui_draw_clock:
     sub ecx, 16
     mov edx, [g_ch]
     sub edx, 42
-    mov esi, C_PANEL
+    mov esi, [tc_panel]
     call fill_rect
     mov r12d, [g_cw]            ; content size
     sub r12d, 12
@@ -6820,7 +7064,7 @@ gui_draw_clock:
     mov eax, r8d
     sub eax, 64
     lea rdx, [g_tstr]
-    mov esi, 0x0E2A0C
+    mov esi, [tc_bigshadow]
     mov ecx, 2
     push rax
     push rbx
@@ -6829,7 +7073,7 @@ gui_draw_clock:
     call text_big
     pop rbx
     pop rax
-    mov esi, C_GREEN
+    mov esi, [tc_bigtime]
     call text_big
     add ebx, 36
     lea rdx, [g_dstr]
@@ -6837,7 +7081,7 @@ gui_draw_clock:
     shl ecx, 2
     mov eax, r8d
     sub eax, ecx
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     mov ecx, 20
     call text_sh
 
@@ -7281,13 +7525,8 @@ gui_draw_files:
 .list:
     call gui_draw_filelist
 .flush:
-    mov eax, [g_fx]
-    mov ebx, [g_fy]
-    mov ecx, [g_fw]
-    add ecx, 6
-    mov edx, [g_fh]
-    add edx, 6
-    call end_draw
+    lea rsi, [g_fo]
+    call end_draw_rect
     RESTORE
     ret
 
@@ -7303,12 +7542,12 @@ gui_draw_filelist:
     cmp byte [mounted], 0
     jne .mounted
     lea rdx, [s_g_nomount]
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     mov ecx, r12d
     call text_sh
     add ebx, 30
     lea rdx, [s_g_nomount2]
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     call text_sh
     jmp .done
 .mounted:
@@ -7320,7 +7559,7 @@ gui_draw_filelist:
     call g_strlen
     mov r13d, ecx
     mov ecx, r12d
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     call text_sh
     lea eax, [eax + r13d * 8]
     lea rdx, [s_g_colon]
@@ -7334,7 +7573,7 @@ gui_draw_filelist:
     lea rdx, [s_slash]
 .path:
     mov ecx, r12d
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     call text_sh
     mov eax, [g_fx]             ; separator
     add eax, 10
@@ -7343,7 +7582,7 @@ gui_draw_filelist:
     mov ecx, [g_fw]
     sub ecx, 20
     mov edx, 1
-    mov esi, 0x4A423A
+    mov esi, [tc_sep]
     call fill_rect
 
     call gui_ftotal
@@ -7355,7 +7594,7 @@ gui_draw_filelist:
     mov ebx, [g_fly]
     add ebx, 2
     lea rdx, [s_g_empty]
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     mov ecx, 40
     call text_sh
     jmp .done
@@ -7380,16 +7619,16 @@ gui_draw_filelist:
     mov ecx, [g_flw]
     add ecx, 4
     mov edx, G_ROW
-    mov esi, C_SEL_OFF
+    mov esi, [tc_sel_off]
     cmp byte [g_focus], 0
     jne .sc
-    mov esi, C_SEL
+    mov esi, [tc_sel]
 .sc:
     call fill_rect
     cmp byte [g_focus], 0
     jne .nosel
     mov ecx, 3
-    mov esi, C_GREEN
+    mov esi, [tc_mark]
     call fill_rect
 .nosel:
     mov eax, r13d
@@ -7403,23 +7642,23 @@ gui_draw_filelist:
     mov eax, [g_flx]
     add eax, 28
     lea rdx, [s_g_up]
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     cmp r11d, 3
     je .name
     mov rdx, r10
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     test r11d, r11d
     jz .name
-    mov esi, C_PROG
+    mov esi, [tc_prog]
     cmp r11d, 2
     je .name
-    mov esi, C_TEXT
+    mov esi, [tc_text]
 .name:
     cmp r13d, [g_sel]
     jne .nc
     cmp byte [g_focus], 0
     jne .nc
-    mov esi, 0xFFFFFF
+    mov esi, [tc_seltext]
 .nc:
     mov ecx, [g_flw]
     sub ecx, 28 + 11 * 8
@@ -7429,7 +7668,7 @@ gui_draw_filelist:
     je .next
     lea rdi, [g_numstr]
     lea rdx, [s_g_dir]
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     test r11d, r11d
     jz .right
     mov rax, [r10 + 264]
@@ -7475,7 +7714,7 @@ scrollbar:
     mov r13d, edi
     mov edx, ecx
     mov ecx, 8
-    mov esi, 0x0A0806
+    mov esi, [tc_track]
     call fill_rect
     mov eax, r10d               ; thumb length
     imul eax, r13d
@@ -7501,10 +7740,10 @@ scrollbar:
     lea eax, [r8d + 1]
     mov ecx, 6
     mov edx, r13d
-    mov esi, 0xB8893A
+    mov esi, [tc_thumb]
     call fill_rect
     mov ecx, 2
-    mov esi, 0xF2CC7A
+    mov esi, [tc_thumbhi]
     call fill_rect
 .done:
     RESTORE
@@ -7547,7 +7786,7 @@ gui_draw_view:
     mov ebx, [g_fy]
     add ebx, 36
     lea rdx, [g_vname]
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     mov ecx, 40
     call text_sh
     call g_strlen
@@ -7561,7 +7800,7 @@ gui_draw_view:
     call fmt_size
     lea rdx, [g_numstr]
     mov eax, r12d
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     mov ecx, 12
     call text_sh
     mov eax, [g_fx]
@@ -7571,7 +7810,7 @@ gui_draw_view:
     mov ecx, [g_fw]
     sub ecx, 20
     mov edx, 1
-    mov esi, 0x4A423A
+    mov esi, [tc_sep]
     call fill_rect
 
     mov r12, [g_vbuf]
@@ -7611,7 +7850,7 @@ gui_draw_view:
     shl ebx, 4
     add ebx, [g_fy]
     add ebx, 62
-    mov esi, C_TEXT
+    mov esi, [tc_text]
     mov ebp, -1
     call draw_char
     inc r15d
@@ -7814,6 +8053,7 @@ gui_scan_programs:
 .validate:
     xor r13d, r13d              ; read index
     xor r14d, r14d              ; write index
+    mov dword [g_nsch], 0
 .v:
     cmp r13d, [g_pcount]
     jae .vdone
@@ -7829,12 +8069,14 @@ gui_scan_programs:
     call stream_start
     call stream_next
     jc .drop
+    cmp byte [r15 + G_PKIND], PK_PROG
+    jne .scheme
     cmp rcx, 8
-    jb .drop
+    jb .scheme
     mov rax, [clus_buf]
     mov rdx, 'ASMOSPRG'
     cmp [rax], rdx
-    jne .drop
+    jne .scheme
     cmp r13d, r14d
     je .keep
     imul rdi, r14, G_PENT
@@ -7847,7 +8089,52 @@ gui_scan_programs:
 .drop:
     inc r13d
     jmp .v
+.scheme:                        ; something a scheme may be in?
+    mov rsi, [clus_buf]
+    call ks_sniff
+    jc .drop
+    mov byte [r15 + G_PKIND], PK_SCHEME
+    mov eax, [g_nsch]
+    imul rdi, rax, G_PENT
+    add rdi, [g_schs]
+    mov rsi, r15
+    mov ecx, G_PENT
+    rep movsb
+    inc dword [g_nsch]
+    jmp .drop
 .vdone:
+    mov ecx, [g_nsch]           ; schemes found: offer the built-in look too
+    test ecx, ecx
+    jnz .builtin
+    cmp byte [ks_on], 0
+    je .count
+.builtin:
+    cmp r14d, G_PMAX
+    jae .count
+    imul rdi, r14, G_PENT
+    add rdi, [g_progs]
+    lea rsi, [s_ks_builtin_name]
+    mov ecx, 32
+    rep movsb
+    imul rdi, r14, G_PENT
+    add rdi, [g_progs]
+    mov qword [rdi + 256], 0
+    mov dword [rdi + 264], 0
+    mov byte [rdi + G_PKIND], PK_BUILTIN
+    inc r14d
+    mov ecx, G_PMAX             ; then the scheme files
+    sub ecx, r14d
+    cmp ecx, [g_nsch]
+    jbe .copy
+    mov ecx, [g_nsch]
+.copy:
+    imul rdi, r14, G_PENT
+    add rdi, [g_progs]
+    add r14d, ecx
+    imul ecx, ecx, G_PENT
+    mov rsi, [g_schs]
+    rep movsb
+.count:
     mov [g_pcount], r14d
 .done:
     RESTORE
@@ -7858,8 +8145,20 @@ gui_cb_prog:
     test dword [ent_attr], 0x10
     jnz .ret
     lea rsi, [ent_name]
+    mov r9d, PK_PROG            ; .bin: a program, or a scheme in MacBinary
+    xor r10d, r10d
     call is_bin
-    jnz .ret
+    je .take
+    mov r9d, PK_SCHEME
+    cmp word [rsi], '._'        ; AppleDouble: resource fork of NAME
+    jne .ext
+    mov r10d, 2
+    cmp byte [rsi + 2], 0
+    jne .take
+.ext:
+    call ks_scheme_ext
+    jne .ret
+.take:
     mov eax, [g_pcount]
     cmp eax, G_PMAX
     jae .stop
@@ -7879,7 +8178,9 @@ gui_cb_prog:
 .fe:
     mov byte [r8 + rcx], '/'
     inc ecx
-    mov [r8 + 264], ecx         ; where the name starts
+    lea eax, [ecx + r10d]
+    mov [r8 + 264], eax         ; where the name starts
+    mov [r8 + G_PKIND], r9b
     lea rsi, [ent_name]
 .n:
     mov al, [rsi]
@@ -7953,11 +8254,11 @@ gui_draw_progs:
     mov ecx, [g_plw]
     shr ecx, 3
     lea rdx, [s_g_noprogs]
-    mov esi, C_BRASS
+    mov esi, [tc_brass]
     call text_sh
     add ebx, 20
     lea rdx, [s_g_noprogs2]
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     call text_sh
     jmp .flush
 .rows:
@@ -7981,16 +8282,16 @@ gui_draw_progs:
     mov ecx, [g_plw]
     add ecx, 4
     mov edx, G_PROW - 2
-    mov esi, C_SEL_OFF
+    mov esi, [tc_sel_off]
     cmp byte [g_focus], 1
     jne .sc
-    mov esi, C_SEL
+    mov esi, [tc_sel]
 .sc:
     call fill_rect
     cmp byte [g_focus], 1
     jne .nosel
     mov ecx, 3
-    mov esi, C_GREEN
+    mov esi, [tc_mark]
     call fill_rect
 .nosel:
     imul r10, r13, G_PENT
@@ -7999,32 +8300,46 @@ gui_draw_progs:
     add eax, 6
     lea ebx, [r12d + 9]
     mov ecx, 2
+    cmp byte [r10 + G_PKIND], PK_PROG
+    je .icon
+    call ks_icon
+    jmp .icon_done
+.icon:
     call icon
+.icon_done:
     mov eax, [r10 + 264]
     lea r11, [r10 + rax]        ; file name
     mov eax, [g_plx]
     add eax, 28
     lea ebx, [r12d + 1]
     mov rdx, r11
-    mov esi, C_PROG
+    mov esi, [tc_prog]
     cmp r13d, [g_psel]
     jne .nc
     cmp byte [g_focus], 1
     jne .nc
-    mov esi, 0xFFFFFF
+    mov esi, [tc_seltext]
 .nc:
     mov ecx, [g_plw]
     sub ecx, 28 + 10 * 8
     shr ecx, 3
     call text_sh
     mov rsi, r11
+    cmp byte [r10 + G_PKIND], PK_PROG
+    je .pdesc
+    call ks_entry_desc
+    jmp .desc
+.pdesc:
     call prog_desc
+.desc:
     add ebx, 17
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     mov ecx, [g_plw]
     sub ecx, 32
     shr ecx, 3
     call text_sh
+    cmp byte [r10 + G_PKIND], PK_BUILTIN
+    je .row_next
     lea rdi, [g_numstr]
     mov rax, [r10 + 256]
     call fmt_size
@@ -8036,9 +8351,10 @@ gui_draw_progs:
     shl ecx, 3
     sub eax, ecx
     lea ebx, [r12d + 1]
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     mov ecx, 12
     call text_sh
+.row_next:
     inc r15d
     jmp .row
 .scroll:
@@ -8053,13 +8369,8 @@ gui_draw_progs:
     mov edi, [g_plrows]
     call scrollbar
 .flush:
-    mov eax, [g_px]
-    mov ebx, [g_py]
-    mov ecx, [g_pw]
-    add ecx, 6
-    mov edx, [g_ph]
-    add edx, 6
-    call end_draw
+    lea rsi, [g_po]
+    call end_draw_rect
     RESTORE
     ret
 
@@ -8131,6 +8442,8 @@ gui_run_prog:
     mov eax, [g_psel]
     imul r12, rax, G_PENT
     add r12, [g_progs]
+    cmp byte [r12 + G_PKIND], PK_PROG
+    jne ks_gui_entry
     lea rsi, [cwd_path]
     lea rdi, [g_saved_cwd]
     mov ecx, PATH_MAX
@@ -8222,12 +8535,12 @@ gui_ask_args:
     lea eax, [r8d + 18]
     lea ebx, [r9d + 40]
     lea rdx, [s_g_prog]
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     mov ecx, 9
     call text_sh
     add eax, 9 * 8
     mov rdx, r12
-    mov esi, C_PROG
+    mov esi, [tc_prog]
     mov ecx, 50
     call text_sh
     lea eax, [r8d + 16]         ; input field
@@ -8258,7 +8571,7 @@ gui_ask_args:
     lea eax, [r8d + 18]
     lea ebx, [r9d + 104]
     lea rdx, [s_g_args_hint]
-    mov esi, C_DIM
+    mov esi, [tc_dim]
     mov ecx, 60
     call text_sh
     mov eax, r8d
@@ -8474,6 +8787,8 @@ gui_progs_key:
     mov eax, [g_psel]
     imul rdx, rax, G_PENT
     add rdx, [g_progs]
+    cmp byte [rdx + G_PKIND], PK_PROG
+    jne gui_run_prog
     mov eax, [rdx + 264]
     add rdx, rax
     call gui_ask_args
@@ -8495,6 +8810,8 @@ gui_open_sel:
     jz .dir
     cmp ecx, 2
     je .prog
+    call ks_scheme_ext          ; (RSI = the entry's name)
+    je ks_gui_entry.file
     jmp gui_view_open
 .dir:
     lea rdi, [cwd_path]
@@ -8815,6 +9132,5029 @@ cursor_erase:
     ret
 
     align 0x1000, db 0
+; =============================================================================
+;  Kaleidoscope schemes, part 1: memory, big-endian helpers, decompressors
+;
+;  Kaleidoscope (Mac OS 7-9) schemes are classic Mac resource forks. They
+;  were shared as StuffIt archives (.sit), often BinHex-encoded (.hqx) or in
+;  MacBinary (.bin). AsmOS unpacks them itself:
+;    * StuffIt 1.5-4 ("SIT!") and StuffIt 5 archives
+;    * method 13 (LZ77 + Huffman, used by StuffIt 1.5-4) and method 15
+;      ("Arsenic": arithmetic coding, Burrows-Wheeler, move-to-front)
+;    * BinHex 4.0, MacBinary, AppleSingle/AppleDouble, plain resource forks
+; =============================================================================
+
+KS_WS_SIZE   equ 128 * 1024         ; decoder workspace (allocated once)
+KS_POOL_SIZE equ 6 * 1024 * 1024    ; decoded images of the current scheme
+KS_MAX_FILE  equ 32 * 1024 * 1024   ; biggest scheme file we read
+
+; workspace layout
+WS_MODELS    equ 0                  ; 9 arithmetic models, AR_MSTRIDE each
+AR_MSTRIDE   equ 1056               ; first, nsym, inc, limit, total, pad, freq[256]
+WS_MTF       equ 9 * AR_MSTRIDE     ; 256 bytes
+WS_CNT       equ WS_MTF + 256       ; 256 dwords
+WS_CUM       equ WS_CNT + 1024      ; 256 dwords
+WS_LEN       equ WS_CUM + 1024      ; 512 bytes of code lengths
+WS_CODES     equ WS_LEN + 512       ; 3 canonical codes, LZ_CSTRIDE each
+LZ_CSTRIDE   equ 132 + 2 * 324      ; count[33] dwords, symbols[324] words
+WS_PAL       equ WS_CODES + 3 * LZ_CSTRIDE   ; 256 dwords
+WS_SEGS      equ WS_PAL + 1024      ; 64 segments x 16 bytes
+WS_ROWMAP    equ WS_SEGS + 1024     ; MAX_H + 64 dwords
+WS_COLT      equ WS_ROWMAP + 4 * (MAX_H + 64)
+WS_COLM      equ WS_COLT + 4 * (MAX_W + 64)
+WS_COLB      equ WS_COLM + 4 * (MAX_W + 64)
+WS_END       equ WS_COLB + 4 * (MAX_W + 64)
+%if WS_END > KS_WS_SIZE
+%error "Kaleidoscope workspace too small"
+%endif
+
+; Big-endian loads: %1 = 32-bit register, %2 = memory operand
+%macro BE32 2
+    mov %1, %2
+    bswap %1
+%endmacro
+%macro BE16 2
+    movzx %1, word %2
+    bswap %1
+    shr %1, 16
+%endmacro
+%macro BE16S 2
+    movzx %1, word %2
+    bswap %1
+    sar %1, 16
+%endmacro
+
+; RCX = bytes -> RAX = zeroed pages, or 0
+ks_alloc:
+    push rcx
+    push rdx
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov r8, rcx
+    add r8, 4095
+    shr r8, 12
+    push r8
+    xor ecx, ecx                ; AllocateAnyPages
+    mov edx, 2                  ; EfiLoaderData
+    lea r9, [tmp_ptr]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    pop rcx
+    test rax, rax
+    jnz .fail
+    mov rdi, [tmp_ptr]
+    push rdi
+    shl rcx, 9                  ; pages * 4096 / 8
+    xor eax, eax
+    rep stosq
+    pop rax
+    jmp .ret
+.fail:
+    xor eax, eax
+.ret:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rdx
+    pop rcx
+    ret
+
+; RAX = pages from ks_alloc (or 0), RCX = the same byte count
+ks_free:
+    test rax, rax
+    jz .ret
+    SAVE
+    mov rdx, rcx
+    add rdx, 4095
+    shr rdx, 12
+    mov rcx, rax
+    mov rax, [bs]
+    EFI [rax + BS_FREE_PAGES]
+    RESTORE
+.ret:
+    ret
+
+; -> CF=1 if the workspace could not be allocated
+ks_need_ws:
+    cmp qword [ks_ws], 0
+    jne .ok
+    push rax
+    push rcx
+    mov ecx, KS_WS_SIZE
+    call ks_alloc
+    mov [ks_ws], rax
+    test rax, rax
+    pop rcx
+    pop rax
+    jnz .ok
+    stc
+    ret
+.ok:
+    clc
+    ret
+
+; ---- method 15: Arsenic -----------------------------------------------------
+
+AR_BITS equ 26
+AR_ONE  equ 1 << (AR_BITS - 1)
+AR_HALF equ 1 << (AR_BITS - 2)
+
+; -> EAX = next input bit, most significant first (0 past the end)
+ar_getbit:
+    push rcx
+    push rdx
+    mov rdx, [ar_pos]
+    mov rcx, rdx
+    shr rdx, 3
+    xor eax, eax
+    cmp rdx, [ar_len]
+    jae .end
+    add rdx, [ar_in]
+    movzx eax, byte [rdx]
+    and ecx, 7
+    xor ecx, 7
+    shr eax, cl
+    and eax, 1
+.end:
+    inc qword [ar_pos]
+    pop rdx
+    pop rcx
+    ret
+
+; RDI = model, EAX = first symbol, EBX = last, ECX = increment, EDX = limit
+ar_model_init:
+    mov [rdi], eax
+    sub ebx, eax
+    inc ebx
+    mov [rdi + 4], ebx
+    mov [rdi + 8], ecx
+    mov [rdi + 12], edx
+; RDI = model: every frequency back to the increment
+ar_model_reset:
+    push rax
+    push rcx
+    mov eax, [rdi + 8]
+    mov ecx, [rdi + 4]
+    imul eax, ecx
+    mov [rdi + 16], eax
+    mov eax, [rdi + 8]
+.l:
+    mov [rdi + 32 + rcx * 4 - 4], eax
+    loop .l
+    pop rcx
+    pop rax
+    ret
+
+; RDI = model -> EAX = decoded symbol
+ar_sym:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push r8
+    push r9
+    mov eax, [ar_range]
+    xor edx, edx
+    div dword [rdi + 16]
+    mov r8d, eax                ; range / total
+    mov eax, [ar_code]
+    xor edx, edx
+    div r8d
+    mov r9d, eax                ; target frequency
+    xor ecx, ecx                ; symbol index
+    xor ebx, ebx                ; cumulative frequency
+    mov esi, [rdi + 4]
+    dec esi
+.find:
+    cmp ecx, esi
+    jae .found
+    mov edx, ebx
+    add edx, [rdi + 32 + rcx * 4]
+    cmp edx, r9d
+    ja .found
+    mov ebx, edx
+    inc ecx
+    jmp .find
+.found:
+    mov eax, r8d
+    imul eax, ebx
+    sub [ar_code], eax
+    cmp ecx, esi
+    jne .mid
+    sub [ar_range], eax
+    jmp .norm
+.mid:
+    mov eax, [rdi + 32 + rcx * 4]
+    imul eax, r8d
+    mov [ar_range], eax
+.norm:
+    cmp dword [ar_range], AR_HALF
+    ja .update
+    shl dword [ar_range], 1
+    call ar_getbit
+    mov edx, [ar_code]
+    add edx, edx
+    or edx, eax
+    mov [ar_code], edx
+    jmp .norm
+.update:
+    mov eax, [rdi + 8]
+    add [rdi + 32 + rcx * 4], eax
+    add [rdi + 16], eax
+    mov eax, [rdi + 16]
+    cmp eax, [rdi + 12]
+    jbe .ret
+    xor ebx, ebx                ; halve every frequency
+    xor edx, edx
+.half:
+    cmp edx, [rdi + 4]
+    jae .halved
+    mov eax, [rdi + 32 + rdx * 4]
+    inc eax
+    shr eax, 1
+    mov [rdi + 32 + rdx * 4], eax
+    add ebx, eax
+    inc edx
+    jmp .half
+.halved:
+    mov [rdi + 16], ebx
+.ret:
+    mov eax, ecx
+    add eax, [rdi]
+    pop r9
+    pop r8
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; RDI = model, ECX = bits -> EAX = that many symbols as a number, low bit first
+ar_bitstr:
+    push rbx
+    push rcx
+    push rdx
+    xor ebx, ebx
+    xor edx, edx
+.l:
+    cmp edx, ecx
+    jae .d
+    call ar_sym
+    test eax, eax
+    jz .z
+    bts ebx, edx
+.z:
+    inc edx
+    jmp .l
+.d:
+    mov eax, ebx
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; RSI = compressed data, RCX = its length, RDI = output, RDX = output length.
+; CF=1 if the data is damaged or ends early.
+ar_decompress:
+    SAVE
+    call ks_need_ws
+    jc .fail_nows
+    mov [ar_in], rsi
+    mov [ar_len], rcx
+    mov qword [ar_pos], 0
+    mov [ar_out], rdi
+    mov [ar_outlen], rdx
+    mov qword [ar_done], 0
+    mov qword [ar_block], 0
+    mov r15, [ks_ws]
+    lea rdi, [r15 + WS_MODELS]              ; the initial model
+    xor eax, eax
+    mov ebx, 1
+    mov ecx, 1
+    mov edx, 256
+    call ar_model_init
+    add rdi, AR_MSTRIDE                     ; the selector model
+    xor eax, eax
+    mov ebx, 10
+    mov ecx, 8
+    mov edx, 1024
+    call ar_model_init
+    lea rsi, [ar_mtf_models]                ; seven move-to-front models
+.mi:
+    add rdi, AR_MSTRIDE
+    movzx eax, byte [rsi]
+    movzx ebx, byte [rsi + 1]
+    cmp ebx, 0
+    jne .mi1
+    mov ebx, 255
+.mi1:
+    movzx ecx, byte [rsi + 2]
+    mov edx, 1024
+    call ar_model_init
+    add rsi, 3
+    lea rax, [r15 + WS_MODELS + 8 * AR_MSTRIDE]
+    cmp rdi, rax
+    jb .mi
+    mov dword [ar_range], AR_ONE
+    xor ebx, ebx                ; the code register: 26 bits
+    mov ecx, AR_BITS
+.cb:
+    call ar_getbit
+    add ebx, ebx
+    or ebx, eax
+    loop .cb
+    mov [ar_code], ebx
+    lea rdi, [r15 + WS_MODELS]
+    mov ecx, 8
+    call ar_bitstr
+    cmp eax, 'A'
+    jne .fail
+    call ar_bitstr
+    cmp eax, 's'
+    jne .fail
+    mov ecx, 4
+    call ar_bitstr
+    add eax, 9
+    mov [ar_bbits], eax
+    mov ecx, eax
+    mov eax, 1
+    shl eax, cl
+    mov [ar_bsize], rax
+    lea rcx, [rax * 4 + rax]    ; the block and its transform (4 bytes each)
+    mov [ar_balloc], rcx
+    call ks_alloc
+    test rax, rax
+    jz .fail
+    mov [ar_block], rax
+    add rax, [ar_bsize]
+    mov [ar_trans], rax
+
+.next_block:
+    lea rdi, [r15 + WS_MODELS + AR_MSTRIDE]   ; fresh selector and MTF models
+    mov ecx, 8
+.rs:
+    call ar_model_reset
+    add rdi, AR_MSTRIDE
+    loop .rs
+    lea rdi, [r15 + WS_MODELS]
+    call ar_sym                 ; end of the stream?
+    test eax, eax
+    jnz .finished
+    call ar_sym
+    mov [ar_rand], al
+    mov ecx, [ar_bbits]
+    call ar_bitstr
+    mov r14d, eax               ; transform index
+    xor eax, eax                ; move-to-front table 0..255
+.mt:
+    mov [r15 + WS_MTF + rax], al
+    inc eax
+    cmp eax, 256
+    jb .mt
+    xor r12d, r12d              ; bytes in the block
+    mov r13, [ar_block]
+.sel:
+    lea rdi, [r15 + WS_MODELS + AR_MSTRIDE]
+    call ar_sym
+    cmp eax, 2
+    jae .not_zero
+    mov ebx, 1                  ; zero run: a bijective base-2 count
+    xor edx, edx
+.zr:
+    cmp eax, 0
+    jne .z1
+    add edx, ebx
+    jmp .z2
+.z1:
+    lea edx, [edx + ebx * 2]
+.z2:
+    cmp edx, [ar_bsize]
+    ja .fail
+    add ebx, ebx
+    call ar_sym
+    cmp eax, 2
+    jb .zr
+    lea ecx, [r12d + edx]
+    cmp rcx, [ar_bsize]
+    ja .fail
+    mov cl, [r15 + WS_MTF]      ; the front byte, repeated
+.zf:
+    test edx, edx
+    jz .not_zero
+    mov [r13 + r12], cl
+    inc r12d
+    dec edx
+    jmp .zf
+.not_zero:
+    cmp eax, 10
+    je .block_done
+    mov ecx, 1
+    cmp eax, 2
+    je .have
+    lea rdi, [r15 + WS_MODELS + AR_MSTRIDE]
+    sub eax, 3
+    imul eax, eax, AR_MSTRIDE
+    lea rdi, [rdi + rax + AR_MSTRIDE]
+    call ar_sym
+    mov ecx, eax
+.have:
+    cmp r12, [ar_bsize]
+    jae .fail
+    movzx eax, byte [r15 + WS_MTF + rcx]   ; move to front
+.mv:
+    test ecx, ecx
+    jz .mvd
+    mov dl, [r15 + WS_MTF + rcx - 1]
+    mov [r15 + WS_MTF + rcx], dl
+    dec ecx
+    jmp .mv
+.mvd:
+    mov [r15 + WS_MTF], al
+    mov [r13 + r12], al
+    inc r12d
+    jmp .sel
+
+.block_done:
+    cmp r14d, r12d
+    jae .fail
+    lea rdi, [r15 + WS_CNT]     ; inverse Burrows-Wheeler transform
+    xor eax, eax
+    mov ecx, 256
+    rep stosd
+    xor ecx, ecx
+.c1:
+    cmp ecx, r12d
+    jae .c2
+    movzx eax, byte [r13 + rcx]
+    inc dword [r15 + WS_CNT + rax * 4]
+    inc ecx
+    jmp .c1
+.c2:
+    xor eax, eax
+    xor edx, edx
+.c3:
+    mov [r15 + WS_CUM + rax * 4], edx
+    add edx, [r15 + WS_CNT + rax * 4]
+    mov dword [r15 + WS_CNT + rax * 4], 0
+    inc eax
+    cmp eax, 256
+    jb .c3
+    mov rdi, [ar_trans]
+    xor ecx, ecx
+.c4:
+    cmp ecx, r12d
+    jae .emit
+    movzx eax, byte [r13 + rcx]
+    mov edx, [r15 + WS_CUM + rax * 4]
+    add edx, [r15 + WS_CNT + rax * 4]
+    inc dword [r15 + WS_CNT + rax * 4]
+    mov [rdi + rdx * 4], ecx
+    inc ecx
+    jmp .c4
+
+.emit:                          ; walk the transform, undo the run lengths
+    mov r8, [ar_out]
+    mov r9, [ar_done]
+    mov r10, [ar_outlen]
+    mov r11, [ar_trans]
+    mov ebx, 0x100              ; last byte (none yet)
+    xor esi, esi                ; repeat count of the last byte
+    xor ecx, ecx                ; position in the block
+    xor ebp, ebp                ; randomisation index
+    movzx edi, word [ars_rand]  ; next randomised position
+.e:
+    cmp ecx, r12d
+    jae .e_done
+    cmp r9, r10
+    jae .e_done
+    mov r14d, [r11 + r14 * 4]
+    movzx eax, byte [r13 + r14]
+    cmp byte [ar_rand], 0
+    je .nr
+    cmp ecx, edi
+    jne .nr
+    xor eax, 1
+    inc ebp
+    and ebp, 255
+    lea rdx, [ars_rand]
+    movzx edx, word [rdx + rbp * 2]
+    add edi, edx
+.nr:
+    inc ecx
+    cmp esi, 4
+    jne .lit
+    xor esi, esi                ; after four equal bytes: a repeat count
+.rep:
+    test eax, eax
+    jz .e
+    cmp r9, r10
+    jae .e_done
+    mov [r8 + r9], bl
+    inc r9
+    dec eax
+    jmp .rep
+.lit:
+    cmp eax, ebx
+    je .same
+    mov esi, 1
+    mov ebx, eax
+    jmp .out
+.same:
+    inc esi
+.out:
+    mov [r8 + r9], al
+    inc r9
+    jmp .e
+.e_done:
+    mov [ar_done], r9
+    cmp r9, r10
+    jb .next_block
+.finished:
+    mov rax, [ar_done]
+    cmp rax, [ar_outlen]
+    jne .fail
+    call .free
+    RESTORE
+    clc
+    ret
+.fail:
+    call .free
+.fail_nows:
+    RESTORE
+    stc
+    ret
+.free:
+    mov rax, [ar_block]
+    mov rcx, [ar_balloc]
+    call ks_free
+    mov qword [ar_block], 0
+    ret
+
+; ---- method 13: LZ77 with Huffman codes --------------------------------------
+
+; -> EAX = next input bit, least significant first (0 past the end)
+lz_bit:
+    push rcx
+    push rdx
+    mov rdx, [lz_pos]
+    mov rcx, rdx
+    shr rdx, 3
+    xor eax, eax
+    cmp rdx, [lz_len]
+    jae .end
+    add rdx, [lz_in]
+    movzx eax, byte [rdx]
+    and ecx, 7
+    shr eax, cl
+    and eax, 1
+.end:
+    inc qword [lz_pos]
+    pop rdx
+    pop rcx
+    ret
+
+; ECX = n -> EAX = n bits, the first one lowest
+lz_bits:
+    push rbx
+    push rdx
+    xor ebx, ebx
+    xor edx, edx
+.l:
+    cmp edx, ecx
+    jae .d
+    call lz_bit
+    test eax, eax
+    jz .z
+    bts ebx, edx
+.z:
+    inc edx
+    jmp .l
+.d:
+    mov eax, ebx
+    pop rdx
+    pop rbx
+    ret
+
+; RSI = code lengths (signed bytes), ECX = symbols, RDI = canonical code.
+; Shorter codes come first, then lower symbols ("shortest code is zeros").
+lz_build:
+    SAVE
+    push rdi
+    xor eax, eax
+    mov edx, ecx
+    mov ecx, 33
+    rep stosd
+    pop rdi
+    lea r8, [rdi + 132]         ; symbols
+    mov ebx, 1                  ; length
+.len:
+    cmp ebx, 32
+    ja .done
+    xor ecx, ecx
+.sym:
+    cmp ecx, edx
+    jae .next
+    movsx eax, byte [rsi + rcx]
+    cmp eax, ebx
+    jne .s
+    mov [r8], cx
+    add r8, 2
+    inc dword [rdi + rbx * 4]
+.s:
+    inc ecx
+    jmp .sym
+.next:
+    inc ebx
+    jmp .len
+.done:
+    RESTORE
+    ret
+
+; RDI = canonical code -> EAX = symbol, CF=1 if the bits match no code
+lz_decode:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    xor ebx, ebx                ; code
+    xor edx, edx                ; first code of this length
+    xor esi, esi                ; index of its first symbol
+    mov ecx, 1
+.l:
+    call lz_bit
+    or ebx, eax
+    mov eax, ebx
+    sub eax, edx
+    cmp eax, [rdi + rcx * 4]
+    jb .hit
+    add esi, [rdi + rcx * 4]
+    add edx, [rdi + rcx * 4]
+    add edx, edx
+    add ebx, ebx
+    inc ecx
+    cmp ecx, 32
+    jbe .l
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    stc
+    ret
+.hit:
+    add eax, esi
+    movzx eax, word [rdi + 132 + rax * 2]
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    clc
+    ret
+
+; -> EAX = symbol of the meta code (the code that sends code lengths)
+lz_meta:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    xor ebx, ebx
+    mov ecx, 1
+.bit:
+    call lz_bit
+    lea edx, [ecx - 1]
+    shl eax, cl
+    shr eax, 1
+    or ebx, eax
+    xor edx, edx
+.scan:
+    lea rsi, [sit13_metalen]
+    movzx eax, byte [rsi + rdx]
+    cmp eax, ecx
+    jne .no
+    lea rsi, [sit13_meta]
+    movzx eax, word [rsi + rdx * 2]
+    cmp eax, ebx
+    je .hit
+.no:
+    inc edx
+    cmp edx, 37
+    jb .scan
+    inc ecx
+    cmp ecx, 12
+    jbe .bit
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    stc
+    ret
+.hit:
+    mov eax, edx
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    clc
+    ret
+
+; ECX = symbols, RDI = canonical code to fill: read its lengths from the
+; stream with the meta code. CF=1 on bad data.
+lz_read_code:
+    SAVE
+    mov r12d, ecx
+    mov r13, rdi
+    mov r14, [ks_ws]
+    lea rdi, [r14 + WS_LEN]
+    xor eax, eax
+    mov ecx, 512 / 8
+    rep stosq
+    lea r14, [r14 + WS_LEN]
+    xor ebx, ebx                ; current length
+    xor r15d, r15d              ; symbol
+.l:
+    cmp r15d, r12d
+    jae .build
+    call lz_meta
+    jc .fail
+    cmp eax, 31
+    jne .n31
+    mov ebx, -1
+    jmp .store
+.n31:
+    cmp eax, 32
+    jne .n32
+    inc ebx
+    jmp .store
+.n32:
+    cmp eax, 33
+    jne .n33
+    dec ebx
+    jmp .store
+.n33:
+    cmp eax, 34
+    jne .n34
+    call lz_bit
+    test eax, eax
+    jz .store
+    mov ecx, 1
+    jmp .fill
+.n34:
+    cmp eax, 35
+    jne .n35
+    mov ecx, 3
+    call lz_bits
+    lea ecx, [eax + 2]
+    jmp .fill
+.n35:
+    cmp eax, 36
+    jne .n36
+    mov ecx, 6
+    call lz_bits
+    lea ecx, [eax + 10]
+    jmp .fill
+.n36:
+    lea ebx, [eax + 1]
+    jmp .store
+.fill:
+    cmp r15d, 480
+    jae .fail
+    mov [r14 + r15], bl
+    inc r15d
+    loop .fill
+.store:
+    cmp r15d, 480
+    jae .fail
+    mov [r14 + r15], bl
+    inc r15d
+    jmp .l
+.build:
+    mov rsi, r14
+    mov ecx, r12d
+    mov rdi, r13
+    call lz_build
+    RESTORE
+    clc
+    ret
+.fail:
+    RESTORE
+    stc
+    ret
+
+; RSI = compressed data, RCX = its length, RDI = output, RDX = output length.
+; CF=1 if the data is damaged or ends early.
+lz_decompress:
+    SAVE
+    call ks_need_ws
+    jc .fail
+    test rcx, rcx
+    jz .fail
+    mov [lz_in], rsi
+    mov [lz_len], rcx
+    mov qword [lz_pos], 8
+    mov r8, rdi                 ; output
+    mov r9, rdx                 ; output length
+    movzx ebx, byte [rsi]       ; table selector
+    mov r15, [ks_ws]
+    lea r12, [r15 + WS_CODES]                   ; literal/length code 1
+    lea r13, [r15 + WS_CODES + LZ_CSTRIDE]      ; code 2 (after a match)
+    lea r14, [r15 + WS_CODES + 2 * LZ_CSTRIDE]  ; offset code
+    mov eax, ebx
+    shr eax, 4
+    jnz .fixed
+    mov ecx, 321
+    mov rdi, r12
+    call lz_read_code
+    jc .fail
+    test ebx, 8
+    jz .own2
+    mov r13, r12
+    jmp .offs
+.own2:
+    mov ecx, 321
+    mov rdi, r13
+    call lz_read_code
+    jc .fail
+.offs:
+    mov ecx, ebx
+    and ecx, 7
+    add ecx, 10
+    mov rdi, r14
+    call lz_read_code
+    jc .fail
+    jmp .codes_ok
+.fixed:
+    cmp eax, 5
+    ja .fail
+    dec eax
+    shl eax, 4
+    lea rbx, [sit13_sets]
+    add rbx, rax
+    lea r10, [img_base]
+    mov esi, [rbx]
+    add rsi, r10
+    mov ecx, 321
+    mov rdi, r12
+    call lz_build
+    mov esi, [rbx + 4]
+    add rsi, r10
+    mov rdi, r13
+    call lz_build
+    mov esi, [rbx + 8]
+    add rsi, r10
+    mov ecx, [rbx + 12]
+    mov rdi, r14
+    call lz_build
+.codes_ok:
+    xor r10d, r10d              ; output position
+    mov r11, r12                ; current literal/length code
+.loop:
+    cmp r10, r9
+    jae .done
+    mov rdi, r11
+    call lz_decode
+    jc .fail
+    cmp eax, 0x100
+    jae .match
+    mov [r8 + r10], al
+    inc r10
+    mov r11, r12
+    jmp .loop
+.match:
+    mov r11, r13
+    cmp eax, 0x13E
+    jae .long
+    lea ebp, [eax - 0x100 + 3]
+    jmp .offset
+.long:
+    jne .l15
+    mov ecx, 10
+    call lz_bits
+    lea ebp, [eax + 65]
+    jmp .offset
+.l15:
+    cmp eax, 0x13F
+    jne .done                   ; end of stream
+    mov ecx, 15
+    call lz_bits
+    lea ebp, [eax + 65]
+.offset:
+    mov rdi, r14
+    call lz_decode
+    jc .fail
+    mov edx, 1
+    cmp eax, 0
+    je .copy
+    mov edx, 2
+    cmp eax, 1
+    je .copy
+    cmp eax, 24
+    ja .fail
+    lea ecx, [eax - 1]
+    mov edx, 1
+    shl edx, cl
+    call lz_bits
+    lea edx, [edx + eax + 1]
+.copy:                          ; EBP bytes from EDX back (zeros before the start)
+    test ebp, ebp
+    jz .loop
+    cmp r10, r9
+    jae .done
+    xor eax, eax
+    cmp r10, rdx
+    jb .put
+    mov rax, r10
+    sub rax, rdx
+    mov al, [r8 + rax]
+.put:
+    mov [r8 + r10], al
+    inc r10
+    dec ebp
+    jmp .copy
+.done:
+    cmp r10, r9
+    jne .fail
+    RESTORE
+    clc
+    ret
+.fail:
+    RESTORE
+    stc
+    ret
+
+; =============================================================================
+;  Kaleidoscope schemes, part 2: archives and other wrappers, resource forks,
+;  colour icons and pixel patterns
+; =============================================================================
+
+; RSI = data, RCX = length -> CF=1 unless it is a plausible resource fork
+ks_is_fork:
+    push rax
+    push rbx
+    cmp rcx, 30
+    jb .no
+    BE32 eax, [rsi]             ; data offset
+    BE32 ebx, [rsi + 4]         ; map offset
+    cmp eax, 16
+    jb .no
+    cmp ebx, 16
+    jb .no
+    push rax
+    BE32 eax, [rsi + 8]         ; data length
+    pop rdx
+    add rax, rdx
+    cmp rax, rcx
+    ja .no
+    BE32 eax, [rsi + 12]        ; map length
+    cmp eax, 28
+    jb .no
+    add rax, rbx
+    cmp rax, rcx
+    ja .no
+    pop rbx
+    pop rax
+    clc
+    ret
+.no:
+    pop rbx
+    pop rax
+    stc
+    ret
+
+; Remember an entry's name (Mac Roman, ECX bytes at RSI) as plain ASCII
+ks_set_name:
+    push rax
+    push rcx
+    push rsi
+    push rdi
+    lea rdi, [ks_name]
+    cmp ecx, 63
+    jbe .l
+    mov ecx, 63
+.l:
+    test ecx, ecx
+    jz .d
+    lodsb
+    cmp al, 32
+    jb .q
+    cmp al, 127
+    jb .p
+.q:
+    mov al, '?'
+    cmp byte [rsi - 1], 0xA5    ; bullet
+    jne .p
+    mov al, '*'
+.p:
+    stosb
+    dec ecx
+    jmp .l
+.d:
+    mov byte [rdi], 0
+    pop rdi
+    pop rsi
+    pop rcx
+    pop rax
+    ret
+
+; A scheme found inside an archive: RSI = compressed fork, RCX = its length,
+; EAX = method, EDX = unpacked length, R8 = name, R9D = name length.
+; Counts it, and keeps it if it is the one asked for (ks_want).
+ks_found:
+    push rax
+    mov eax, [ks_nfound]
+    cmp eax, [ks_want]
+    pop rax
+    jne .count
+    mov [ks_src], rsi
+    mov [ks_srclen], rcx
+    mov [ks_method], eax
+    mov [ks_outlen], edx
+    push rcx
+    push rsi
+    mov rsi, r8
+    mov ecx, r9d
+    call ks_set_name
+    pop rsi
+    pop rcx
+    mov byte [ks_have_src], 1
+.count:
+    inc dword [ks_nfound]
+    ret
+
+; StuffIt 1.5-4 archive at RSI, RCX bytes: find the schemes in it
+ks_scan_sit1:
+    SAVE
+    mov r12, rsi
+    lea r13, [rsi + rcx]
+    lea rbx, [rsi + 22]
+.e:
+    lea rax, [rbx + 112]
+    cmp rax, r13
+    ja .done
+    movzx eax, byte [rbx]       ; resource fork method
+    movzx edx, byte [rbx + 1]   ; data fork method
+    mov ecx, eax
+    and ecx, 0xF0
+    cmp ecx, 0x20               ; 32/33 = folder start/end
+    je .folder
+    mov ecx, edx
+    and ecx, 0xF0
+    cmp ecx, 0x20
+    jne .file
+.folder:
+    add rbx, 112
+    jmp .e
+.file:
+    BE32 r10d, [rbx + 92]       ; packed resource fork
+    BE32 r11d, [rbx + 96]       ; packed data fork
+    lea r14, [rbx + 112]
+    lea r15, [r14 + r10]
+    cmp r15, r13
+    ja .done
+    cmp dword [rbx + 66], 'Colr'
+    jne .skip
+    test eax, 0x10              ; encrypted
+    jnz .skip
+    BE32 edx, [rbx + 84]        ; resource fork length
+    test edx, edx
+    jz .skip
+    and eax, 0x0F
+    mov rsi, r14
+    mov ecx, r10d
+    lea r8, [rbx + 3]
+    movzx r9d, byte [rbx + 2]
+    call ks_found
+.skip:
+    add r15, r11
+    jc .done
+    mov rbx, r15
+    jmp .e
+.done:
+    RESTORE
+    ret
+
+; StuffIt 5 archive at RSI, RCX bytes: find the schemes in it
+ks_scan_sit5:
+    SAVE
+    mov r12, rsi
+    lea r13, [rsi + rcx]
+    mov rbx, rsi
+.find:
+    lea rax, [rbx + 64]
+    cmp rax, r13
+    ja .done
+    cmp dword [rbx], 0xA5A5A5A5
+    je .entry
+    inc rbx
+    jmp .find
+.entry:
+    movzx eax, byte [rbx + 9]   ; flags: 0x40 folder, 0x20 encrypted
+    test eax, 0x60
+    jnz .next
+    BE16 eax, [rbx + 6]         ; header size
+    lea r14, [rbx + rax]
+    lea rax, [r14 + 64]
+    cmp rax, r13
+    ja .next
+    BE16 ecx, [r14]             ; flags 2: bit 0 = has a resource fork
+    test ecx, 1
+    jz .next
+    mov edx, [r14 + 4]          ; file type
+    mov eax, 14 + 22
+    cmp byte [rbx + 4], 1       ; version 1 headers are longer
+    je .v
+    mov eax, 14 + 18
+.v:
+    add r14, rax
+    BE32 r10d, [r14]            ; resource fork length
+    BE32 r11d, [r14 + 4]        ; packed length
+    movzx eax, byte [r14 + 12]  ; method
+    movzx ecx, byte [r14 + 13]  ; password data length
+    lea r14, [r14 + 14 + rcx]
+    lea r15, [r14 + r11]
+    cmp r15, r13
+    ja .next
+    cmp edx, 'Colr'
+    jne .skipdata
+    test r10d, r10d
+    jz .skipdata
+    mov rsi, r14
+    mov ecx, r11d
+    mov edx, r10d
+    lea r8, [rbx + 48]
+    BE16 r9d, [rbx + 30]
+    call ks_found
+.skipdata:
+    BE32 eax, [rbx + 38]        ; packed data fork follows
+    add r15, rax
+    jc .done
+    cmp r15, r13
+    ja .done
+    mov rbx, r15
+    jmp .find
+.next:
+    add rbx, 4
+    jmp .find
+.done:
+    RESTORE
+    ret
+
+; BinHex 4.0 text at RSI, RCX bytes -> RSI = decoded bytes (a new buffer,
+; remembered in ks_hqx so it is freed later), RCX = length. CF=1 if not BinHex.
+ks_unbinhex:
+    SAVE
+    mov r12, rsi
+    lea r13, [rsi + rcx]
+    lea rdi, [s_ks_hqx]         ; "(This file must be converted with BinHex"
+    mov rbx, rsi
+.search:
+    lea rax, [rbx + 40]
+    cmp rax, r13
+    ja .no
+    mov rax, rbx
+    sub rax, r12
+    cmp rax, 4096               ; the tag must be near the start
+    ja .no
+    xor ecx, ecx
+.cmp:
+    mov al, [rdi + rcx]
+    test al, al
+    jz .tag
+    cmp al, [rbx + rcx]
+    jne .nomatch
+    inc ecx
+    jmp .cmp
+.nomatch:
+    inc rbx
+    jmp .search
+.tag:
+    add rbx, rcx
+.colon:
+    cmp rbx, r13
+    jae .no
+    cmp byte [rbx], ':'
+    je .start
+    inc rbx
+    jmp .colon
+.start:
+    inc rbx
+    mov r14, rbx                ; first data character
+    xor r15d, r15d              ; pass 0 counts, pass 1 writes
+.pass:
+    mov rbx, r14
+    xor edi, edi                ; bit buffer
+    xor ebp, ebp                ; bits in it
+    xor r8, r8                  ; output length
+    mov r9d, -1                 ; last byte (for runs)
+    xor r10d, r10d              ; 1 after a 0x90 marker
+.ch:
+    cmp rbx, r13
+    jae .no
+    movzx eax, byte [rbx]
+    inc rbx
+    cmp al, ':'
+    je .end
+    cmp al, 32
+    jbe .ch                     ; line breaks and spaces
+    lea rdx, [hqx_chars]
+    xor ecx, ecx
+.lookup:
+    cmp byte [rdx + rcx], al
+    je .val
+    inc ecx
+    cmp ecx, 64
+    jb .lookup
+    jmp .no
+.val:
+    shl edi, 6
+    or edi, ecx
+    add ebp, 6
+    cmp ebp, 8
+    jb .ch
+    sub ebp, 8
+    mov ecx, ebp
+    mov eax, edi
+    shr eax, cl
+    and eax, 0xFF
+    mov edx, 1
+    shl edx, cl
+    dec edx
+    and edi, edx
+    test r10d, r10d             ; byte after the run marker: the count
+    jz .notcount
+    xor r10d, r10d
+    test eax, eax
+    jnz .run
+    mov eax, 0x90               ; 0x90 0x00 = a literal 0x90
+    jmp .emit
+.run:
+    dec eax                     ; the previous byte, count - 1 more times
+    jz .ch
+    cmp r9d, -1
+    je .no
+.rl:
+    call .put
+    dec eax
+    jnz .rl
+    jmp .ch
+.notcount:
+    cmp eax, 0x90
+    jne .emit
+    mov r10d, 1
+    jmp .ch
+.emit:
+    mov r9d, eax
+    call .put
+    jmp .ch
+.put:                           ; R9B -> output
+    test r15d, r15d
+    jz .cnt
+    cmp r8, [ks_hqxlen]
+    jae .cnt
+    mov rdx, [ks_hqx]
+    mov [rdx + r8], r9b
+.cnt:
+    inc r8
+    ret
+.end:
+    test r15d, r15d
+    jnz .ok
+    test r8, r8
+    jz .no
+    mov rcx, r8
+    mov [ks_hqxlen], rcx
+    call ks_alloc
+    test rax, rax
+    jz .no
+    mov [ks_hqx], rax
+    mov r15d, 1
+    jmp .pass
+.ok:
+    RESTORE
+    mov rsi, [ks_hqx]
+    mov rcx, [ks_hqxlen]
+    clc
+    ret
+.no:
+    RESTORE
+    stc
+    ret
+
+; RSI = file contents, RCX = length, ks_want = which scheme (0 = first).
+; Finds the scheme's resource fork and leaves it unpacked in ks_newfork
+; (ks_newlen bytes). CF=1 with RAX = message if that fails.
+ks_unwrap:
+    SAVE
+    mov dword [ks_nfound], 0
+    mov byte [ks_have_src], 0
+    mov qword [ks_hqx], 0
+    mov qword [ks_newfork], 0
+    mov r12d, 6                 ; wrappers inside wrappers, at most
+.again:
+    dec r12d
+    jz .not_scheme
+    cmp rcx, 128
+    jb .raw
+    cmp dword [rsi], 'SIT!'
+    jne .not1
+    cmp dword [rsi + 10], 'rLau'
+    jne .not1
+    call ks_scan_sit1
+    jmp .archive
+.not1:
+    cmp dword [rsi], 'Stuf'
+    jne .not5
+    cmp dword [rsi + 4], 'fIt '
+    jne .not5
+    cmp dword [rsi + 8], '(c)1'
+    jne .not5
+    call ks_scan_sit5
+    jmp .archive
+.not5:
+    BE32 eax, [rsi]             ; AppleSingle / AppleDouble
+    cmp eax, 0x00051600
+    je .apple
+    cmp eax, 0x00051607
+    je .apple
+    cmp byte [rsi], 0           ; MacBinary
+    jne .notmb
+    movzx eax, byte [rsi + 1]
+    test eax, eax
+    jz .notmb
+    cmp eax, 63
+    ja .notmb
+    cmp byte [rsi + 74], 0
+    jne .notmb
+    cmp byte [rsi + 82], 0
+    jne .notmb
+    BE32 r8d, [rsi + 83]        ; data fork length
+    BE32 r9d, [rsi + 87]        ; resource fork length
+    lea rax, [r8 + 127]
+    and rax, -128
+    lea rdx, [rax + 128]        ; resource fork offset
+    lea rax, [rdx + r9]
+    cmp rax, rcx
+    ja .notmb
+    lea rax, [r8 + 128]
+    cmp rax, rcx
+    ja .notmb
+    push rsi
+    push rcx
+    lea r10, [rsi + 2]          ; its name
+    movzx r11d, byte [rsi + 1]
+    add rsi, rdx
+    mov rcx, r9
+    call ks_is_fork
+    jc .mb_data
+    add rsp, 16
+    push rsi
+    push rcx
+    mov rsi, r10
+    mov ecx, r11d
+    call ks_set_name
+    pop rcx
+    pop rsi
+    jmp .fork
+.mb_data:
+    pop rcx
+    pop rsi
+    test r8, r8
+    jz .not_scheme
+    add rsi, 128
+    mov rcx, r8
+    jmp .again
+.notmb:
+    call ks_unbinhex            ; BinHex: decode, then look inside
+    jc .raw
+    cmp rcx, 22
+    jb .not_scheme
+    movzx eax, byte [rsi]       ; name length
+    lea rbx, [rsi + rax + 2]    ; type, creator, flags, lengths
+    lea rdx, [rbx + 20]
+    sub rdx, rsi
+    cmp rdx, rcx
+    ja .not_scheme
+    BE32 r8d, [rbx + 10]        ; data fork length
+    BE32 r9d, [rbx + 14]        ; resource fork length
+    lea r10, [rbx + 20]         ; data fork
+    lea r11, [r10 + r8 + 2]     ; resource fork
+    lea rax, [r11 + r9]
+    sub rax, rsi
+    cmp rax, rcx
+    ja .not_scheme
+    push rsi
+    push rcx
+    lea r14, [rsi + 1]
+    movzx r15d, byte [rsi]
+    mov rsi, r11
+    mov rcx, r9
+    call ks_is_fork
+    jc .hqx_data
+    add rsp, 16
+    push rsi
+    push rcx
+    mov rsi, r14
+    mov ecx, r15d
+    call ks_set_name
+    pop rcx
+    pop rsi
+    jmp .fork
+.hqx_data:
+    pop rcx
+    pop rsi
+    mov rsi, r10
+    mov rcx, r8
+    jmp .again
+.apple:
+    BE16 r8d, [rsi + 24]        ; entries
+    lea rbx, [rsi + 26]
+    xor r9, r9                  ; resource fork entry
+    xor r10, r10                ; data fork entry
+.ae:
+    test r8d, r8d
+    jz .apple_done
+    lea rax, [rbx + 12]
+    sub rax, rsi
+    cmp rax, rcx
+    ja .not_scheme
+    BE32 eax, [rbx]
+    cmp eax, 2
+    jne .a1
+    mov r9, rbx
+.a1:
+    cmp eax, 1
+    jne .a2
+    mov r10, rbx
+.a2:
+    add rbx, 12
+    dec r8d
+    jmp .ae
+.apple_done:
+    test r9, r9
+    jz .apple_df
+    BE32 eax, [r9 + 4]
+    BE32 edx, [r9 + 8]
+    lea r11, [rax + rdx]
+    cmp r11, rcx
+    ja .not_scheme
+    push rsi
+    push rcx
+    add rsi, rax
+    mov rcx, rdx
+    call ks_is_fork
+    jc .apple_bad
+    add rsp, 16
+    jmp .fork
+.apple_bad:
+    pop rcx
+    pop rsi
+.apple_df:
+    test r10, r10
+    jz .not_scheme
+    BE32 eax, [r10 + 4]
+    BE32 edx, [r10 + 8]
+    lea r11, [rax + rdx]
+    cmp r11, rcx
+    ja .not_scheme
+    add rsi, rax
+    mov rcx, rdx
+    jmp .again
+.raw:
+    call ks_is_fork
+    jc .not_scheme
+.fork:                          ; RSI, RCX = a plain resource fork
+    mov dword [ks_nfound], 1
+    cmp dword [ks_want], 0
+    jne .archive
+    mov [ks_src], rsi
+    mov [ks_srclen], rcx
+    mov dword [ks_method], 0
+    mov [ks_outlen], ecx
+    mov byte [ks_have_src], 1
+.archive:
+    cmp byte [ks_have_src], 0
+    jne .unpack
+    cmp dword [ks_nfound], 0
+    je .not_scheme
+    mov dword [ks_want], 0      ; past the last one: back to the first
+    call .free_hqx
+    RESTORE
+    jmp ks_unwrap
+.unpack:
+    mov ecx, [ks_outlen]
+    cmp ecx, 30
+    jb .damaged
+    mov [ks_newlen], rcx
+    call ks_alloc
+    test rax, rax
+    jz .nomem
+    mov [ks_newfork], rax
+    mov rdi, rax
+    mov rsi, [ks_src]
+    mov rcx, [ks_srclen]
+    mov edx, [ks_outlen]
+    mov eax, [ks_method]
+    cmp eax, 0
+    je .stored
+    cmp eax, 13
+    je .m13
+    cmp eax, 15
+    je .m15
+    lea rax, [s_ks_method]
+    jmp .fail
+.stored:
+    cmp rcx, rdx
+    jb .damaged
+    mov rcx, rdx
+    rep movsb
+    jmp .unpacked
+.m13:
+    call lz_decompress
+    jc .damaged
+    jmp .unpacked
+.m15:
+    call ar_decompress
+    jc .damaged
+.unpacked:
+    mov rsi, [ks_newfork]
+    mov rcx, [ks_newlen]
+    call ks_is_fork
+    jc .damaged
+    call .free_hqx
+    RESTORE
+    clc
+    ret
+.damaged:
+    lea rax, [s_ks_damaged]
+    jmp .fail
+.nomem:
+    lea rax, [s_ks_nomem]
+    jmp .fail
+.not_scheme:
+    lea rax, [s_ks_notscheme]
+.fail:
+    mov [ks_err], rax
+    mov rax, [ks_newfork]
+    mov rcx, [ks_newlen]
+    call ks_free
+    mov qword [ks_newfork], 0
+    call .free_hqx
+    RESTORE
+    mov rax, [ks_err]
+    stc
+    ret
+.free_hqx:
+    mov rax, [ks_hqx]
+    mov rcx, [ks_hqxlen]
+    call ks_free
+    mov qword [ks_hqx], 0
+    ret
+
+; ---- resources -------------------------------------------------------------------
+
+; EAX = type (e.g. 'cicn'), EBX = ID -> RSI = data, ECX = length, in the
+; current scheme's resource fork. CF=1 if it is not there.
+ks_res:
+    push rax
+    push rbx
+    push rdx
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov r8, [ks_fork]
+    test r8, r8
+    jz .no
+    mov r11, r8
+    add r11, [ks_flen]          ; end of the fork
+    BE32 r9d, [r8 + 4]          ; map
+    add r9, r8
+    BE16 edx, [r9 + 24]         ; type list
+    lea r10, [r9 + rdx]
+    lea rdi, [r10 + 2]
+    cmp rdi, r11
+    ja .no
+    BE16S ecx, [r10]            ; types - 1
+    inc ecx
+.type:
+    test ecx, ecx
+    jle .no
+    lea rdx, [rdi + 8]
+    cmp rdx, r11
+    ja .no
+    cmp [rdi], eax
+    je .found_type
+    add rdi, 8
+    dec ecx
+    jmp .type
+.found_type:
+    BE16 ecx, [rdi + 4]         ; resources - 1
+    inc ecx
+    BE16 edx, [rdi + 6]
+    lea rdi, [r10 + rdx]        ; reference list
+    movsx ebx, bx
+.ref:
+    test ecx, ecx
+    jz .no
+    lea rdx, [rdi + 12]
+    cmp rdx, r11
+    ja .no
+    BE16S edx, [rdi]
+    cmp edx, ebx
+    je .found
+    add rdi, 12
+    dec ecx
+    jmp .ref
+.found:
+    BE32 edx, [rdi + 4]
+    and edx, 0x00FFFFFF
+    BE32 eax, [r8]              ; data area
+    lea rsi, [r8 + rax]
+    add rsi, rdx
+    lea rdx, [rsi + 4]
+    cmp rdx, r11
+    ja .no
+    BE32 ecx, [rsi]
+    add rsi, 4
+    lea rdx, [rsi + rcx]
+    cmp rdx, r11
+    ja .no
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rdx
+    pop rbx
+    pop rax
+    clc
+    ret
+.no:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rdx
+    pop rbx
+    pop rax
+    stc
+    ret
+
+; ---- images: 32-bit pixels 0xAARRGGBB, alpha 0 = transparent -------------------
+
+; ECX = width, EDX = height -> RAX = image (dd w, dd h, pixels) from the pool, or 0
+ks_img_new:
+    push rbx
+    push rdx
+    mov eax, ecx
+    imul eax, edx
+    lea rax, [rax * 4 + 8 + 15]
+    and rax, -16
+    mov rbx, [ks_pool_used]
+    add rax, rbx
+    cmp rax, KS_POOL_SIZE
+    ja .full
+    mov [ks_pool_used], rax
+    mov rax, [ks_pool]
+    add rax, rbx
+    mov [rax], ecx
+    mov [rax + 4], edx
+    pop rdx
+    pop rbx
+    ret
+.full:
+    xor eax, eax
+    pop rdx
+    pop rbx
+    ret
+
+; RSI = colour table ('clut' layout), RDX = end of the resource: fills the
+; palette in the workspace (missing entries stay black)
+ks_ctab:
+    SAVE
+    mov rdi, [ks_ws]
+    add rdi, WS_PAL
+    push rdi
+    mov eax, 0xFF000000
+    mov ecx, 256
+    rep stosd
+    pop rdi
+    lea rax, [rsi + 8]
+    cmp rax, rdx
+    ja .done
+    BE16 r8d, [rsi + 4]         ; flags: 0x8000 = index by position
+    BE16S ecx, [rsi + 6]
+    inc ecx
+    cmp ecx, 256
+    jbe .n
+    mov ecx, 256
+.n:
+    lea rbx, [rsi + 8]
+    xor r9d, r9d
+.e:
+    cmp r9d, ecx
+    jae .done
+    lea rax, [rbx + 8]
+    cmp rax, rdx
+    ja .done
+    mov eax, r9d
+    test r8d, 0x8000
+    jnz .idx
+    BE16 eax, [rbx]
+    cmp eax, 255
+    ja .next
+.idx:
+    movzx r10d, byte [rbx + 2]  ; high bytes of red, green, blue
+    shl r10d, 8
+    mov r10b, [rbx + 4]
+    shl r10d, 8
+    mov r10b, [rbx + 6]
+    or r10d, 0xFF000000
+    mov [rdi + rax * 4], r10d
+.next:
+    add rbx, 8
+    inc r9d
+    jmp .e
+.done:
+    RESTORE
+    ret
+
+; R8 = row, ECX = x, EBX = bits per pixel (1, 2, 4, 8) -> EAX = pixel value
+ks_getpix:
+    push rcx
+    push rdx
+    mov eax, ecx
+    imul eax, ebx               ; bit position
+    mov edx, eax
+    shr edx, 3
+    movzx edx, byte [r8 + rdx]
+    and eax, 7
+    add eax, ebx
+    mov ecx, 8
+    sub ecx, eax
+    shr edx, cl
+    mov ecx, ebx
+    mov eax, 1
+    shl eax, cl
+    dec eax
+    and eax, edx
+    pop rdx
+    pop rcx
+    ret
+
+; EBX = ID -> RAX = colour icon ('cicn') as an image, or 0
+ks_cicn:
+    SAVE
+    mov eax, 'cicn'
+    call ks_res
+    jc .none
+    cmp ecx, 82
+    jb .none
+    mov r15, rsi
+    lea r14, [rsi + rcx]        ; end
+    BE16 r12d, [rsi + 4]
+    and r12d, 0x3FFF            ; row bytes
+    BE16S eax, [rsi + 6]
+    BE16S edx, [rsi + 10]
+    sub edx, eax                ; height
+    BE16S eax, [rsi + 8]
+    BE16S ecx, [rsi + 12]
+    sub ecx, eax                ; width
+    BE16 ebx, [rsi + 32]        ; bits per pixel
+    cmp ecx, 1
+    jl .none
+    cmp ecx, 1024
+    jg .none
+    cmp edx, 1
+    jl .none
+    cmp edx, 1024
+    jg .none
+    cmp ebx, 8
+    ja .none
+    mov eax, 0x116              ; 1, 2, 4 or 8
+    bt eax, ebx
+    jnc .none
+    mov r10d, ecx               ; width
+    mov r11d, edx               ; height
+    mov eax, ecx
+    imul eax, ebx
+    add eax, 7
+    shr eax, 3
+    cmp r12d, eax
+    jb .none
+    BE16 r13d, [rsi + 54]
+    and r13d, 0x3FFF            ; mask row bytes
+    BE16 eax, [rsi + 68]
+    and eax, 0x3FFF             ; 1-bit icon row bytes
+    lea r9, [rsi + 82]          ; mask
+    mov edx, r13d
+    imul edx, r11d
+    add eax, r13d               ; mask + icon rows
+    imul eax, r11d
+    lea rsi, [r9 + rax]         ; colour table
+    lea rax, [rsi + 8]
+    cmp rax, r14
+    ja .none
+    mov rdx, r14
+    call ks_ctab
+    BE16S eax, [rsi + 6]
+    inc eax
+    lea rax, [rax * 8 + 8]
+    add rsi, rax                ; pixels
+    mov eax, r12d
+    imul eax, r11d
+    add rax, rsi
+    cmp rax, r14
+    ja .none
+    mov ecx, r10d
+    mov edx, r11d
+    call ks_img_new
+    test rax, rax
+    jz .none
+    mov [ks_tmp_img], rax
+    lea rdi, [rax + 8]
+    mov rbp, [ks_ws]
+    add rbp, WS_PAL
+    xor edx, edx                ; y
+.row:
+    cmp edx, r11d
+    jae .done
+    mov r8, rsi
+    mov eax, edx
+    imul eax, r12d
+    add r8, rax
+    xor ecx, ecx
+.px:
+    cmp ecx, r10d
+    jae .nrow
+    call ks_getpix
+    mov eax, [rbp + rax * 4]
+    test r13d, r13d
+    jz .put
+    push rax
+    push rcx
+    mov eax, edx                ; mask bit
+    imul eax, r13d
+    push rdx
+    mov edx, ecx
+    shr edx, 3
+    add eax, edx
+    movzx eax, byte [r9 + rax]
+    and ecx, 7
+    xor ecx, 7
+    shr eax, cl
+    pop rdx
+    test eax, 1
+    pop rcx
+    pop rax
+    jnz .put
+    xor eax, eax
+.put:
+    stosd
+    inc ecx
+    jmp .px
+.nrow:
+    inc edx
+    jmp .row
+.done:
+    RESTORE
+    mov rax, [ks_tmp_img]
+    ret
+.none:
+    RESTORE
+    xor eax, eax
+    ret
+
+; EBX = ID -> RAX = pixel pattern ('ppat', colour pixmap patterns only) as
+; an image, or 0
+ks_ppat:
+    SAVE
+    mov eax, 'ppat'
+    call ks_res
+    jc .none
+    cmp ecx, 64
+    jb .none
+    mov r15, rsi
+    lea r14, [rsi + rcx]
+    BE16 eax, [rsi]
+    cmp eax, 1                  ; pixmap pattern
+    jne .none
+    BE32 eax, [rsi + 2]         ; pixmap
+    lea r9, [rsi + rax]
+    lea rax, [r9 + 50]
+    cmp rax, r14
+    ja .none
+    BE32 eax, [rsi + 6]         ; pixel data
+    lea r13, [rsi + rax]
+    BE16 r12d, [r9 + 4]
+    and r12d, 0x3FFF
+    BE16S eax, [r9 + 6]
+    BE16S edx, [r9 + 10]
+    sub edx, eax
+    BE16S eax, [r9 + 8]
+    BE16S ecx, [r9 + 12]
+    sub ecx, eax
+    BE16 ebx, [r9 + 32]
+    cmp ecx, 1
+    jl .none
+    cmp ecx, 1024
+    jg .none
+    cmp edx, 1
+    jl .none
+    cmp edx, 1024
+    jg .none
+    mov r10d, ecx
+    mov r11d, edx
+    mov eax, r12d
+    imul eax, r11d
+    add rax, r13
+    cmp rax, r14
+    ja .none
+    mov eax, ecx
+    imul eax, ebx
+    add eax, 7
+    shr eax, 3
+    cmp r12d, eax
+    jb .none
+    cmp ebx, 16
+    je .ok
+    cmp ebx, 32
+    je .ok
+    cmp ebx, 8
+    ja .none
+    mov eax, 0x116
+    bt eax, ebx
+    jnc .none
+    BE32 eax, [r9 + 42]         ; colour table
+    lea rsi, [r15 + rax]
+    lea rax, [rsi + 8]
+    cmp rax, r14
+    ja .none
+    mov rdx, r14
+    call ks_ctab
+.ok:
+    mov ecx, r10d
+    mov edx, r11d
+    call ks_img_new
+    test rax, rax
+    jz .none
+    mov [ks_tmp_img], rax
+    lea rdi, [rax + 8]
+    mov rbp, [ks_ws]
+    add rbp, WS_PAL
+    xor edx, edx
+.row:
+    cmp edx, r11d
+    jae .done
+    mov r8, r13
+    mov eax, edx
+    imul eax, r12d
+    add r8, rax
+    xor ecx, ecx
+.px:
+    cmp ecx, r10d
+    jae .nrow
+    cmp ebx, 32
+    je .p32
+    cmp ebx, 16
+    je .p16
+    call ks_getpix
+    mov eax, [rbp + rax * 4]
+    jmp .put
+.p32:
+    mov eax, [r8 + rcx * 4]
+    bswap eax                   ; xRGB, big-endian
+    or eax, 0xFF000000
+    jmp .put
+.p16:
+    movzx eax, word [r8 + rcx * 2]
+    xchg al, ah                 ; xRRRRRGG GGGBBBBB
+    push rcx
+    push rdx
+    mov esi, eax
+    shr eax, 10                 ; 5-bit channels to 8 bits: (v << 3) | (v >> 2)
+    and eax, 31
+    mov edx, eax
+    shl eax, 3
+    shr edx, 2
+    or eax, edx
+    shl eax, 16
+    mov ecx, eax
+    mov eax, esi
+    shr eax, 5
+    and eax, 31
+    mov edx, eax
+    shl eax, 3
+    shr edx, 2
+    or eax, edx
+    shl eax, 8
+    or ecx, eax
+    mov eax, esi
+    and eax, 31
+    mov edx, eax
+    shl eax, 3
+    shr edx, 2
+    or eax, edx
+    or eax, ecx
+    or eax, 0xFF000000
+    pop rdx
+    pop rcx
+.put:
+    stosd
+    inc ecx
+    jmp .px
+.nrow:
+    inc edx
+    jmp .row
+.done:
+    RESTORE
+    mov rax, [ks_tmp_img]
+    ret
+.none:
+    RESTORE
+    xor eax, eax
+    ret
+
+; RAX = image, ECX = x, EDX = y -> EAX = pixel (0 = transparent or outside)
+ks_px:
+    test rax, rax
+    jz .out
+    cmp ecx, [rax]
+    jae .out
+    cmp edx, [rax + 4]
+    jae .out
+    push rdx
+    imul edx, [rax]
+    add edx, ecx
+    mov eax, [rax + 8 + rdx * 4]
+    pop rdx
+    ret
+.out:
+    xor eax, eax
+    ret
+
+; RAX = image -> EAX = average colour of its opaque pixels (EAX = -1 if none)
+ks_avg:
+    SAVE
+    test rax, rax
+    jz .none
+    mov ecx, [rax]
+    imul ecx, [rax + 4]
+    lea rsi, [rax + 8]
+    xor r8, r8                  ; red, green, blue sums
+    xor r9, r9
+    xor r10, r10
+    xor r11, r11                ; count
+.l:
+    test ecx, ecx
+    jz .d
+    mov eax, [rsi]
+    add rsi, 4
+    dec ecx
+    test eax, 0xFF000000
+    jz .l
+    movzx edx, al
+    add r10, rdx
+    movzx edx, ah
+    add r9, rdx
+    shr eax, 16
+    movzx edx, al
+    add r8, rdx
+    inc r11
+    jmp .l
+.d:
+    test r11, r11
+    jz .none
+    mov rax, r8
+    xor edx, edx
+    div r11
+    mov ebx, eax
+    shl ebx, 16
+    mov rax, r9
+    xor edx, edx
+    div r11
+    shl eax, 8
+    or ebx, eax
+    mov rax, r10
+    xor edx, edx
+    div r11
+    or ebx, eax
+    mov [ks_tmp_px], ebx
+    RESTORE
+    mov eax, [ks_tmp_px]
+    ret
+.none:
+    RESTORE
+    mov eax, -1
+    ret
+
+; =============================================================================
+;  Kaleidoscope schemes, part 3: turning a scheme into the desktop's look,
+;  and drawing with it
+;
+;  Two generations of scheme are understood:
+;    * Kaleidoscope 2 schemes describe each window with a colour icon
+;      ('cicn' -14335 active, -14336 inactive) and a layout ('wnd#' -14336):
+;      a content rectangle, the title, and for each side a list of pieces
+;      that stay fixed or are tiled to fill the width (part 8 and up) or
+;      to make room for the title (part 5).
+;    * Older (1.x) schemes give a close box ('cicn' -14332 / -14336) and
+;      title-bar "racing stripes" (-14331); the frame is built around them.
+;  Menu bar ('cicn' -12240 or 'ppat' -12288), selection colour (-12236 /
+;  -12287), status placard (-9791) and the desktop pattern ('ppat' 17) are
+;  used where the scheme has them. Schemes that draw windows with their own
+;  68k code (WDEF) get the frame built from their colours.
+; =============================================================================
+
+; EAX = 0xRRGGBB -> EAX = brightness 0..255
+ks_lum:
+    push rbx
+    push rcx
+    push rdx
+    mov ebx, eax
+    shr eax, 16
+    and eax, 0xFF
+    imul eax, 299
+    mov ecx, ebx
+    shr ecx, 8
+    and ecx, 0xFF
+    imul ecx, 587
+    add eax, ecx
+    and ebx, 0xFF
+    imul ebx, 114
+    add eax, ebx
+    xor edx, edx
+    mov ecx, 1000
+    div ecx
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; EAX = text colour, EBX = background -> EAX = the text colour, or black or
+; white if it would be hard to read there
+ks_fixtext:
+    push rcx
+    push rdx
+    and eax, 0xFFFFFF
+    mov ecx, eax
+    call ks_lum
+    mov edx, eax
+    mov eax, ebx
+    and eax, 0xFFFFFF
+    call ks_lum
+    sub edx, eax
+    jns .abs
+    neg edx
+.abs:
+    cmp edx, 100
+    jae .keep
+    cmp eax, 140
+    mov eax, 0x000000
+    jae .ret
+    mov eax, 0xFFFFFF
+    jmp .ret
+.keep:
+    mov eax, ecx
+.ret:
+    pop rdx
+    pop rcx
+    ret
+
+; EAX = type -> CF=1 if the current fork has no resource of that type
+ks_has_type:
+    push rbx
+    push rcx
+    push rsi
+    push rax
+    mov rsi, [ks_fork]
+    BE32 ebx, [rsi + 4]
+    add rbx, rsi
+    BE16 ecx, [rbx + 24]
+    add rbx, rcx                ; type list
+    BE16S ecx, [rbx]
+    inc ecx
+    add rbx, 2
+    pop rax
+.l:
+    test ecx, ecx
+    jle .no
+    cmp [rbx], eax
+    je .yes
+    add rbx, 8
+    dec ecx
+    jmp .l
+.yes:
+    pop rsi
+    pop rcx
+    pop rbx
+    clc
+    ret
+.no:
+    pop rsi
+    pop rcx
+    pop rbx
+    stc
+    ret
+
+; EBX = 'cinf' ID, EDX = offset of a (y, x) pair in it (6 background,
+; 10 text) and RAX = image -> EAX = that pixel, -1 if there is none
+ks_cinf_px:
+    push rcx
+    push rsi
+    push rdi
+    mov rdi, rax
+    push rdx
+    mov eax, 'cinf'
+    call ks_res
+    pop rdx
+    jc .none
+    lea eax, [edx + 4]
+    cmp ecx, eax
+    jb .none
+    BE16S eax, [rsi + rdx]      ; y
+    BE16S ecx, [rsi + rdx + 2]  ; x
+    mov edx, eax
+    mov rax, rdi
+    call ks_px
+    test eax, 0xFF000000
+    jz .none
+    and eax, 0xFFFFFF
+    jmp .ret
+.none:
+    mov eax, -1
+.ret:
+    pop rdi
+    pop rsi
+    pop rcx
+    ret
+
+; RAX = image, EBX = 'cinf' ID: the scheme keeps colour samples (text,
+; background) as pixels inside the part of the image that gets tiled;
+; paint the text sample over with the background one
+ks_fix_sample:
+    test rax, rax
+    jz .r
+    SAVE
+    mov rdi, rax
+    mov eax, 'cinf'
+    call ks_res
+    jc .done
+    cmp ecx, 14
+    jb .done
+    BE16S eax, [rsi + 6]        ; background y, x
+    BE16S ebx, [rsi + 8]
+    BE16S ecx, [rsi + 10]       ; text y, x
+    BE16S edx, [rsi + 12]
+    mov r8d, [rdi]              ; width
+    mov r9d, [rdi + 4]          ; height
+    cmp eax, r9d
+    jae .done
+    cmp ebx, r8d
+    jae .done
+    cmp ecx, r9d
+    jae .done
+    cmp edx, r8d
+    jae .done
+    imul eax, r8d
+    add eax, ebx
+    mov eax, [rdi + 8 + rax * 4]
+    imul ecx, r8d
+    add ecx, edx
+    mov [rdi + 8 + rcx * 4], eax
+.done:
+    RESTORE
+.r:
+    ret
+
+; EBX = 'cinf' ID -> EAX = its corner size (0 if none)
+ks_cinf_corner:
+    push rcx
+    push rsi
+    mov eax, 'cinf'
+    call ks_res
+    mov eax, 0
+    jc .r
+    test ecx, ecx
+    jz .r
+    movzx eax, byte [rsi]
+.r:
+    pop rsi
+    pop rcx
+    ret
+
+; -> EAX = content colour of the scheme's dialog colour table, -1 if none
+ks_dctb_content:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    mov eax, 'dctb'
+    mov ebx, -14336
+    call ks_res
+    jc .none
+    cmp ecx, 8
+    jb .none
+    lea rdx, [rsi + rcx]
+    BE16S ecx, [rsi + 6]
+    inc ecx
+    add rsi, 8
+.l:
+    test ecx, ecx
+    jle .none
+    lea rax, [rsi + 8]
+    cmp rax, rdx
+    ja .none
+    cmp word [rsi], 0           ; part 0: content
+    je .hit
+    add rsi, 8
+    dec ecx
+    jmp .l
+.hit:
+    movzx eax, byte [rsi + 2]
+    shl eax, 8
+    mov al, [rsi + 4]
+    shl eax, 8
+    mov al, [rsi + 6]
+    jmp .ret
+.none:
+    mov eax, -1
+.ret:
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; Read the window layout 'wnd#' -14336. CF=1 if it is missing or unusable.
+ks_read_wnd:
+    SAVE
+    mov eax, 'wnd#'
+    mov ebx, -14336
+    call ks_res
+    jc .bad
+    lea r15, [rsi + rcx]        ; end
+    mov dword [ks_has_title], 0
+    mov dword [ks_ct_r], 0
+    BE16S ecx, [rsi]            ; rectangles - 1
+    inc ecx
+    add rsi, 2
+    cmp ecx, 0
+    jle .bad
+.rect:
+    test ecx, ecx
+    jz .sides
+    lea rax, [rsi + 10]
+    cmp rax, r15
+    ja .bad
+    BE16S eax, [rsi]            ; part
+    lea rdi, [ks_ct_t]
+    cmp eax, 0
+    je .r
+    lea rdi, [ks_tt_t]
+    cmp eax, 4
+    jne .nr
+    mov dword [ks_has_title], 1
+.r:
+    BE16S eax, [rsi + 2]
+    mov [rdi], eax              ; top, left, bottom, right
+    BE16S eax, [rsi + 4]
+    mov [rdi + 4], eax
+    BE16S eax, [rsi + 6]
+    mov [rdi + 8], eax
+    BE16S eax, [rsi + 8]
+    mov [rdi + 12], eax
+.nr:
+    add rsi, 10
+    dec ecx
+    jmp .rect
+.sides:                         ; top, bottom, left (right is not needed)
+    lea rdi, [ks_list_top]
+    lea rbx, [ks_n_top]
+    mov r8d, 3
+.side:
+    lea rax, [rsi + 2]
+    cmp rax, r15
+    ja .bad
+    BE16S ecx, [rsi]
+    inc ecx
+    add rsi, 2
+    xor edx, edx
+.pair:
+    test ecx, ecx
+    jle .side_done
+    lea rax, [rsi + 4]
+    cmp rax, r15
+    ja .bad
+    cmp edx, KS_LIST_MAX
+    jae .skip
+    BE16S eax, [rsi]
+    mov [rdi + rdx * 8], eax
+    BE16S eax, [rsi + 2]
+    mov [rdi + rdx * 8 + 4], eax
+    inc edx
+.skip:
+    add rsi, 4
+    dec ecx
+    jmp .pair
+.side_done:
+    mov [rbx], edx
+    add rdi, KS_LIST_MAX * 8
+    add rbx, 4
+    dec r8d
+    jnz .side
+    mov rax, [ks_win_a]         ; the content rectangle must be inside
+    mov eax, [rax]
+    mov ecx, [ks_ct_r]
+    cmp ecx, eax
+    ja .bad
+    cmp ecx, [ks_ct_l]
+    jle .bad
+    mov rax, [ks_win_a]
+    mov eax, [rax + 4]
+    mov ecx, [ks_ct_b]
+    cmp ecx, eax
+    ja .bad
+    cmp ecx, [ks_ct_t]
+    jle .bad
+    cmp dword [ks_ct_t], 0
+    jl .bad
+    cmp dword [ks_ct_l], 0
+    jl .bad
+    RESTORE
+    clc
+    ret
+.bad:
+    RESTORE
+    stc
+    ret
+
+; Build the look from the scheme in ks_fork
+ks_build:
+    SAVE
+    mov qword [ks_pool_used], 0
+    xor eax, eax
+    lea rdi, [ks_imgs]
+    mov ecx, KS_NIMGS
+    rep stosq
+    mov dword [ks_kind], 3
+    mov ebx, -14335             ; Kaleidoscope 2 window?
+    call ks_cicn
+    test rax, rax
+    jz .try_old
+    mov [ks_win_a], rax
+    call ks_read_wnd
+    jc .try_old
+    mov ebx, -14336
+    call ks_cicn
+    mov rcx, [ks_win_a]         ; the inactive one must have the same size
+    test rax, rax
+    jz .same
+    mov edx, [rax]
+    cmp edx, [rcx]
+    jne .same
+    mov edx, [rax + 4]
+    cmp edx, [rcx + 4]
+    je .inact
+.same:
+    mov rax, rcx
+.inact:
+    mov [ks_win_i], rax
+    mov dword [ks_kind], 1
+    jmp .parts
+.try_old:
+    mov qword [ks_win_a], 0
+    mov ebx, -14332
+    call ks_cicn
+    test rax, rax
+    jz .parts
+    mov [ks_close_a], rax
+    mov ebx, -14336
+    call ks_cicn
+    mov [ks_close_i], rax
+    mov ebx, -14331
+    call ks_cicn
+    test rax, rax
+    jnz .stripes
+    mov ebx, -14331
+    call ks_ppat
+.stripes:
+    mov [ks_stripes], rax
+    mov dword [ks_kind], 2
+
+.parts:
+    mov ebx, 17                 ; desktop pattern
+    call ks_ppat
+    mov [ks_desk], rax
+    mov ebx, -12240             ; menu bar
+    call ks_cicn
+    mov [ks_menu], rax
+    mov ebx, -12240
+    call ks_cinf_corner
+    mov [ks_menu_c], eax
+    mov ebx, -12288
+    call ks_ppat
+    mov [ks_menu_pat], rax
+    mov ebx, -12288
+    call ks_cicn
+    mov [ks_menu_ovl], rax
+    mov ebx, -9791              ; status placard
+    call ks_cicn
+    mov [ks_plac], rax
+    mov ebx, -9791
+    call ks_cinf_corner
+    mov [ks_plac_c], eax
+
+    ; ---- panel colour
+    mov eax, -1
+    cmp dword [ks_kind], 1
+    jne .pane2
+    mov ecx, [ks_ct_l]
+    add ecx, [ks_ct_r]
+    shr ecx, 1
+    mov edx, [ks_ct_t]
+    add edx, [ks_ct_b]
+    shr edx, 1
+    mov rax, [ks_win_a]
+    call ks_px
+    test eax, 0xFF000000
+    jz .pane2
+    and eax, 0xFFFFFF
+    jmp .pane_ok
+.pane2:
+    call ks_dctb_content
+    cmp eax, -1
+    jne .pane_ok
+    mov eax, 0xFFFFFF
+.pane_ok:
+    mov [tc_panel], eax
+    mov r12d, eax               ; panel
+
+    ; ---- selection
+    mov r13d, -1                ; selection colour
+    mov r14d, -1                ; its text
+    mov ebx, -12236
+    call ks_cicn
+    test rax, rax
+    jz .sel_old
+    mov r15, rax
+    mov ebx, -12236
+    mov edx, 6
+    call ks_cinf_px
+    mov r13d, eax
+    mov rax, r15
+    mov ebx, -12236
+    mov edx, 10
+    call ks_cinf_px
+    mov r14d, eax
+    cmp r13d, -1
+    jne .sel_done
+    mov rax, r15
+    call ks_avg
+    mov r13d, eax
+    jmp .sel_done
+.sel_old:
+    mov ebx, -12287
+    call ks_ppat
+    test rax, rax
+    jnz .sel_avg
+    mov ebx, -12287
+    call ks_cicn
+.sel_avg:
+    call ks_avg
+    mov r13d, eax
+.sel_done:
+    cmp r13d, -1
+    jne .sel_have
+    mov r13d, 0x333399
+.sel_have:
+    and r13d, 0xFFFFFF
+    mov eax, r13d               ; different enough from the panel?
+    call ks_lum
+    mov ecx, eax
+    mov eax, r12d
+    call ks_lum
+    sub ecx, eax
+    jns .sd
+    neg ecx
+.sd:
+    cmp ecx, 24
+    jae .sel_ok
+    mov r13d, 0x333399
+    cmp eax, 100
+    jae .sel_ok
+    mov r13d, 0xB0B8FF
+.sel_ok:
+    mov [tc_sel], r13d
+    mov eax, r14d
+    cmp eax, -1
+    jne .st
+    xor eax, eax
+.st:
+    mov ebx, r13d
+    call ks_fixtext
+    mov [tc_seltext], eax
+
+    ; ---- text colours from the panel's brightness
+    mov eax, r12d
+    call ks_lum
+    cmp eax, 128
+    jb .dark
+    mov dword [tc_text], 0x000000
+    mov dword [tc_prog], 0x006A00
+    jmp .tc
+.dark:
+    mov dword [tc_text], 0xF0F0F0
+    mov dword [tc_prog], 0x8CF08A
+.tc:
+    mov esi, [tc_text]
+    mov edi, r12d
+    mov eax, 110
+    call lerp
+    mov [tc_dim], eax
+    mov eax, r13d               ; accent: the selection colour, if readable
+    mov ebx, r12d
+    call ks_lum
+    push rax
+    mov eax, r12d
+    call ks_lum
+    pop rcx
+    sub ecx, eax
+    jns .ad
+    neg ecx
+.ad:
+    mov eax, r13d
+    cmp ecx, 90
+    jae .accent
+    mov esi, r13d
+    mov edi, [tc_text]
+    mov eax, 170
+    call lerp
+.accent:
+    mov [tc_brass], eax
+    mov [tc_mark], eax
+    mov [tc_bigtime], eax
+    mov [tc_bigshadow], r12d
+    mov esi, r12d
+    mov edi, r13d
+    mov eax, 110
+    call lerp
+    mov [tc_sel_off], eax
+    mov esi, r12d
+    mov edi, [tc_text]
+    mov eax, 70
+    call lerp
+    mov [tc_sep], eax
+    mov esi, r12d
+    mov edi, [tc_text]
+    mov eax, 40
+    call lerp
+    mov [tc_track], eax
+    mov [tc_thumb], r13d
+    mov esi, r13d
+    mov edi, 0xFFFFFF
+    mov eax, 100
+    call lerp
+    mov [tc_thumbhi], eax
+
+    ; ---- desktop, menu bar and status bar colours
+    mov rax, [ks_desk]
+    call ks_avg
+    cmp eax, -1
+    jne .dk
+    mov eax, KS_DESK_DEFAULT
+.dk:
+    mov [ks_desk_col], eax
+    mov rax, [ks_menu]          ; menu bar
+    test rax, rax
+    jnz .mbg
+    mov rax, [ks_menu_pat]
+.mbg:
+    call ks_avg
+    cmp eax, -1
+    jne .mb
+    mov eax, 0xEEEEEE
+.mb:
+    mov r15d, eax
+    mov rax, [ks_menu]          ; the scheme's own background sample
+    test rax, rax
+    jz .mbc
+    mov ebx, -12240
+    mov edx, 6
+    call ks_cinf_px
+    cmp eax, -1
+    je .mbc
+    mov r15d, eax
+.mbc:
+    mov [ks_menu_col], r15d
+    xor eax, eax
+    mov rcx, [ks_menu]
+    test rcx, rcx
+    jz .mt
+    mov rax, rcx
+    mov ebx, -12240
+    mov edx, 10
+    call ks_cinf_px
+    cmp eax, -1
+    jne .mt
+    xor eax, eax
+.mt:
+    mov ebx, r15d
+    call ks_fixtext
+    mov [ks_menu_text], eax
+    mov rax, [ks_plac]          ; status bar
+    test rax, rax
+    jz .sb_menu
+    call ks_avg
+    mov r15d, eax
+    mov rax, [ks_plac]
+    mov ebx, -9791
+    mov edx, 6
+    call ks_cinf_px
+    cmp eax, -1
+    je .sbg
+    mov r15d, eax
+.sbg:
+    mov rax, [ks_plac]
+    mov ebx, -9791
+    mov edx, 10
+    call ks_cinf_px
+    cmp eax, -1
+    jne .sbt
+    xor eax, eax
+.sbt:
+    mov ebx, r15d
+    call ks_fixtext
+    mov [ks_status_text], eax
+    jmp .titles
+.sb_menu:
+    mov eax, [ks_menu_text]
+    mov [ks_status_text], eax
+
+.titles:                        ; samples read: clear them out of the bars
+    mov rax, [ks_menu]
+    mov ebx, -12240
+    call ks_fix_sample
+    mov rax, [ks_plac]
+    mov ebx, -9791
+    call ks_fix_sample
+                                ; title bar colours of older schemes
+    mov eax, r13d
+    mov [ks_band_a], eax
+    mov esi, r13d
+    mov edi, r12d
+    mov eax, 160
+    call lerp
+    mov [ks_band_i], eax
+    mov dword [ks_fc], 0x000000
+    cmp dword [ks_kind], 2
+    jne .done
+    mov rax, [ks_close_a]
+    xor ecx, ecx
+    xor edx, edx
+    call ks_px
+    test eax, 0xFF000000
+    jz .fc
+    and eax, 0xFFFFFF
+    mov [ks_fc], eax
+.fc:
+    mov rax, [ks_close_a]
+    mov ecx, 1
+    mov edx, [rax + 4]
+    shr edx, 1
+    call ks_px
+    test eax, 0xFF000000
+    jz .bi
+    and eax, 0xFFFFFF
+    mov [ks_band_a], eax
+.bi:
+    mov rax, [ks_close_i]
+    mov ecx, 1
+    test rax, rax
+    jz .done
+    mov edx, [rax + 4]
+    shr edx, 1
+    call ks_px
+    test eax, 0xFF000000
+    jz .done
+    and eax, 0xFFFFFF
+    mov [ks_band_i], eax
+.done:
+    RESTORE
+    ret
+
+; ---- stretching: source segments -> a map from target to source positions -----
+
+; RSI = list of (part, end) dword pairs, ECX = pairs, EDX = source size.
+; -> EAX = segments in the workspace (16 bytes: start, length, kind, target
+; length; kind 0 fixed, 1 tiled, 2 title). EBX = 1 if any piece stretches.
+ks_segs_list:
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    mov rdi, [ks_ws]
+    add rdi, WS_SEGS
+    xor eax, eax                ; segments
+    xor ebx, ebx
+    xor r8d, r8d                ; start of the next piece
+.l:
+    test ecx, ecx
+    jz .tail
+    mov r9d, [rsi + 4]          ; end
+    cmp r9d, edx
+    jle .e
+    mov r9d, edx
+.e:
+    cmp r9d, r8d
+    jle .next
+    cmp eax, 60
+    jae .next
+    mov [rdi], r8d
+    push r9
+    sub r9d, r8d
+    mov [rdi + 4], r9d
+    pop r9
+    push rcx
+    mov ecx, [rsi]              ; part
+    xor r10d, r10d
+    cmp ecx, 5
+    jne .k8
+    mov r10d, 2
+    mov ebx, 1
+    jmp .kd
+.k8:
+    cmp ecx, 8
+    je .tile
+    cmp ecx, 11
+    jl .kd
+.tile:
+    mov r10d, 1
+    mov ebx, 1
+.kd:
+    pop rcx
+    mov [rdi + 8], r10d
+    add rdi, 16
+    inc eax
+    mov r8d, r9d
+.next:
+    add rsi, 8
+    dec ecx
+    jmp .l
+.tail:
+    cmp r8d, edx                ; the rest stays as it is
+    jge .done
+    mov [rdi], r8d
+    mov ecx, edx
+    sub ecx, r8d
+    mov [rdi + 4], ecx
+    mov dword [rdi + 8], 0
+    inc eax
+.done:
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    ret
+
+; EAX = a, EBX = b, EDX = source size: fixed [0, a), tiled [a, b), fixed
+; [b, size) -> EAX = 3 segments
+ks_segs3:
+    push rcx
+    push rdi
+    cmp ebx, edx
+    jle .b
+    mov ebx, edx
+.b:
+    cmp eax, ebx
+    jl .ok
+    mov eax, edx                ; nothing sensible: tile the middle pixel
+    shr eax, 1
+    lea ebx, [eax + 1]
+.ok:
+    mov rdi, [ks_ws]
+    add rdi, WS_SEGS
+    mov dword [rdi], 0
+    mov [rdi + 4], eax
+    mov dword [rdi + 8], 0
+    mov [rdi + 16], eax
+    mov ecx, ebx
+    sub ecx, eax
+    mov [rdi + 20], ecx
+    mov dword [rdi + 24], 1
+    mov [rdi + 32], ebx
+    mov ecx, edx
+    sub ecx, ebx
+    mov [rdi + 36], ecx
+    mov dword [rdi + 40], 0
+    mov eax, 3
+    pop rdi
+    pop rcx
+    ret
+
+; RDI = map, EDX = target length, EAX = segments, ECX = room the title
+; needs (0 if none). Fills the map; ks_title_x/w = where the title piece went.
+ks_map:
+    SAVE
+    mov r12, rdi
+    mov r13d, edx
+    mov r14d, eax
+    mov r15d, ecx
+    mov dword [ks_title_w], 0
+    mov dword [ks_title_x], 0
+    mov rsi, [ks_ws]
+    add rsi, WS_SEGS
+    xor r8d, r8d                ; fixed
+    xor r9d, r9d                ; tiled
+    xor r10d, r10d              ; title segment (pointer) or 0
+    xor ecx, ecx
+    mov rdi, rsi
+.sum:
+    cmp ecx, r14d
+    jae .summed
+    mov eax, [rdi + 4]
+    cmp dword [rdi + 8], 1
+    je .s1
+    cmp dword [rdi + 8], 2
+    je .s2
+    add r8d, eax
+    jmp .sn
+.s1:
+    add r9d, eax
+    jmp .sn
+.s2:
+    mov r10, rdi
+.sn:
+    add rdi, 16
+    inc ecx
+    jmp .sum
+.summed:
+    mov ebx, r13d               ; room left for tiled and title pieces
+    sub ebx, r8d
+    test r10, r10
+    jz .tiles
+    mov eax, [r10 + 4]          ; the title: its own size or what it needs
+    cmp eax, r15d
+    jge .tw
+    mov eax, r15d
+.tw:
+    cmp eax, ebx
+    jle .tw2
+    mov eax, ebx
+.tw2:
+    test eax, eax
+    jns .tw3
+    xor eax, eax
+.tw3:
+    test r9d, r9d               ; nothing else stretches: it takes it all
+    jnz .tw4
+    mov eax, ebx
+    test eax, eax
+    jns .tw4
+    xor eax, eax
+.tw4:
+    mov [r10 + 12], eax
+    sub ebx, eax
+.tiles:
+    test ebx, ebx
+    jns .t0
+    xor ebx, ebx
+.t0:
+    xor ecx, ecx
+    mov rdi, rsi
+    xor r11d, r11d              ; given out so far
+.dist:
+    cmp ecx, r14d
+    jae .fill
+    mov eax, [rdi + 4]
+    cmp dword [rdi + 8], 0
+    je .fixed
+    cmp dword [rdi + 8], 2
+    je .dn
+    test r9d, r9d
+    jz .dn
+    imul eax, ebx               ; its share of the room
+    xor edx, edx
+    div r9d
+    mov [rdi + 12], eax
+    add r11d, eax
+    mov [ks_last_tile], rdi
+    jmp .dn
+.fixed:
+    mov [rdi + 12], eax
+.dn:
+    add rdi, 16
+    inc ecx
+    jmp .dist
+.fill:
+    test r9d, r9d               ; rounding: the last tiled piece gets the rest
+    jz .f0
+    mov rdi, [ks_last_tile]
+    mov eax, ebx
+    sub eax, r11d
+    add [rdi + 12], eax
+.f0:
+    xor r8d, r8d                ; target position
+    xor ecx, ecx
+    mov rdi, rsi
+    xor ebp, ebp                ; last source position
+.seg:
+    cmp ecx, r14d
+    jae .pad
+    mov r9d, [rdi]              ; start
+    mov r10d, [rdi + 4]         ; length
+    mov r11d, [rdi + 12]        ; target length
+    cmp dword [rdi + 8], 2
+    jne .k
+    mov [ks_title_x], r8d
+    mov [ks_title_w], r11d
+.k:
+    xor ebx, ebx
+.px:
+    cmp ebx, r11d
+    jae .segn
+    cmp r8d, r13d
+    jae .done
+    mov eax, ebx
+    cmp dword [rdi + 8], 0
+    jne .tile
+    cmp eax, r10d
+    jb .put
+    lea eax, [r10d - 1]
+    jmp .put
+.tile:
+    xor edx, edx
+    div r10d
+    mov eax, edx
+.put:
+    add eax, r9d
+    mov ebp, eax
+    mov [r12 + r8 * 4], eax
+    inc r8d
+    inc ebx
+    jmp .px
+.segn:
+    add rdi, 16
+    inc ecx
+    jmp .seg
+.pad:
+    cmp r8d, r13d
+    jae .done
+    mov [r12 + r8 * 4], ebp
+    inc r8d
+    jmp .pad
+.done:
+    RESTORE
+    ret
+
+; Draw RAX = image at R8D, R9D (may be negative), size R10D x R11D, through
+; the row map and column maps in the workspace: source rows above ks_split_t
+; use the top map, rows from ks_split_b on the bottom map, the rest the
+; middle one. Transparent pixels are skipped; only columns from ks_clip_x0
+; to ks_clip_x1 are drawn.
+ks_blit:
+    SAVE
+    mov r15, rax
+    mov r12, [ks_ws]
+    xor ebx, ebx                ; target row
+.row:
+    cmp ebx, r11d
+    jae .done
+    lea eax, [r9d + ebx]
+    cmp eax, 0
+    jl .nrow
+    cmp eax, [fb_h]
+    jge .nrow
+    mov r13d, [r12 + WS_ROWMAP + rbx * 4]   ; source row
+    lea r14, [r12 + WS_COLM]
+    cmp r13d, [ks_split_t]
+    jge .nt
+    lea r14, [r12 + WS_COLT]
+.nt:
+    cmp r13d, [ks_split_b]
+    jl .nb
+    lea r14, [r12 + WS_COLB]
+.nb:
+    mov ecx, [r15]
+    imul r13d, ecx
+    lea rbp, [r15 + 8 + r13 * 4]  ; source row
+    push rbx
+    mov ebx, eax
+    xor eax, eax
+    call pixel_addr             ; RDI = row start in the back buffer
+    pop rbx
+    xor ecx, ecx
+.col:
+    cmp ecx, r10d
+    jae .nrow
+    lea eax, [r8d + ecx]
+    cmp eax, [ks_clip_x0]
+    jl .ncol
+    cmp eax, [ks_clip_x1]
+    jge .ncol
+    mov edx, [r14 + rcx * 4]
+    mov edx, [rbp + rdx * 4]
+    test edx, 0xFF000000
+    jz .ncol
+    push rax
+    mov eax, edx
+    call conv
+    mov edx, eax
+    pop rax
+    mov [rdi + rax * 4], edx
+.ncol:
+    inc ecx
+    jmp .col
+.nrow:
+    inc ebx
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; R15 = image: tile it over EAX x, EBX y, ECX w, EDX h (clipped to the
+; screen), anchored at the screen origin
+ks_tile_at:
+    SAVE
+    test r15, r15
+    jz .done
+    mov r8d, eax
+    mov r9d, ebx
+    lea r10d, [eax + ecx]
+    cmp r10d, [fb_w]
+    jle .w
+    mov r10d, [fb_w]
+.w:
+    lea r11d, [ebx + edx]
+    cmp r11d, [fb_h]
+    jle .h
+    mov r11d, [fb_h]
+.h:
+    mov ebx, r9d
+.row:
+    cmp ebx, r11d
+    jge .done
+    mov eax, ebx
+    xor edx, edx
+    div dword [r15 + 4]
+    mov eax, edx
+    imul eax, [r15]
+    lea rsi, [r15 + 8 + rax * 4]  ; pattern row
+    mov eax, r8d
+    call pixel_addr
+    mov ecx, r8d
+.col:
+    cmp ecx, r10d
+    jge .nrow
+    mov eax, ecx
+    xor edx, edx
+    div dword [r15]
+    mov eax, [rsi + rdx * 4]
+    call conv
+    stosd
+    inc ecx
+    jmp .col
+.nrow:
+    inc ebx
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; ---- drawing the desktop with the scheme ---------------------------------------
+
+ks_draw_desktop:
+    SAVE
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    mov edx, [fb_h]
+    mov r15, [ks_desk]
+    test r15, r15
+    jz .solid
+    call ks_tile_at
+    jmp .done
+.solid:
+    mov esi, [ks_desk_col]
+    call fill_rect
+.done:
+    RESTORE
+    ret
+
+; EAX x0, ECX x1 (columns to draw), EBX y, EDX height, R8D = 0 menu bar,
+; 1 status bar: the bar's background
+ks_bar:
+    SAVE
+    mov [ks_clip_x0], eax
+    mov [ks_clip_x1], ecx
+    mov r12d, ebx
+    mov r13d, edx
+    mov rax, [ks_menu]
+    mov r14d, [ks_menu_c]
+    test r8d, r8d
+    jz .img
+    cmp qword [ks_plac], 0
+    je .img
+    mov rax, [ks_plac]
+    mov r14d, [ks_plac_c]
+.img:
+    test rax, rax
+    jz .pattern
+    mov r15, rax
+    mov eax, r14d               ; rows: corner, tiled middle, corner
+    mov ebx, [r15 + 4]
+    sub ebx, r14d
+    mov edx, [r15 + 4]
+    call ks_segs3
+    mov rdi, [ks_ws]
+    add rdi, WS_ROWMAP
+    mov edx, r13d
+    xor ecx, ecx
+    call ks_map
+    mov eax, r14d               ; columns the same way, over the whole width
+    mov ebx, [r15]
+    sub ebx, r14d
+    mov edx, [r15]
+    call ks_segs3
+    mov rdi, [ks_ws]
+    add rdi, WS_COLT
+    mov edx, [fb_w]
+    xor ecx, ecx
+    call ks_map
+    mov dword [ks_split_t], 0x7FFFFFFF
+    mov dword [ks_split_b], 0x7FFFFFFF
+    mov eax, [ks_clip_x0]       ; solid under it (corners may be transparent)
+    mov ebx, r12d
+    mov ecx, [ks_clip_x1]
+    sub ecx, eax
+    mov edx, r13d
+    mov esi, [ks_desk_col]
+    call fill_rect
+    mov rax, r15
+    xor r8d, r8d
+    mov r9d, r12d
+    mov r10d, [fb_w]
+    mov r11d, r13d
+    call ks_blit
+    jmp .done
+.pattern:                       ; older schemes: a pattern, with corners
+    mov eax, [ks_clip_x0]
+    mov ebx, r12d
+    mov ecx, [ks_clip_x1]
+    sub ecx, eax
+    mov edx, r13d
+    mov r15, [ks_menu_pat]
+    test r15, r15
+    jz .plain
+    call ks_tile_at
+    jmp .corners
+.plain:
+    mov esi, [ks_menu_col]
+    call fill_rect
+    test r8d, r8d               ; a dividing line, as on a Mac
+    jnz .top_line
+    lea ebx, [r12d + r13d - 1]
+    jmp .line
+.top_line:
+    mov ebx, r12d
+.line:
+    mov edx, 1
+    xor esi, esi
+    call fill_rect
+.corners:
+    mov r15, [ks_menu_ovl]
+    test r15, r15
+    jz .done
+    test r8d, r8d
+    jnz .done
+    mov r14d, [r15]             ; left half at the left, right half at the right
+    shr r14d, 1
+    xor eax, eax
+    mov ebx, r12d
+    xor ecx, ecx
+    mov edx, r14d
+    call ks_put_part
+    mov ecx, r14d
+    mov edx, [r15]
+    mov eax, [fb_w]
+    sub eax, edx
+    add eax, ecx
+    call ks_put_part
+.done:
+    mov dword [ks_clip_x0], 0
+    mov eax, [fb_w]
+    mov [ks_clip_x1], eax
+    RESTORE
+    ret
+
+; R15 = image: draw its columns ECX..EDX-1 at EAX, EBX (transparent skipped,
+; clipped to ks_clip_x0/x1)
+ks_put_part:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r10d, ecx
+    mov r11d, edx
+    xor r12d, r12d              ; row
+.row:
+    cmp r12d, [r15 + 4]
+    jae .done
+    lea ebx, [r9d + r12d]
+    cmp ebx, [fb_h]
+    jae .done
+    mov ecx, r10d
+.col:
+    cmp ecx, r11d
+    jae .nrow
+    mov eax, r12d
+    imul eax, [r15]
+    add eax, ecx
+    mov edx, [r15 + 8 + rax * 4]
+    test edx, 0xFF000000
+    jz .n
+    lea eax, [r8d + ecx]
+    sub eax, r10d
+    cmp eax, [ks_clip_x0]
+    jl .n
+    cmp eax, [ks_clip_x1]
+    jge .n
+    push rax
+    call pixel_addr
+    pop rax
+    mov eax, edx
+    call conv
+    mov [rdi], eax
+.n:
+    inc ecx
+    jmp .col
+.nrow:
+    inc r12d
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; RAX = image: draw all of it at ECX, EDX (transparent pixels skipped)
+ks_put:
+    test rax, rax
+    jz .r
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push r15
+    mov r15, rax
+    mov eax, ecx
+    mov ebx, edx
+    xor ecx, ecx
+    mov edx, [r15]
+    call ks_put_part
+    pop r15
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+.r:
+    ret
+
+; EAX x, EBX y -> EAX = the back buffer's pixel there as 0xRRGGBB
+ks_peek:
+    push rdi
+    call pixel_addr
+    mov eax, [rdi]
+    call conv                   ; (its own inverse)
+    pop rdi
+    ret
+
+; Window frame drawn with the scheme. Same arguments as frame:
+; EAX x, EBX y, ECX w, EDX h, RSI title, EDI 1 = focused.
+; The content area is (x + 6, y + 30) to (x + w - 6, y + h - 8), as in the
+; built-in look, so the panels' contents line up either way.
+ks_frame:
+    SAVE
+    mov dword [ks_clip_x0], 0
+    mov r8d, [fb_w]
+    mov [ks_clip_x1], r8d
+    add eax, 6
+    mov [kf_cx], eax
+    add ebx, 30
+    mov [kf_cy], ebx
+    sub ecx, 12
+    mov [kf_cw], ecx
+    sub edx, 38
+    mov [kf_ch], edx
+    mov [kf_title], rsi
+    mov [kf_focus], edi
+    mov rdx, rsi
+    call g_strlen
+    shl ecx, 3
+    mov [kf_tw], ecx            ; title width in pixels
+    cmp dword [ks_kind], 1
+    jne .old
+    call ks_frame_new
+    jmp .content
+.old:
+    call ks_frame_old
+.content:
+    mov eax, [kf_cx]
+    mov ebx, [kf_cy]
+    mov ecx, [kf_cw]
+    mov edx, [kf_ch]
+    mov esi, [tc_panel]
+    call fill_rect
+    mov rdx, [kf_title]         ; the title, readable on what is behind it
+    mov ecx, [kf_tmax]
+    cmp ecx, 0
+    jle .done
+    mov eax, [kf_tw]
+    shr eax, 3
+    cmp eax, ecx
+    jbe .tl
+    mov eax, ecx
+.tl:
+    mov r12d, eax               ; characters shown
+    shl eax, 3
+    mov ecx, [kf_tx]
+    shr eax, 1
+    sub ecx, eax                ; left edge for centring
+    mov r13d, ecx
+    mov eax, [kf_tx]
+    mov ebx, [kf_ty]
+    add ebx, 8
+    call ks_peek
+    mov ebx, eax
+    push rbx
+    mov eax, 0x000000
+    call ks_fixtext
+    pop rbx
+    cmp dword [kf_focus], 0
+    jne .tc
+    mov esi, eax                ; inactive: halfway to the background
+    mov edi, ebx
+    mov eax, 110
+    call lerp
+.tc:
+    mov esi, eax
+    mov eax, r13d
+    mov ebx, [kf_ty]
+    mov ecx, r12d
+    call text_n
+.done:
+    RESTORE
+    ret
+
+ks_frame_new:
+    SAVE
+    mov r15, [ks_win_a]
+    cmp dword [kf_focus], 0
+    jne .img
+    mov r15, [ks_win_i]
+.img:
+    mov eax, [kf_cx]            ; outer rectangle from the content rectangle
+    sub eax, [ks_ct_l]
+    mov [kf_ox], eax
+    mov eax, [kf_cy]
+    sub eax, [ks_ct_t]
+    mov [kf_oy], eax
+    mov eax, [r15]
+    sub eax, [ks_ct_r]
+    add eax, [ks_ct_l]
+    add eax, [kf_cw]
+    mov [kf_ow], eax
+    mov eax, [r15 + 4]
+    sub eax, [ks_ct_b]
+    add eax, [ks_ct_t]
+    add eax, [kf_ch]
+    mov [kf_oh], eax
+    ; rows
+    lea rsi, [ks_list_left]
+    mov ecx, [ks_n_left]
+    mov edx, [r15 + 4]
+    call ks_segs_list
+    test ebx, ebx
+    jnz .rows
+    mov eax, [ks_ct_t]
+    mov ebx, [ks_ct_b]
+    mov edx, [r15 + 4]
+    call ks_segs3
+.rows:
+    mov rdi, [ks_ws]
+    add rdi, WS_ROWMAP
+    mov edx, [kf_oh]
+    xor ecx, ecx
+    call ks_map
+    ; middle columns
+    mov eax, [ks_ct_l]
+    mov ebx, [ks_ct_r]
+    mov edx, [r15]
+    call ks_segs3
+    mov rdi, [ks_ws]
+    add rdi, WS_COLM
+    mov edx, [kf_ow]
+    xor ecx, ecx
+    call ks_map
+    ; bottom columns
+    lea rsi, [ks_list_bot]
+    mov ecx, [ks_n_bot]
+    mov edx, [r15]
+    call ks_segs_list
+    test ebx, ebx
+    jnz .bot
+    mov eax, [ks_ct_l]
+    mov ebx, [ks_ct_r]
+    mov edx, [r15]
+    call ks_segs3
+.bot:
+    mov rdi, [ks_ws]
+    add rdi, WS_COLB
+    mov edx, [kf_ow]
+    xor ecx, ecx
+    call ks_map
+    ; top columns, with room for the title
+    lea rsi, [ks_list_top]
+    mov ecx, [ks_n_top]
+    mov edx, [r15]
+    call ks_segs_list
+    test ebx, ebx
+    jnz .top
+    mov eax, [ks_ct_l]
+    mov ebx, [ks_ct_r]
+    mov edx, [r15]
+    call ks_segs3
+.top:
+    mov rdi, [ks_ws]
+    add rdi, WS_COLT
+    mov edx, [kf_ow]
+    mov ecx, [kf_tw]
+    add ecx, 16
+    call ks_map
+    mov eax, [ks_ct_t]
+    mov [ks_split_t], eax
+    mov eax, [ks_ct_b]
+    mov [ks_split_b], eax
+    mov rax, r15
+    mov r8d, [kf_ox]
+    mov r9d, [kf_oy]
+    mov r10d, [kf_ow]
+    mov r11d, [kf_oh]
+    call ks_blit
+    ; where the title goes
+    mov eax, [ks_title_w]
+    test eax, eax
+    jz .no_slot
+    sub eax, 8
+    shr eax, 3
+    mov [kf_tmax], eax
+    mov eax, [ks_title_w]
+    shr eax, 1
+    add eax, [ks_title_x]
+    jmp .tx
+.no_slot:
+    mov eax, [kf_ow]
+    sub eax, 120
+    shr eax, 3
+    mov [kf_tmax], eax
+    mov eax, [kf_ow]
+    shr eax, 1
+.tx:
+    add eax, [kf_ox]
+    mov [kf_tx], eax
+    mov eax, [ks_ct_t]          ; title row: middle of the title rectangle
+    shr eax, 1
+    cmp dword [ks_has_title], 0
+    je .ty
+    mov eax, [ks_tt_t]
+    add eax, [ks_tt_b]
+    shr eax, 1
+.ty:
+    sub eax, 8                  ; text row, kept inside the visible
+    mov ecx, [kf_oh]            ; (not see-through) part of the picture
+    sub ecx, 16
+    sub ecx, [ks_marg + 12]
+    cmp eax, ecx
+    jle .ty_hi
+    mov eax, ecx
+.ty_hi:
+    cmp eax, [ks_marg + 4]
+    jge .ty_lo
+    mov eax, [ks_marg + 4]
+.ty_lo:
+    add eax, [kf_oy]
+    mov [kf_ty], eax
+    RESTORE
+    ret
+
+; Older schemes (and colour-only ones): an outline, a title bar with the
+; scheme's stripes and close box, a border in the title bar's colour
+; -> EAX = title bar height of an older scheme's frame
+ks_old_tbar:
+    push rcx
+    mov eax, 16
+    mov rcx, [ks_stripes]
+    test rcx, rcx
+    jz .s
+    cmp [rcx + 4], eax
+    jbe .s
+    mov eax, [rcx + 4]
+.s:
+    mov rcx, [ks_close_a]       ; both close boxes must fit
+    test rcx, rcx
+    jz .c
+    cmp [rcx + 4], eax
+    jbe .c
+    mov eax, [rcx + 4]
+.c:
+    mov rcx, [ks_close_i]
+    test rcx, rcx
+    jz .ci
+    cmp [rcx + 4], eax
+    jbe .ci
+    mov eax, [rcx + 4]
+.ci:
+    add eax, 4
+    cmp eax, KS_TBAR_MAX
+    jbe .r
+    mov eax, KS_TBAR_MAX
+.r:
+    pop rcx
+    ret
+
+ks_frame_old:
+    SAVE
+    call ks_old_tbar
+    mov r15d, eax
+    mov eax, [kf_cx]
+    sub eax, 2
+    mov [kf_ox], eax
+    mov eax, [kf_cw]
+    add eax, 4
+    mov [kf_ow], eax
+    mov eax, [kf_cy]
+    sub eax, r15d
+    sub eax, 2
+    mov [kf_oy], eax
+    mov eax, [kf_ch]
+    add eax, r15d
+    add eax, 4
+    mov [kf_oh], eax
+    mov r14d, [ks_band_a]
+    mov r13, [ks_close_a]
+    cmp dword [kf_focus], 0
+    jne .act
+    mov r14d, [ks_band_i]
+    mov r13, [ks_close_i]
+.act:
+    mov eax, [kf_ox]            ; outline
+    mov ebx, [kf_oy]
+    mov ecx, [kf_ow]
+    mov edx, [kf_oh]
+    mov esi, [ks_fc]
+    call fill_rect
+    inc eax                     ; border and title bar
+    inc ebx
+    sub ecx, 2
+    sub edx, 2
+    mov esi, r14d
+    call fill_rect
+    mov edx, r15d
+    mov r12d, ebx               ; title bar top
+    cmp dword [kf_focus], 0
+    je .sep
+    mov rax, [ks_stripes]       ; stripes along the title bar
+    test rax, rax
+    jz .sep
+    mov ecx, [rax + 4]          ; stripe height, at most the bar's
+    lea edx, [r15d - 2]
+    cmp ecx, edx
+    jbe .sh
+    mov ecx, edx
+.sh:
+    push rcx
+    mov edx, r15d
+    sub edx, ecx
+    sar edx, 1
+    add edx, r12d
+    pop rcx
+    push r15
+    mov r15, rax
+    mov eax, [kf_ox]
+    add eax, 4
+    mov ebx, edx
+    mov edx, ecx
+    mov ecx, [kf_ow]
+    sub ecx, 8
+    push rbx
+    push rax
+    push rcx
+    mov r8d, eax                ; tile anchored at the bar, transparent kept
+    call ks_tile_alpha
+    pop rcx
+    pop rax
+    pop rbx
+    pop r15
+.sep:
+    mov eax, [kf_ox]            ; line under the title bar
+    inc eax
+    lea ebx, [r12d + r15d]
+    mov ecx, [kf_ow]
+    sub ecx, 2
+    mov edx, 1
+    mov esi, [ks_fc]
+    call fill_rect
+    mov rax, r13                ; close box, if it fits in the bar
+    test rax, rax
+    jz .nobox
+    mov ecx, [rax + 4]
+    cmp ecx, r15d
+    ja .nobox
+    mov ecx, [kf_ox]
+    add ecx, 8
+    mov edx, r15d
+    sub edx, [rax + 4]
+    sar edx, 1
+    add edx, r12d
+    call ks_put
+    jmp .title
+.nobox:
+    mov eax, [kf_ox]            ; a plain box
+    add eax, 8
+    mov ebx, r15d
+    sub ebx, 11
+    shr ebx, 1
+    add ebx, r12d
+    mov ecx, 11
+    mov edx, 11
+    mov esi, [ks_fc]
+    call fill_rect
+    inc eax
+    inc ebx
+    sub ecx, 2
+    sub edx, 2
+    mov esi, r14d
+    call fill_rect
+.title:
+    mov eax, [kf_ow]            ; centred title on a clear patch
+    sub eax, 80
+    shr eax, 3
+    mov [kf_tmax], eax
+    mov eax, [kf_ow]
+    shr eax, 1
+    add eax, [kf_ox]
+    mov [kf_tx], eax
+    mov eax, r15d
+    sub eax, 16
+    sar eax, 1
+    add eax, r12d
+    mov [kf_ty], eax
+    mov eax, [kf_tw]
+    mov ecx, [kf_tmax]
+    shl ecx, 3
+    cmp eax, ecx
+    jbe .pw
+    mov eax, ecx
+.pw:
+    add eax, 16
+    mov ecx, eax
+    shr eax, 1
+    neg eax
+    add eax, [kf_tx]
+    mov ebx, r12d
+    mov edx, r15d
+    mov esi, r14d
+    call fill_rect
+    RESTORE
+    ret
+
+; R15 = image: tile it over EAX x, EBX y, ECX w, EDX h, anchored at R8D, EBX,
+; skipping transparent pixels
+ks_tile_alpha:
+    SAVE
+    mov r9d, ebx
+    lea r10d, [eax + ecx]
+    lea r11d, [ebx + edx]
+    mov r12d, eax
+.row:
+    cmp ebx, r11d
+    jge .done
+    cmp ebx, [fb_h]
+    jge .done
+    mov eax, ebx
+    sub eax, r9d
+    xor edx, edx
+    div dword [r15 + 4]
+    mov eax, edx
+    imul eax, [r15]
+    lea rsi, [r15 + 8 + rax * 4]
+    mov ecx, r12d
+.col:
+    cmp ecx, r10d
+    jge .nrow
+    cmp ecx, [fb_w]
+    jge .nrow
+    mov eax, ecx
+    sub eax, r8d
+    xor edx, edx
+    div dword [r15]
+    mov eax, [rsi + rdx * 4]
+    test eax, 0xFF000000
+    jz .n
+    call conv
+    push rax
+    mov eax, ecx
+    call pixel_addr
+    pop rax
+    mov [rdi], eax
+.n:
+    inc ecx
+    jmp .col
+.nrow:
+    inc ebx
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; =============================================================================
+;  Kaleidoscope schemes, part 4: loading a scheme file, the "theme" command,
+;  and the desktop parts drawn with a scheme
+; =============================================================================
+
+; RSI = name (ASCII, zero-terminated) -> ZF=1 if it ends in .sit, .hqx,
+; .sea or .rsrc (files that may hold Kaleidoscope schemes)
+ks_scheme_ext:
+    push rax
+    push rcx
+    xor ecx, ecx
+.l:
+    cmp byte [rsi + rcx], 0
+    je .e
+    inc ecx
+    jmp .l
+.e:
+    cmp ecx, 5
+    jb .no
+    mov eax, [rsi + rcx - 4]
+    or eax, 0x20202000
+    cmp eax, '.sit'
+    je .r
+    cmp eax, '.hqx'
+    je .r
+    cmp eax, '.sea'
+    je .r
+    cmp eax, 'rsrc'
+    jne .no
+    cmp byte [rsi + rcx - 5], '.'
+    jmp .r
+.no:
+    or ecx, 1                   ; ZF=0
+.r:
+    pop rcx
+    pop rax
+    ret
+
+; RSI = the first bytes of a file, RCX = how many -> CF=1 unless it looks
+; like something a scheme can be in (StuffIt, BinHex, MacBinary,
+; AppleSingle / AppleDouble with a resource fork, a plain resource fork)
+ks_sniff:
+    SAVE
+    cmp rcx, 16
+    jb .no
+    cmp dword [rsi], 'SIT!'
+    je .yes
+    cmp dword [rsi], 'Stuf'
+    jne .n5
+    cmp dword [rsi + 4], 'fIt '
+    je .yes
+.n5:
+    BE32 eax, [rsi]
+    cmp eax, 0x00051600
+    je .apple
+    cmp eax, 0x00051607
+    je .apple
+    cmp eax, 256                ; plain resource fork: data at 256
+    jne .nfork
+    BE32 eax, [rsi + 4]
+    cmp eax, 256
+    ja .yes
+.nfork:
+    cmp rcx, 128
+    jb .hqx
+    cmp byte [rsi], 0           ; MacBinary
+    jne .hqx
+    movzx eax, byte [rsi + 1]
+    test eax, eax
+    jz .hqx
+    cmp eax, 63
+    ja .hqx
+    cmp byte [rsi + 74], 0
+    jne .hqx
+    cmp byte [rsi + 82], 0
+    je .yes
+.hqx:                           ; "(This file must be converted with BinHex"
+    mov rdx, rcx
+    cmp rdx, 2048
+    jbe .h
+    mov edx, 2048
+.h:
+    sub rdx, 10
+    jbe .no
+    xor ebx, ebx
+.hl:
+    cmp dword [rsi + rbx], '(Thi'
+    jne .hn
+    cmp dword [rsi + rbx + 4], 's fi'
+    je .yes
+.hn:
+    inc rbx
+    cmp rbx, rdx
+    jb .hl
+    jmp .no
+.apple:                         ; needs a resource fork with something in it
+    BE16 edx, [rsi + 24]
+    lea rbx, [rsi + 26]
+    lea r8, [rsi + rcx]
+.ae:
+    test edx, edx
+    jz .no
+    lea rax, [rbx + 12]
+    cmp rax, r8
+    ja .no
+    BE32 eax, [rbx]
+    cmp eax, 1                  ; a data fork can hold an archive
+    je .yes
+    cmp eax, 2
+    jne .an
+    BE32 eax, [rbx + 8]
+    cmp eax, 512                ; empty forks are 286 bytes
+    ja .yes
+.an:
+    add rbx, 12
+    dec edx
+    jmp .ae
+.yes:
+    RESTORE
+    clc
+    ret
+.no:
+    RESTORE
+    stc
+    ret
+
+; RSI = full path of a scheme file, ks_want = which scheme in it (0 = first).
+; CF=0: the scheme is in use; RAX = message ("Scheme: NAME (2 of 7)").
+; CF=1: RAX = why not. The look in use stays as it was.
+ks_apply_path:
+    SAVE
+    mov r12, rsi
+    call ks_need_ws
+    jc .nomem
+    cmp qword [ks_pool], 0
+    jne .pool
+    mov ecx, KS_POOL_SIZE
+    call ks_alloc
+    mov [ks_pool], rax
+    test rax, rax
+    jz .nomem
+.pool:
+    mov rsi, r12
+    call resolve_path
+    jc .notfound
+    test dword [res_attr], 0x10
+    jnz .notscheme
+    lea rsi, [canon_buf]
+    lea rdi, [ks_new_path]
+    mov ecx, PATH_MAX - 1
+    rep movsb
+    mov byte [rdi], 0
+    mov rcx, [res_size]
+    cmp rcx, 16
+    jb .notscheme
+    cmp rcx, KS_MAX_FILE
+    ja .toobig
+    mov [ks_filecap], rcx
+    mov [ks_filelen], rcx
+    call ks_alloc
+    test rax, rax
+    jz .nomem
+    mov [ks_file], rax
+    mov rdi, rax
+    mov r13, [ks_filelen]       ; bytes still to read
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    call stream_start
+.read:
+    test r13, r13
+    jz .loaded
+    call stream_next
+    jc .io
+    test rcx, rcx
+    jz .loaded
+    cmp rcx, r13
+    jbe .cp
+    mov rcx, r13
+.cp:
+    sub r13, rcx
+    mov rsi, [clus_buf]
+    rep movsb
+    jmp .read
+.loaded:
+    sub [ks_filelen], r13
+    call .default_name
+    mov rsi, [ks_file]
+    mov rcx, [ks_filelen]
+    call ks_unwrap
+    setc r15b
+    mov r14, rax
+    call .free_file
+    test r15b, r15b
+    jnz .fail
+    mov rbx, [ks_fork]          ; try the new fork, keep the old one for now
+    mov r13, [ks_flen]
+    mov rax, [ks_newfork]
+    mov [ks_fork], rax
+    mov rax, [ks_newlen]
+    mov [ks_flen], rax
+    mov qword [ks_newfork], 0
+    mov eax, 'cicn'
+    call ks_has_type
+    jnc .is_scheme
+    mov eax, 'ppat'
+    call ks_has_type
+    jnc .is_scheme
+    mov eax, 'wnd#'
+    call ks_has_type
+    jnc .is_scheme
+    mov eax, 'dctb'
+    call ks_has_type
+    jnc .is_scheme
+    mov rax, [ks_fork]          ; a resource fork, but not a scheme
+    mov rcx, [ks_flen]
+    call ks_free
+    mov [ks_fork], rbx
+    mov [ks_flen], r13
+    jmp .notscheme
+.is_scheme:
+    mov rax, rbx
+    mov rcx, r13
+    call ks_free
+    call ks_build
+    mov byte [ks_on], 1
+    lea rsi, [ks_new_path]
+    lea rdi, [ks_cur_path]
+    mov ecx, PATH_MAX
+    rep movsb
+    lea rsi, [ks_name]          ; what is in use, kept apart from later tries
+    lea rdi, [ks_cur_name]
+    mov ecx, 64
+    rep movsb
+    mov eax, [ks_want]
+    mov [ks_want_cur], eax
+    mov eax, [ks_nfound]
+    mov [ks_nfound_cur], eax
+    call ks_make_msg
+    RESTORE
+    lea rax, [ks_msg]
+    clc
+    ret
+.io:
+    call .free_file
+    lea r14, [s_ks_io]
+    jmp .fail
+.notfound:
+    lea r14, [s_ks_notfound]
+    jmp .fail
+.toobig:
+    lea r14, [s_ks_toobig]
+    jmp .fail
+.nomem:
+    lea r14, [s_ks_nomem]
+    jmp .fail
+.notscheme:
+    lea r14, [s_ks_notscheme]
+.fail:
+    mov [ks_last_err], r14
+    RESTORE
+    mov rax, [ks_last_err]
+    stc
+    ret
+.free_file:
+    mov rax, [ks_file]
+    mov rcx, [ks_filecap]
+    call ks_free
+    mov qword [ks_file], 0
+    ret
+; the file's own name, until the archive says better
+.default_name:
+    lea rsi, [ks_new_path]
+    mov rdx, rsi
+.dn:
+    lodsb
+    test al, al
+    jz .dn_end
+    cmp al, '/'
+    jne .dn
+    mov rdx, rsi
+    jmp .dn
+.dn_end:
+    lea rcx, [rsi - 1]
+    sub rcx, rdx                ; name length
+    cmp word [rdx], '._'
+    jne .dn_ext
+    add rdx, 2
+    sub rcx, 2
+.dn_ext:                        ; drop an extension of up to 4 letters
+    mov eax, 5
+.dn_dot:
+    cmp rcx, rax
+    jbe .dn_next
+    mov r8, rcx
+    sub r8, rax
+    cmp byte [rdx + r8], '.'
+    je .dn_cut
+.dn_next:
+    dec eax
+    cmp eax, 2
+    jae .dn_dot
+    jmp .dn_set
+.dn_cut:
+    mov rcx, r8
+.dn_set:
+    mov rsi, rdx
+    call ks_set_name
+    ret
+
+; ks_msg = "Scheme: NAME" plus " (I of N)" when the file holds several
+ks_make_msg:
+    SAVE
+    lea rdi, [ks_msg]
+    lea rsi, [s_ks_scheme]
+    call .cat
+    lea rsi, [ks_cur_name]
+    call .cat
+    cmp dword [ks_nfound_cur], 1
+    jbe .end
+    mov al, ' '
+    stosb
+    mov al, '('
+    stosb
+    mov eax, [ks_want_cur]
+    inc eax
+    call itoa_dec
+    lea rsi, [s_of]
+    call .cat
+    mov eax, [ks_nfound_cur]
+    call itoa_dec
+    mov al, ')'
+    stosb
+.end:
+    mov byte [rdi], 0
+    RESTORE
+    ret
+.cat:
+    lodsb
+    test al, al
+    jz .c_end
+    stosb
+    jmp .cat
+.c_end:
+    ret
+
+; Back to AsmOS's own look
+ks_reset:
+    push rcx
+    push rsi
+    push rdi
+    lea rsi, [tc_defaults]
+    lea rdi, [tc_first]
+    mov ecx, tc_last - tc_first
+    rep movsb
+    mov byte [ks_on], 0
+    pop rdi
+    pop rsi
+    pop rcx
+    ret
+
+; Same as ks_apply_path, but entries of an archive that are not schemes
+; (folder icons, add-ons) are passed over for the next one
+ks_apply_skip:
+    push rsi
+.try:
+    mov rsi, [rsp]
+    call ks_apply_path
+    jnc .r
+    lea rsi, [s_ks_notscheme]
+    cmp rax, rsi
+    jne .fail
+    mov esi, [ks_want]
+    inc esi
+    cmp esi, [ks_nfound]
+    jae .fail
+    mov [ks_want], esi
+    jmp .try
+.fail:
+    stc
+.r:
+    pop rsi
+    ret
+
+; RSI = full path: apply the next scheme of that file if it is the one in
+; use, else its first. Same results as ks_apply_path.
+ks_cycle_path:
+    push rdi
+    mov dword [ks_want], 0
+    cmp byte [ks_on], 0
+    je .go
+    lea rdi, [ks_cur_path]
+    call str_icmp
+    jne .go
+    mov edi, [ks_want_cur]
+    inc edi
+    mov [ks_want], edi
+.go:
+    pop rdi
+    call ks_apply_skip
+.r:
+    ret
+
+; ---- "theme" command ---------------------------------------------------------
+;   theme              what is in use
+;   theme FILE [N]     use the first (or Nth) scheme in FILE
+;   theme off          back to the built-in look
+cmd_theme:
+    cmp byte [rsi], 0
+    je .status
+    lea rdi, [ks_arg]
+    xor ecx, ecx
+.w:
+    mov al, [rsi]
+    test al, al
+    jz .wd
+    cmp al, ' '
+    je .wd
+    cmp ecx, PATH_MAX - 1
+    jae .ws
+    mov [rdi + rcx], al
+    inc ecx
+.ws:
+    inc rsi
+    jmp .w
+.wd:
+    mov byte [rdi + rcx], 0
+.sp:
+    cmp byte [rsi], ' '
+    jne .num
+    inc rsi
+    jmp .sp
+.num:
+    xor edx, edx                ; optional number, counting from 1
+.nd:
+    movzx eax, byte [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    ja .nend
+    imul edx, 10
+    add edx, eax
+    inc rsi
+    jmp .nd
+.nend:
+    test edx, edx
+    jz .n0
+    dec edx
+.n0:
+    mov [ks_want], edx
+    lea rsi, [ks_arg]
+    lea rdi, [s_ks_off]
+    call str_icmp
+    je .off
+    lea rdi, [s_ks_default]
+    call str_icmp
+    je .off
+    call need_mount
+    jc .ret
+    lea rsi, [ks_arg]
+    call make_path
+    lea rsi, [path_buf]
+    call ks_apply_skip
+    mov rsi, rax
+    jc .err
+    call con_puts
+    mov al, 10
+    call con_putc
+    lea rsi, [s_ks_seegui]
+    jmp con_puts
+.err:
+    mov eax, 0xFF7070
+    call con_puts_color
+    mov al, 10
+    jmp con_putc
+.off:
+    call ks_reset
+    lea rsi, [s_ks_builtin_on]
+    call con_puts
+    mov al, 10
+    jmp con_putc
+.status:
+    cmp byte [ks_on], 0
+    je .st_builtin
+    call ks_make_msg
+    lea rsi, [ks_msg]
+    call con_puts
+    lea rsi, [s_ks_from]
+    call con_puts
+    lea rsi, [ks_cur_path]
+    call con_puts
+    mov al, 10
+    call con_putc
+    jmp .usage
+.st_builtin:
+    lea rsi, [s_ks_builtin]
+    call con_puts
+.usage:
+    lea rsi, [s_ks_usage]
+    jmp con_puts
+.ret:
+    ret
+
+; ---- desktop parts drawn with the scheme ----------------------------------------
+
+ks_topbar:
+    SAVE
+    xor eax, eax
+    mov ecx, [fb_w]
+    xor ebx, ebx
+    mov edx, TOPBAR_H
+    xor r8d, r8d
+    call ks_bar
+    mov eax, 14                 ; the brand in bold, then the menu
+    mov ebx, 8
+    lea rdx, [s_g_brand]
+    mov esi, [ks_menu_text]
+    mov ecx, 40
+    call text_n
+    inc eax
+    call text_n
+    mov eax, 70
+    lea rdx, [s_g_menu]
+    mov ecx, [fb_w]
+    sub ecx, 70 + 330
+    shr ecx, 3
+    call text_n
+    RESTORE
+    ret
+
+ks_botbar:
+    SAVE
+    xor eax, eax
+    mov ecx, [fb_w]
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H
+    mov edx, BOTBAR_H
+    mov r8d, 1
+    call ks_bar
+    mov r12d, [fb_w]            ; room for text, in characters
+    sub r12d, 24
+    shr r12d, 3
+    mov rdx, [g_msg]            ; message on the right
+    test rdx, rdx
+    jz .hints
+    call g_strlen
+    cmp ecx, r12d
+    jbe .ml
+    mov ecx, r12d
+.ml:
+    mov r13d, ecx
+    lea eax, [ecx * 8]
+    neg eax
+    add eax, [fb_w]
+    sub eax, 14
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H - 6
+    mov esi, [ks_status_text]
+    call text_n
+    sub r12d, r13d
+    sub r12d, 3
+    jle .done
+.hints:
+    lea rdx, [s_g_hints]
+    cmp byte [g_view], 0
+    je .h
+    lea rdx, [s_g_vhints]
+.h:
+    mov eax, 12
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H - 6
+    mov esi, [ks_status_text]
+    mov ecx, r12d
+    call text_n
+.done:
+    RESTORE
+    ret
+
+; The date and time at the right end of the menu bar
+ks_clockbar:
+    SAVE
+    call begin_draw
+    mov eax, [fb_w]
+    sub eax, 8 * 8 + 24
+    mov r12d, eax               ; time x
+    lea rdx, [g_dstr]
+    call g_strlen
+    lea eax, [ecx * 8 + 14]
+    neg eax
+    add eax, r12d
+    mov r14d, eax               ; date x
+    lea r13d, [eax - 4]
+    mov eax, r13d
+    mov ecx, [fb_w]
+    xor ebx, ebx
+    mov edx, TOPBAR_H
+    xor r8d, r8d
+    call ks_bar
+    mov eax, r14d
+    mov ebx, 8
+    lea rdx, [g_dstr]
+    mov esi, [ks_menu_text]
+    mov ecx, 20
+    call text_n
+    lea eax, [r12d + 6]
+    lea rdx, [g_tstr]
+    mov ecx, 8
+    call text_n
+    mov eax, r13d
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    sub ecx, eax
+    mov edx, TOPBAR_H
+    call end_draw
+    RESTORE
+    ret
+
+; ---- launcher entries for schemes ------------------------------------------------
+
+; The selected launcher entry is a scheme file (or the built-in look):
+; Enter applies it, Enter again goes to the next scheme in the same file.
+ks_gui_entry:
+    SAVE
+    mov eax, [g_psel]
+    imul r12, rax, G_PENT
+    add r12, [g_progs]
+    cmp byte [r12 + G_PKIND], PK_BUILTIN
+    je .builtin
+    call .loading
+    mov rsi, r12
+    jmp .apply
+; RSI = name of a scheme file in the current folder (from the file list)
+.file:
+    SAVE
+    call make_path
+    call .loading
+    lea rsi, [path_buf]
+    jmp .apply
+.loading:
+    lea rax, [s_ks_loading]     ; this can take a moment
+    mov [g_msg], rax
+    call begin_draw
+    call draw_bottombar
+    xor eax, eax
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H
+    mov ecx, [fb_w]
+    mov edx, BOTBAR_H
+    call end_draw
+    ret
+.apply:
+    call ks_cycle_path
+    mov [g_msg], rax
+    jmp .relayout
+.builtin:
+    call ks_reset
+    lea rax, [s_ks_builtin_on]
+    mov [g_msg], rax
+.relayout:
+    call gui_layout
+    mov eax, [g_flrows]         ; keep the selections in view
+    mov ecx, [g_sel]
+    sub ecx, eax
+    inc ecx
+    cmp ecx, [g_top]
+    jle .f_ok
+    mov [g_top], ecx
+.f_ok:
+    mov eax, [g_plrows]
+    mov ecx, [g_psel]
+    sub ecx, eax
+    inc ecx
+    cmp ecx, [g_ptop]
+    jle .p_ok
+    mov [g_ptop], ecx
+.p_ok:
+    mov byte [g_redraw], 2
+    RESTORE
+    ret
+
+; R10 = launcher entry -> RDX = its description
+ks_entry_desc:
+    cmp byte [r10 + G_PKIND], PK_BUILTIN
+    je .builtin
+    cmp byte [ks_on], 0
+    je .other
+    push rsi
+    push rdi
+    mov rsi, r10
+    lea rdi, [ks_cur_path]
+    call str_icmp
+    pop rdi
+    pop rsi
+    jne .other
+    lea rdx, [s_ks_d_current]
+    cmp dword [ks_nfound_cur], 1
+    jbe .r
+    lea rdx, [s_ks_d_current_n]
+    ret
+.other:
+    lea rdx, [s_ks_d_scheme]
+    ret
+.builtin:
+    lea rdx, [s_ks_d_builtin]
+    cmp byte [ks_on], 0
+    jne .r
+    lea rdx, [s_ks_d_builtin_on]
+.r:
+    ret
+
+; A colour swatch icon for scheme entries: EAX x, EBX y
+ks_icon:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov ecx, 15
+    mov edx, 15
+    mov esi, 0x101010
+    call fill_rect
+    lea eax, [r8d + 1]
+    lea ebx, [r9d + 1]
+    mov ecx, 6
+    mov edx, 6
+    mov esi, 0xE04A3C
+    call fill_rect
+    add eax, 7
+    mov esi, 0xF2C230
+    call fill_rect
+    add ebx, 7
+    mov esi, 0x3C78D8
+    call fill_rect
+    sub eax, 7
+    mov esi, 0x5CB848
+    call fill_rect
+    RESTORE
+    ret
+
+%ifdef KS_TEST
+; ---- "kstest FOLDER": load every scheme in every file of a folder and report
+; on the serial port (name, size and CRC-32 of the unpacked resource fork,
+; kind of look), drawing each one. For checking the decoders against a corpus.
+KST_MAX equ 8192
+
+cmd_kstest:
+    call need_mount
+    jc .ret
+    cmp byte [rsi], 0
+    je .ret
+    call resolve_arg
+    jc .ret
+    test dword [res_attr], 0x10
+    jz .ret
+    lea rsi, [canon_buf]
+    lea rdi, [kst_folder]
+    mov ecx, PATH_MAX
+    rep movsb
+    mov ecx, KST_MAX * 256
+    call ks_alloc
+    mov [kst_names], rax
+    test rax, rax
+    jz .ret
+    mov dword [kst_n], 0
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    lea r15, [kst_cb]
+    call dir_iter
+    call crc_init
+    mov byte [defer_flush], 0
+    call ks_reset               ; the built-in look first
+    lea rsi, [s_kst_builtin]
+    call ser_puts
+    call kst_fit
+    mov al, 10
+    call ser_putc
+    xor r12d, r12d
+.file:
+    cmp r12d, [kst_n]
+    jae .done
+    mov dword [ks_want], 0
+.scheme:
+    imul r13, r12, 256
+    add r13, [kst_names]
+    mov rsi, r13
+    call ks_apply_path
+    setc bl
+    mov r14, rax
+    lea rsi, [s_kst_tag]
+    call ser_puts
+    mov rsi, r13
+    call ser_puts
+    mov al, 9
+    call ser_putc
+    mov eax, [ks_want]
+    inc eax
+    call ser_dec
+    mov al, '/'
+    call ser_putc
+    mov eax, [ks_nfound]
+    call ser_dec
+    mov al, 9
+    call ser_putc
+    test bl, bl
+    jnz .err
+    mov rax, [ks_flen]
+    call ser_dec
+    mov al, 9
+    call ser_putc
+    mov rsi, [ks_fork]
+    mov rcx, [ks_flen]
+    call crc32
+    call ser_hex8
+    mov al, 9
+    call ser_putc
+    mov eax, [ks_kind]
+    call ser_dec
+    mov al, 9
+    call ser_putc
+    lea rsi, [ks_name]
+    call ser_puts
+    call kst_draw
+    call kst_fit
+    mov al, 10
+    call ser_putc
+    jmp .next
+.err:
+    lea rsi, [s_kst_err]
+    call ser_puts
+    mov rsi, r14
+    call ser_puts
+    mov al, 10
+    call ser_putc
+.next:
+    mov eax, [ks_want]
+    inc eax
+    cmp eax, [ks_nfound]
+    jae .next_file
+    mov [ks_want], eax
+    jmp .scheme
+.next_file:
+    inc r12d
+    jmp .file
+.done:
+    lea rsi, [s_kst_done]
+    call ser_puts
+    mov rax, [kst_names]
+    mov ecx, KST_MAX * 256
+    call ks_free
+    call ks_reset
+    call draw_desktop
+    call con_clear
+.ret:
+    ret
+
+kst_cb:
+    SAVE
+    test dword [ent_attr], 0x10
+    jnz .r
+    mov eax, [kst_n]
+    cmp eax, KST_MAX
+    jae .stop
+    imul rdi, rax, 256
+    add rdi, [kst_names]
+    lea rsi, [kst_folder]
+    xor ecx, ecx
+.f:
+    lodsb
+    test al, al
+    jz .fe
+    stosb
+    inc ecx
+    jmp .f
+.fe:
+    mov al, '/'
+    stosb
+    inc ecx
+    lea rsi, [ent_name]
+.n:
+    lodsb
+    stosb
+    test al, al
+    jz .ne
+    inc ecx
+    cmp ecx, 254
+    jb .n
+    mov byte [rdi], 0
+.ne:
+    inc dword [kst_n]
+.r:
+    RESTORE
+    clc
+    ret
+.stop:
+    RESTORE
+    stc
+    ret
+
+; Window spacing check: lay the desktop out, draw each window alone on a
+; key colour and find what it really covered. Prints, tab-separated,
+; "FIT", the most any drawing reaches outside its window's outer rectangle
+; (must be 0: windows are G_GAP apart) and the most room left unused on
+; one side (0 = exactly G_GAP between what is drawn).
+KST_KEY equ 0xFE01FE
+kst_fit:
+    SAVE
+    call gui_layout
+    xor r12d, r12d              ; worst overflow
+    xor r13d, r13d              ; worst slack
+    lea rsi, [g_fo]
+    lea rdi, [g_fx]
+    lea rdx, [s_g_files]
+    mov r8d, 1
+    call .one
+    lea rsi, [g_co]
+    lea rdi, [g_cx]
+    lea rdx, [s_g_clock]
+    xor r8d, r8d
+    call .one
+    lea rsi, [g_po]
+    lea rdi, [g_px]
+    lea rdx, [s_g_progs]
+    xor r8d, r8d
+    call .one
+    lea rsi, [s_kst_fit]
+    call ser_puts
+    mov eax, r12d
+    call ser_dec
+    mov al, 9
+    call ser_putc
+    mov eax, r13d
+    call ser_dec
+    RESTORE
+    ret
+; RSI outer rect, RDI frame args, RDX title, R8D focus
+.one:
+    push rsi
+    push rdx
+    push r8
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    mov edx, [fb_h]
+    mov esi, KST_KEY
+    call fill_rect
+    pop r8
+    pop rdx
+    mov eax, [rdi]
+    mov ebx, [rdi + 4]
+    mov ecx, [rdi + 8]
+    push rdx
+    mov edx, [rdi + 12]
+    pop rsi
+    push rdi
+    mov edi, r8d
+    call frame
+    pop rdi
+    pop rsi
+    mov eax, KST_KEY
+    call conv
+    mov r15d, eax               ; key in screen format
+    mov r8d, [fb_w]             ; bounding box x0, y0, x1, y1
+    mov r9d, [fb_h]
+    mov r10d, -1
+    mov r11d, -1
+    xor ebx, ebx
+.y:
+    cmp ebx, [fb_h]
+    jae .box
+    push rdi
+    xor eax, eax
+    call pixel_addr
+    xor ecx, ecx
+.x:
+    cmp ecx, [fb_w]
+    jae .ny
+    mov eax, [rdi + rcx * 4]
+    and eax, 0xFFFFFF
+    cmp eax, r15d
+    je .nx
+    cmp ecx, r8d
+    jge .a
+    mov r8d, ecx
+.a:
+    cmp ebx, r9d
+    jge .b
+    mov r9d, ebx
+.b:
+    cmp ecx, r10d
+    jle .c
+    mov r10d, ecx
+.c:
+    mov r11d, ebx
+.nx:
+    inc ecx
+    jmp .x
+.ny:
+    pop rdi
+    inc ebx
+    jmp .y
+.box:
+    inc r10d                    ; exclusive right, bottom
+    inc r11d
+    mov eax, [rsi]              ; left: outer x - x0
+    sub eax, r8d
+    call .side
+    mov eax, [rsi + 4]          ; top
+    sub eax, r9d
+    call .side
+    mov eax, r10d               ; right: x1 - (outer x + w)
+    sub eax, [rsi]
+    sub eax, [rsi + 8]
+    call .side
+    mov eax, r11d               ; bottom
+    sub eax, [rsi + 4]
+    sub eax, [rsi + 12]
+.side:                          ; EAX > 0 overflow, < 0 slack
+    test eax, eax
+    js .slack
+    cmp eax, r12d
+    jle .sr
+    mov r12d, eax
+.sr:
+    ret
+.slack:
+    neg eax
+    cmp eax, r13d
+    jle .sr
+    mov r13d, eax
+    ret
+
+; Draw the desktop with the scheme: two windows and both bars
+kst_draw:
+    SAVE
+    call begin_draw
+    call ks_draw_desktop
+    call ks_topbar
+    call ks_botbar
+    mov eax, 40
+    mov ebx, 70
+    mov ecx, 420
+    mov edx, 300
+    lea rsi, [s_g_progs]
+    xor edi, edi
+    call frame
+    mov eax, 260
+    mov ebx, 220
+    mov ecx, 460
+    mov edx, 320
+    lea rsi, [ks_name]
+    mov edi, 1
+    call frame
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    mov edx, [fb_h]
+    call end_draw
+    RESTORE
+    ret
+
+ser_putc:                       ; AL to COM1
+    push rax
+    push rdx
+    mov ah, al
+    mov dx, 0x3FD
+.wait:
+    in al, dx
+    test al, 0x20
+    jz .wait
+    mov dx, 0x3F8
+    mov al, ah
+    out dx, al
+    pop rdx
+    pop rax
+    ret
+
+ser_puts:
+    push rax
+    push rsi
+.l:
+    lodsb
+    test al, al
+    jz .d
+    call ser_putc
+    jmp .l
+.d:
+    pop rsi
+    pop rax
+    ret
+
+ser_dec:                        ; RAX
+    push rdi
+    push rsi
+    lea rdi, [kst_num]
+    call itoa_dec
+    lea rsi, [kst_num]
+    call ser_puts
+    pop rsi
+    pop rdi
+    ret
+
+ser_hex8:                       ; EAX
+    push rax
+    push rcx
+    push rdx
+    mov edx, eax
+    mov ecx, 8
+.l:
+    rol edx, 4
+    mov eax, edx
+    and eax, 15
+    push rdx
+    lea rdx, [hex_digits]
+    mov al, [rdx + rax]
+    pop rdx
+    call ser_putc
+    loop .l
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+crc_init:
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    lea rdi, [kst_crctab]
+    xor ecx, ecx
+.n:
+    mov eax, ecx
+    mov edx, 8
+.b:
+    shr eax, 1
+    jnc .z
+    xor eax, 0xEDB88320
+.z:
+    dec edx
+    jnz .b
+    stosd
+    inc ecx
+    cmp ecx, 256
+    jb .n
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+crc32:                          ; RSI, RCX -> EAX
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    lea rbx, [kst_crctab]
+    mov eax, -1
+.l:
+    test rcx, rcx
+    jz .d
+    movzx edx, byte [rsi]
+    xor dl, al
+    shr eax, 8
+    xor eax, [rbx + rdx * 4]
+    inc rsi
+    dec rcx
+    jmp .l
+.d:
+    not eax
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+%endif
+
+
 text_end:
 
 ; =============================================================================
@@ -8954,6 +14294,10 @@ cmd_table:                      ; RVAs of name and handler
     dd s_c_asm,      cmd_asm
     dd s_c_gui,      cmd_gui
     dd s_c_desk,     cmd_gui
+    dd s_c_theme,    cmd_theme
+%ifdef KS_TEST
+    dd s_c_kstest,   cmd_kstest
+%endif
     dd 0
 
 mandel_pal:
@@ -8990,6 +14334,7 @@ s_help     db 'Commands:', 10
            db '  asm       live assembler: type x86-64 instructions, run them', 10
            db '  run F     run an assembled program from the disk', 10
            db '  gui       desktop: file manager, clock, program launcher', 10
+           db '  theme F   use a Kaleidoscope scheme (Mac OS 7-9) from file F', 10
            db '  clear     clear the terminal', 10
            db '  about     about AsmOS', 10
            db '  reboot    restart the machine', 10
@@ -9317,12 +14662,23 @@ g_ptop       dd 0
 g_focus      db 0               ; 0 = file manager, 1 = programs
 g_view       db 0               ; 1 = viewer shown in the file manager
 g_quit       db 0
+g_schs       dq 0               ; scheme files found while scanning
+g_nsch       dd 0
 g_redraw     db 0               ; 1 = panels, 2 = everything
 g_msg        dq 0               ; message in the bottom bar
 g_vsize      dq 0
 g_vtop       dq 0
 g_last_sec   db 0xFF
 g_seed       dd 0x2545F491
+g_fo dd 0, 0, 0, 0             ; outer rectangles of the windows
+g_co dd 0, 0, 0, 0
+g_po dd 0, 0, 0, 0
+win_il dd 0                     ; borders of the look in use
+win_it dd 0
+win_ir dd 0
+win_ib dd 0
+ks_marg dd 0, 0, 0, 0           ; see-through edges of a window picture
+ks_marg_first db 0
 g_fx dd 0
 g_fy dd 0
 g_fw dd 0
@@ -9398,11 +14754,459 @@ cursor_bits:                    ; 0 = clear, 1 = outline, 2 = brass
     db 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0
     db 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0
 
-g_prog_dirs  dd s_g_pd1, s_g_pd2, s_g_pd3, s_g_pd4, 0
+g_prog_dirs  dd s_g_pd1, s_g_pd5, s_g_pd2, s_g_pd6, s_g_pd3, s_g_pd4, 0
+s_g_pd5      db '/EFI/BOOT/programs/schemes', 0
+s_g_pd6      db '/programs/schemes', 0
 s_g_pd1      db '/EFI/BOOT/programs', 0
 s_g_pd2      db '/programs', 0
 s_g_pd3      db '/EFI/BOOT', 0
 s_g_pd4      db 0                ; the root
+
+; ---- generated by uefi/tools/gen-sit-tables.py (do not edit) ----
+; StuffIt method 13: fixed code lengths (sets 1-5), offset code sizes,
+; and the meta code used to send dynamic code lengths (low bit first).
+sit13_first1:
+    db 4,5,7,8,8,9,9,9,9,7,9,9,9,8,9,9
+    db 9,9,9,9,9,9,9,10,9,9,10,10,9,10,9,9
+    db 5,9,9,9,9,10,9,9,9,9,9,9,9,9,7,9
+    db 9,8,9,9,9,9,9,9,9,9,9,9,9,9,9,9
+    db 9,8,9,9,8,8,9,9,9,9,9,9,9,7,8,9
+    db 7,9,9,7,7,9,9,9,9,10,9,10,10,10,9,9
+    db 9,5,9,8,7,5,9,8,8,7,9,9,8,8,5,5
+    db 7,10,5,8,5,8,9,9,9,9,9,10,9,9,10,9
+    db 9,10,10,10,10,10,10,10,9,10,10,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,9,9,10,10,10,10,10,10
+    db 10,10,10,10,10,10,10,10,10,10,9,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10
+    db 10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,10,10,10,10,9,9,10,10
+    db 9,10,10,10,10,10,10,10,9,10,10,10,9,10,9,5
+    db 6,5,5,8,9,9,9,9,9,9,10,10,10,9,10,10
+    db 10,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10
+    db 10,10,10,9,10,9,9,9,10,9,10,9,10,9,10,9
+    db 10,10,10,9,10,9,10,10,9,9,9,6,9,9,10,9
+    db 5
+sit13_second1:
+    db 4,5,6,6,7,7,6,7,7,7,6,8,7,8,8,8
+    db 8,9,6,9,8,9,8,9,9,9,8,10,5,9,7,9
+    db 6,9,8,10,9,10,8,8,9,9,7,9,8,9,8,9
+    db 8,8,6,9,9,8,8,9,9,10,8,9,9,10,8,10
+    db 8,8,8,8,8,9,7,10,6,9,9,11,7,8,8,9
+    db 8,10,7,8,6,9,10,9,9,10,8,11,9,11,9,10
+    db 9,8,9,8,8,8,8,10,9,9,10,10,8,9,8,8
+    db 8,11,9,8,8,9,9,10,8,11,10,10,8,10,9,10
+    db 8,9,9,11,9,11,9,10,10,11,10,12,9,12,10,11
+    db 10,11,9,10,10,11,10,11,10,11,10,11,10,10,10,9
+    db 9,9,8,7,6,8,11,11,9,12,10,12,9,11,11,11
+    db 10,12,11,11,10,12,10,11,10,10,10,11,10,11,11,11
+    db 9,12,10,12,11,12,10,11,10,12,11,12,11,12,11,12
+    db 10,12,11,12,11,11,10,12,10,11,10,12,10,12,10,12
+    db 10,11,11,11,10,11,11,11,10,12,11,12,10,10,11,11
+    db 9,12,11,12,10,11,10,12,10,11,10,12,10,11,10,7
+    db 5,4,6,6,7,7,7,8,8,7,7,6,8,6,7,7
+    db 9,8,9,9,10,11,11,11,12,11,10,11,12,11,12,11
+    db 12,12,12,12,11,12,12,11,12,11,12,11,13,11,12,10
+    db 13,10,14,14,13,14,15,14,16,15,15,18,18,18,9,18
+    db 8
+sit13_off1:
+    db 5,6,3,3,3,3,3,3,3,4,6
+sit13_first2:
+    db 4,7,7,8,7,8,8,8,8,7,8,7,8,7,9,8
+    db 8,8,9,9,9,9,10,10,9,10,10,10,10,10,9,9
+    db 5,9,8,9,9,11,10,9,8,9,9,9,8,9,7,8
+    db 8,8,9,9,9,9,9,10,9,9,9,10,9,9,10,9
+    db 8,8,7,7,7,8,8,9,8,8,9,9,8,8,7,8
+    db 7,10,8,7,7,9,9,9,9,10,10,11,11,11,10,9
+    db 8,6,8,7,7,5,7,7,7,6,9,8,6,7,6,6
+    db 7,9,6,6,6,7,8,8,8,8,9,10,9,10,9,9
+    db 8,9,10,10,9,10,10,9,9,10,10,10,10,10,10,10
+    db 9,10,10,11,10,10,10,10,10,10,10,11,10,11,10,10
+    db 9,11,10,10,10,10,10,10,9,9,10,11,10,11,10,11
+    db 10,12,10,11,10,12,11,12,10,12,10,11,10,11,11,11
+    db 9,10,11,11,11,12,12,10,10,10,11,11,10,11,10,10
+    db 9,11,10,11,10,11,11,11,10,11,11,12,11,11,10,10
+    db 10,11,10,10,11,11,12,10,10,11,11,12,11,11,10,11
+    db 9,12,10,11,11,11,10,11,10,11,10,11,9,10,9,7
+    db 3,5,6,6,7,7,8,8,8,9,9,9,11,10,10,10
+    db 12,13,11,12,12,11,13,12,12,11,12,12,13,12,14,13
+    db 14,13,15,13,14,15,15,14,13,15,15,14,15,14,15,15
+    db 14,15,13,13,14,15,15,14,14,16,16,15,15,15,12,15
+    db 10
+sit13_second2:
+    db 5,6,6,6,6,7,7,7,7,7,7,8,7,8,7,7
+    db 7,8,8,8,8,9,8,9,8,9,9,9,7,9,8,8
+    db 6,9,8,9,8,9,8,9,8,9,8,9,8,9,8,8
+    db 8,8,8,9,8,9,8,9,9,10,8,10,8,9,9,8
+    db 8,8,7,8,8,9,8,9,7,9,8,10,8,9,8,9
+    db 8,9,8,8,8,9,9,9,9,10,9,11,9,10,9,10
+    db 8,8,8,9,8,8,8,9,9,8,9,10,8,9,8,8
+    db 8,11,8,7,8,9,9,9,9,10,9,10,9,10,9,8
+    db 8,9,9,10,9,10,9,10,8,10,9,10,9,11,10,11
+    db 9,11,10,10,10,11,9,11,9,10,9,11,9,11,10,10
+    db 9,10,9,9,8,10,9,11,9,9,9,11,10,11,9,11
+    db 9,11,9,11,10,11,10,11,10,11,9,10,10,11,10,10
+    db 8,10,9,10,10,11,9,11,9,10,10,11,9,10,10,9
+    db 9,10,9,10,9,10,9,10,9,11,9,11,10,10,9,10
+    db 9,11,9,11,9,11,9,10,9,11,9,11,9,11,9,10
+    db 8,11,9,10,9,10,9,10,8,10,8,9,8,9,8,7
+    db 4,4,5,6,6,6,7,7,7,7,8,8,8,7,8,8
+    db 9,9,10,10,10,10,10,10,11,11,10,10,12,11,11,12
+    db 12,11,12,12,11,12,12,12,12,12,12,11,12,11,13,12
+    db 13,12,13,14,14,14,15,13,14,13,14,18,18,17,7,16
+    db 9
+sit13_off2:
+    db 5,6,4,4,3,3,3,3,3,4,4,4,6
+sit13_first3:
+    db 6,6,6,6,6,9,8,8,4,9,8,9,8,9,9,9
+    db 8,9,9,10,8,10,10,10,9,10,10,10,9,10,10,9
+    db 9,9,8,10,9,10,9,10,9,10,9,10,9,9,8,9
+    db 8,9,9,9,10,10,10,10,9,9,9,10,9,10,9,9
+    db 7,8,8,9,8,9,9,9,8,9,9,10,9,9,8,9
+    db 8,9,8,8,8,9,9,9,9,9,10,10,10,10,10,9
+    db 8,8,9,8,9,7,8,8,9,8,10,10,8,9,8,8
+    db 8,10,8,8,8,8,9,9,9,9,10,10,10,10,10,9
+    db 7,9,9,10,10,10,10,10,9,10,10,10,10,10,10,9
+    db 9,10,10,10,10,10,10,10,10,9,10,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,9,9,9,10,10,10,10,10
+    db 10,10,10,10,10,10,10,10,10,10,9,10,10,10,10,9
+    db 8,9,10,10,10,10,10,10,10,10,10,10,9,10,10,10
+    db 9,10,10,10,10,10,10,10,10,10,10,10,10,10,10,9
+    db 9,10,10,10,10,10,10,9,10,10,10,10,10,10,9,9
+    db 9,10,10,10,10,10,10,9,9,10,9,9,8,9,8,9
+    db 4,6,6,6,7,8,8,9,9,10,10,10,9,10,10,10
+    db 10,10,10,10,10,10,10,10,10,10,10,10,10,10,7,10
+    db 10,10,7,10,10,7,7,7,7,7,6,7,10,7,7,10
+    db 7,7,7,6,7,6,6,7,7,6,6,9,6,9,10,6
+    db 10
+sit13_second3:
+    db 5,6,6,6,6,7,7,7,6,8,7,8,7,9,8,8
+    db 7,7,8,9,9,9,9,10,8,9,9,10,8,10,9,8
+    db 6,10,8,10,8,10,9,9,9,9,9,10,9,9,8,9
+    db 8,9,8,9,9,10,9,10,9,9,8,10,9,11,10,8
+    db 8,8,8,9,7,9,9,10,8,9,8,11,9,10,9,10
+    db 8,9,9,9,9,8,9,9,10,10,10,12,10,11,10,10
+    db 8,9,9,9,8,9,8,8,10,9,10,11,8,10,9,9
+    db 8,12,8,9,9,9,9,8,9,10,9,12,10,10,10,8
+    db 7,11,10,9,10,11,9,11,7,11,10,12,10,12,10,11
+    db 9,11,9,12,10,12,10,12,10,9,11,12,10,12,10,11
+    db 9,10,9,10,9,11,11,12,9,10,8,12,11,12,9,12
+    db 10,12,10,13,10,12,10,12,10,12,10,9,10,12,10,9
+    db 8,11,10,12,10,12,10,12,10,11,10,12,8,12,10,11
+    db 10,10,10,12,9,11,10,12,10,12,11,12,10,9,10,12
+    db 9,10,10,12,10,11,10,11,10,12,8,12,9,12,8,12
+    db 8,11,10,11,10,11,9,10,8,10,9,9,8,9,8,7
+    db 4,3,5,5,6,5,6,6,7,7,8,8,8,7,7,7
+    db 9,8,9,9,11,9,11,9,8,9,9,11,12,11,12,12
+    db 13,13,12,13,14,13,14,13,14,13,13,13,12,13,13,12
+    db 13,13,14,14,13,13,14,14,14,14,15,18,17,18,8,16
+    db 10
+sit13_off3:
+    db 6,7,4,4,3,3,3,3,3,4,4,4,5,7
+sit13_first4:
+    db 2,6,6,7,7,8,7,8,7,8,8,9,8,9,9,9
+    db 8,8,9,9,9,10,10,9,8,10,9,10,9,10,9,9
+    db 6,9,8,9,9,10,9,9,9,10,9,9,9,9,8,8
+    db 8,8,8,9,9,9,9,9,9,9,9,9,9,10,10,9
+    db 7,7,8,8,8,8,9,9,7,8,9,10,8,8,7,8
+    db 8,10,8,8,8,9,8,9,9,10,9,11,10,11,9,9
+    db 8,7,9,8,8,6,8,8,8,7,10,9,7,8,7,7
+    db 8,10,7,7,7,8,9,9,9,9,10,11,9,11,10,9
+    db 7,9,10,10,10,11,11,10,10,11,10,10,10,11,11,10
+    db 9,10,10,11,10,11,10,11,10,10,10,11,10,11,10,10
+    db 9,10,10,11,10,10,10,10,9,10,10,10,10,11,10,11
+    db 10,11,10,11,11,11,10,12,10,11,10,11,10,11,11,10
+    db 8,10,10,11,10,11,11,11,10,11,10,11,10,11,11,11
+    db 9,10,11,11,10,11,11,11,10,11,11,11,10,10,10,10
+    db 10,11,10,10,11,11,10,10,9,11,10,10,11,11,10,10
+    db 10,11,10,10,10,10,10,10,9,11,10,10,8,10,8,6
+    db 5,6,6,7,7,8,8,8,9,10,11,10,10,11,11,12
+    db 12,10,11,12,12,12,12,13,13,13,13,13,12,13,13,15
+    db 14,12,14,15,16,12,12,13,15,14,16,15,17,18,15,17
+    db 16,15,15,15,15,13,13,10,14,12,13,17,17,18,10,17
+    db 4
+sit13_second4:
+    db 4,5,6,6,6,6,7,7,6,7,7,9,6,8,8,7
+    db 7,8,8,8,6,9,8,8,7,9,8,9,8,9,8,9
+    db 6,9,8,9,8,10,9,9,8,10,8,10,8,9,8,9
+    db 8,8,7,9,9,9,9,9,8,10,9,10,9,10,9,8
+    db 7,8,9,9,8,9,9,9,7,10,9,10,9,9,8,9
+    db 8,9,8,8,8,9,9,10,9,9,8,11,9,11,10,10
+    db 8,8,10,8,8,9,9,9,10,9,10,11,9,9,9,9
+    db 8,9,8,8,8,10,10,9,9,8,10,11,10,11,11,9
+    db 8,9,10,11,9,10,11,11,9,12,10,10,10,12,11,11
+    db 9,11,11,12,9,11,9,10,10,10,10,12,9,11,10,11
+    db 9,11,11,11,10,11,11,12,9,10,10,12,11,11,10,11
+    db 9,11,10,11,10,11,9,11,11,9,8,11,10,11,11,10
+    db 7,12,11,11,11,11,11,12,10,12,11,13,11,10,12,11
+    db 10,11,10,11,10,11,11,11,10,12,11,11,10,11,10,10
+    db 10,11,10,12,11,12,10,11,9,11,10,11,10,11,10,12
+    db 9,11,11,11,9,11,10,10,9,11,10,10,9,10,9,7
+    db 4,5,5,5,6,6,7,6,8,7,8,9,9,7,8,8
+    db 10,9,10,10,12,10,11,11,11,11,10,11,12,11,11,11
+    db 11,11,13,12,11,12,13,12,12,12,13,11,9,12,13,7
+    db 13,11,13,11,10,11,13,15,15,12,14,15,15,15,6,15
+    db 5
+sit13_off4:
+    db 3,6,5,4,2,3,3,3,4,4,6
+sit13_first5:
+    db 7,9,9,9,9,9,9,9,9,8,9,9,9,7,9,9
+    db 9,9,9,9,9,9,9,10,9,10,9,10,9,10,9,9
+    db 5,9,7,9,9,9,9,9,7,7,7,9,7,7,8,7
+    db 8,8,7,7,9,9,9,9,7,7,7,9,9,9,9,9
+    db 9,7,9,7,7,7,7,9,9,7,9,9,7,7,7,7
+    db 7,9,7,8,7,9,9,9,9,9,9,9,9,9,9,9
+    db 9,7,8,7,7,7,8,8,6,7,9,7,7,8,7,5
+    db 6,9,5,7,5,6,7,7,9,8,9,9,9,9,9,9
+    db 9,9,10,9,10,10,10,9,9,10,10,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,10,10,10,10,9,10,10,10
+    db 9,10,10,10,9,9,10,9,9,9,9,10,10,10,10,10
+    db 10,10,10,10,10,10,9,10,10,10,10,10,10,10,10,10
+    db 9,10,10,10,9,10,10,10,9,9,9,10,10,10,10,10
+    db 9,10,9,10,10,9,10,10,9,10,10,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10
+    db 9,10,10,10,10,10,10,10,9,10,9,10,9,10,10,9
+    db 5,6,8,8,7,7,7,9,9,9,9,9,9,9,9,9
+    db 9,9,9,9,9,9,9,9,9,9,9,9,9,9,9,9
+    db 9,10,10,10,10,10,10,10,10,10,10,10,10,10,10,10
+    db 10,10,10,10,10,10,10,10,9,10,10,5,10,8,9,8
+    db 9
+sit13_second5:
+    db 8,10,11,11,11,12,11,11,12,6,11,12,10,5,12,12
+    db 12,12,12,12,12,13,13,14,13,13,12,13,12,13,12,15
+    db 4,10,7,9,11,11,10,9,6,7,8,9,6,7,6,7
+    db 8,7,7,8,8,8,8,8,8,9,8,7,10,9,10,10
+    db 11,7,8,6,7,8,8,9,8,7,10,10,8,7,8,8
+    db 7,10,7,6,7,9,9,8,11,11,11,10,11,11,11,8
+    db 11,6,7,6,6,6,6,8,7,6,10,9,6,7,6,6
+    db 7,10,6,5,6,7,7,7,10,8,11,9,13,7,14,16
+    db 12,14,14,15,15,16,16,14,15,15,15,15,15,15,15,15
+    db 14,15,13,14,14,16,15,17,14,17,15,17,12,14,13,16
+    db 12,17,13,17,14,13,13,14,14,12,13,15,15,14,15,17
+    db 14,17,15,14,15,16,12,16,15,14,15,16,15,16,17,17
+    db 15,15,17,17,13,14,15,15,13,12,16,16,17,14,15,16
+    db 15,15,13,13,15,13,16,17,15,17,17,17,16,17,14,17
+    db 14,16,15,17,15,15,14,17,15,17,15,16,15,15,16,16
+    db 14,17,17,15,15,16,15,17,15,14,16,16,16,16,16,12
+    db 4,4,5,5,6,6,6,7,7,7,8,8,8,8,9,9
+    db 9,9,9,10,10,10,11,10,11,11,11,11,11,12,12,12
+    db 13,13,12,13,12,14,14,12,13,13,13,13,14,12,13,13
+    db 14,14,14,13,14,14,15,15,13,15,13,17,17,17,9,17
+    db 7
+sit13_off5:
+    db 6,7,7,6,4,3,2,2,3,3,6
+sit13_sets:                     ; first, second, offset table, offset size
+    dd sit13_first1, sit13_second1, sit13_off1, 11
+    dd sit13_first2, sit13_second2, sit13_off2, 13
+    dd sit13_first3, sit13_second3, sit13_off3, 14
+    dd sit13_first4, sit13_second4, sit13_off4, 11
+    dd sit13_first5, sit13_second5, sit13_off5, 11
+sit13_meta:
+    dw 1496,88,64,192,0,120,43,20
+    dw 12,28,27,11,16,32,56,24
+    dw 216,3032,384,1664,896,3968,1920,1152
+    dw 128,640,984,4056,2008,2520,472,4
+    dw 1,2,7,3,8
+sit13_metalen:
+    db 11,8,8,8,8,7,6,5,5,5,5,6,5,6,7,7
+    db 9,12,10,11,11,12,12,11,11,11,12,12,12,12,12,5
+    db 2,2,3,4,5
+; StuffIt method 15 (Arsenic): block randomisation table
+ars_rand:
+    dw 238,86,248,195,157,159,174,44,173,205,36,157,166,257,24,185
+    dw 161,130,117,233,159,85,102,106,134,113,220,132,86,150,86,161
+    dw 132,120,183,50,106,3,227,2,17,257,8,68,131,256,67,227
+    dw 28,240,134,106,107,15,3,45,134,23,123,16,246,128,120,122
+    dw 161,225,239,140,246,135,75,167,226,119,250,184,129,238,119,192
+    dw 157,41,32,39,113,18,224,107,209,124,10,137,125,135,196,257
+    dw 193,49,175,56,3,104,27,118,121,63,219,199,27,54,123,226
+    dw 99,129,238,12,99,139,120,56,151,155,215,143,221,242,163,119
+    dw 140,195,57,32,179,18,17,14,23,66,128,44,196,146,89,200
+    dw 219,64,118,100,180,85,26,158,254,95,6,60,65,239,212,170
+    dw 152,41,205,31,2,168,135,210,160,147,152,239,12,67,237,157
+    dw 194,235,129,233,100,35,104,30,37,87,222,154,207,127,229,186
+    dw 65,234,234,54,26,40,121,32,94,24,78,124,142,88,122,239
+    dw 145,2,147,187,86,161,73,27,121,146,243,88,79,82,156,2
+    dw 119,175,42,143,73,208,153,77,152,257,96,147,256,117,49,206
+    dw 73,32,86,87,226,245,38,43,138,191,222,208,131,52,244,23
+; ---- end of generated tables ----
+
+; ---- desktop colours: AsmOS's own look, replaced by a scheme's ----
+align 4
+tc_first:
+tc_text      dd C_TEXT
+tc_brass     dd C_BRASS
+tc_dim       dd C_DIM
+tc_prog      dd C_PROG
+tc_mark      dd C_GREEN
+tc_panel     dd C_PANEL
+tc_sel       dd C_SEL
+tc_sel_off   dd C_SEL_OFF
+tc_seltext   dd 0xFFFFFF
+tc_sep       dd 0x4A423A
+tc_track     dd 0x0A0806
+tc_thumb     dd 0xB8893A
+tc_thumbhi   dd 0xF2CC7A
+tc_bigtime   dd C_GREEN
+tc_bigshadow dd 0x0E2A0C
+tc_last:
+tc_defaults:
+    dd C_TEXT, C_BRASS, C_DIM, C_PROG, C_GREEN, C_PANEL, C_SEL, C_SEL_OFF
+    dd 0xFFFFFF, 0x4A423A, 0x0A0806, 0xB8893A, 0xF2CC7A, C_GREEN, 0x0E2A0C
+
+; ---- Kaleidoscope schemes ----
+align 8
+ar_in        dq 0
+ar_len       dq 0
+ar_pos       dq 0
+ar_out       dq 0
+ar_outlen    dq 0
+ar_done      dq 0
+ar_block     dq 0
+ar_trans     dq 0
+ar_balloc    dq 0
+ar_bsize     dq 0
+ar_bbits     dq 0
+ar_range     dq 0
+ar_code      dq 0
+ar_rand      dq 0
+lz_in        dq 0
+lz_len       dq 0
+lz_pos       dq 0
+ks_ws        dq 0
+ks_pool      dq 0
+ks_pool_used dq 0
+ks_fork      dq 0
+ks_flen      dq 0
+ks_src       dq 0
+ks_srclen    dq 0
+ks_hqx       dq 0
+ks_hqxlen    dq 0
+ks_newfork   dq 0
+ks_newlen    dq 0
+ks_err       dq 0
+ks_last_err  dq 0
+ks_tmp_img   dq 0
+ks_tmp_px    dq 0
+ks_file      dq 0
+ks_filelen   dq 0
+ks_filecap   dq 0
+ks_imgs:                        ; KS_NIMGS images of the current look
+ks_win_a     dq 0
+ks_win_i     dq 0
+ks_close_a   dq 0
+ks_close_i   dq 0
+ks_stripes   dq 0
+ks_desk      dq 0
+ks_menu      dq 0
+ks_menu_pat  dq 0
+ks_menu_ovl  dq 0
+ks_plac      dq 0
+kf_title     dq 0
+ks_nfound    dd 0
+ks_want      dd 0
+ks_want_cur  dd 0
+ks_nfound_cur dd 0
+ks_method    dd 0
+ks_outlen    dd 0
+ks_kind      dd 0
+ks_menu_c    dd 0
+ks_plac_c    dd 0
+ks_desk_col  dd KS_DESK_DEFAULT
+ks_menu_col  dd 0
+ks_menu_text dd 0
+ks_status_text dd 0
+ks_band_a    dd 0
+ks_band_i    dd 0
+ks_fc        dd 0
+ks_ct_t      dd 0               ; content rectangle in the window icon
+ks_ct_l      dd 0
+ks_ct_b      dd 0
+ks_ct_r      dd 0
+ks_tt_t      dd 0               ; title rectangle
+ks_tt_l      dd 0
+ks_tt_b      dd 0
+ks_tt_r      dd 0
+ks_has_title dd 0
+ks_n_top     dd 0               ; pieces on the top, bottom, left sides
+ks_n_bot     dd 0
+ks_n_left    dd 0
+ks_title_x   dd 0
+ks_title_w   dd 0
+ks_last_tile dd 0
+ks_split_t   dd 0
+ks_split_b   dd 0
+ks_clip_x0   dd 0
+ks_clip_x1   dd 0
+kf_cx        dd 0
+kf_cy        dd 0
+kf_cw        dd 0
+kf_ch        dd 0
+kf_focus     dd 0
+kf_tw        dd 0
+kf_ox        dd 0
+kf_oy        dd 0
+kf_ow        dd 0
+kf_oh        dd 0
+kf_tx        dd 0
+kf_ty        dd 0
+kf_tmax      dd 0
+ks_list_top  times KS_LIST_MAX * 2 dd 0
+ks_list_bot  times KS_LIST_MAX * 2 dd 0
+ks_list_left times KS_LIST_MAX * 2 dd 0
+ks_have_src  db 0
+ks_on        db 0               ; 1 = a scheme is in use
+ks_name      times 64 db 0
+ks_cur_name  times 64 db 0
+ks_msg       times 128 db 0
+ks_arg       times PATH_MAX db 0
+ks_new_path  times PATH_MAX db 0
+ks_cur_path  times PATH_MAX db 0
+ar_mtf_models db 2,3,8, 4,7,4, 8,15,4, 16,31,4, 32,63,2, 64,127,2, 128,255,1
+hqx_chars    db '!"#$%&', "'", '()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr'
+%ifdef KS_TEST
+kst_names    dq 0
+kst_n        dd 0
+kst_folder   times PATH_MAX db 0
+kst_num      times 24 db 0
+align 4
+kst_crctab   times 256 dd 0
+s_kst_tag    db 'KS', 9, 0
+s_kst_err    db 'ERR', 9, 0
+s_kst_done   db 'KS DONE', 10, 0
+s_kst_fit    db 9, 'FIT', 9, 0
+s_kst_builtin db 'KS', 9, 'built-in', 0
+%endif
+
+s_ks_hqx        db '(This file must be converted with BinHex', 0
+s_ks_scheme     db 'Scheme: ', 0
+s_ks_method     db 'Scheme is packed with a method AsmOS does not know', 0
+s_ks_damaged    db 'Scheme archive is damaged', 0
+s_ks_nomem      db 'Not enough memory for the scheme', 0
+s_ks_notscheme  db 'No Kaleidoscope scheme in that file', 0
+s_ks_notfound   db 'File not found', 0
+s_ks_toobig     db 'File too big for a scheme', 0
+s_ks_io         db 'Disk read error', 0
+s_ks_loading    db 'Loading scheme...', 0
+s_ks_off        db 'off', 0
+s_ks_default    db 'default', 0
+s_ks_from       db ' from ', 0
+s_ks_seegui     db 'Type "gui" to see it on the desktop.', 10, 0
+s_ks_builtin    db 'Look in use: AsmOS built-in (BoilerPlate)', 10, 0
+s_ks_builtin_on db 'Look: AsmOS built-in (BoilerPlate)', 0
+s_ks_usage      db 'theme FILE [N]  use the first (or Nth) Kaleidoscope scheme in FILE', 10
+                db '                (.sit, .hqx, .bin, .rsrc, AppleDouble "._" files)', 10
+                db 'theme off       back to the built-in look', 10, 0
+s_ks_d_scheme   db 'Kaleidoscope scheme file - Enter applies it', 0
+s_ks_d_current  db 'Scheme in use', 0
+s_ks_d_current_n db 'In use - Enter again for its next scheme', 0
+s_ks_d_builtin  db 'Enter goes back to AsmOS', "'", 's own look', 0
+s_ks_d_builtin_on db 'In use: AsmOS', "'", 's own look', 0
+s_ks_builtin_name db 'BoilerPlate (built-in)', 0
+s_c_theme       db 'theme', 0
+%ifdef KS_TEST
+s_c_kstest      db 'kstest', 0
+%endif
 
 prog_descs:                     ; file name, description
     dd s_gp_cam, s_gd_cam
