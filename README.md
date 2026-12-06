@@ -195,6 +195,15 @@ registers except `RAX`:
 | `TEXT_SIZE` | returns terminal columns in `RAX`, rows in `RDX` |
 | `LOAD_FILE` | `RDI` = path; returns the whole file in memory in `RAX` (zero-terminated, freed when the program ends) and its size in `RDX`, or `RAX` = 0 |
 | `ALLOC_DMA` | `RDI` = bytes; returns page-aligned memory below 4 GB for device DMA in `RAX` (never freed, so a device still writing to it is harmless) |
+| `UI_DESKTOP` | draws the desktop background of the current Kaleidoscope scheme (or AsmOS's own look) |
+| `UI_FRAME` | `RDI` = frame struct: x, y, w, h (dwords), title (qword), focus flag (dword); draws a themed window and writes its content area (x, y, w, h) back at +28 |
+| `UI_BAR` | `RDI` = y, `RSI` = height, `RDX` = 0 top / 1 bottom; draws a menu or status bar, returns its text colour |
+| `UI_TEXT`, `UI_BIG` | `RDI` = x, `RSI` = y, `RDX` = string, `RCX` = max chars (`UI_BIG`: scale), `R8` = colour, `R9` = background or -1 |
+| `UI_FLUSH` | copies the back buffer to the screen (all `UI_*` drawing goes to the back buffer) |
+| `UI_COLORS` | `RDI` = 64-byte buffer; fills in the scheme's colours (text, highlight, dim, ...) |
+| `KEY_FULL` | like `KEY`, but returns scan code << 16 | character, so F1-F12, arrows and PgUp/PgDn can be told apart |
+| `THEME_LIST` | returns the schemes in `\programs\schemes` (`RAX` = entries of 320 bytes, path at 0, name at offset 264; `RDX` = count) |
+| `THEME_APPLY` | `RDI` = scheme path or 0 for AsmOS's look, `RSI` = scheme index (-1 = next); `RAX` = 0 and `RDX` = message, or `RAX` = error text |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
@@ -298,10 +307,53 @@ Ollama (`ollama pull qwen3-coder:30b`) is the largest file in
 `~/.ollama/models/blobs`; copy it rather than moving it, or Ollama will lose it.
 The stick needs about 20 GB free, and `programs/qwen.bin` on it too.
 
-In the chat, type a message and press Enter; end a line with `\` to go on to
-another line. Any key stops an answer. `/reset` forgets the conversation,
-`/exit` quits. Options: `run /programs/qwen.bin [model path] [ctx=N]
-[threads=N] [greedy]`. A path to a single file (under 4 GB) works too, for
+#### The dashboard
+
+![qwen dashboard: HUD](screenshots/uefi-qwen-hud.png)
+
+![qwen dashboard: code blocks and tool calls](screenshots/uefi-qwen-code.png)
+
+The chat opens in a dashboard modelled on the one of
+[llm.asm](https://github.com/alesha-pro/llm.asm), drawn with the
+Kaleidoscope schemes: windows, bars and colours come from whichever scheme is
+in use. On the first run it picks AsmOS's own look (the default) and remembers
+it; a scheme chosen later is restored on the next run (`\qwen.cfg`).
+
+- **Top bar:** cores, RAM in use, speed, context used, clock; tabs for the
+  four panels, which side has the focus, and the engine's state (warming
+  up, ready, reading the prompt, answering).
+- **Chat** (left): word-wrapped transcript, code blocks in colour, a stats
+  line after each answer (`[tokens | tok/s | ctx=used/size]`), and the input
+  line.
+- **F1 HUD:** CPU model and features, temperature, clock and package power
+  (Intel CPUs, read from the MSRs), a compute-use graph, memory meter (weights,
+  KV cache, free), the speed in big digits with its peak and a graph, a context
+  meter, turns and runtime.
+- **F2 CODE:** every code block from the answers. Enter saves the selected one
+  to `\code\blockNN.c` (the extension follows the block's language).
+- **F3 SYSMON:** processors (from MP Services), memory, firmware, sensors.
+- **F4 THEMES:** the schemes in `\programs\schemes`; Enter applies one.
+- **Tool calls:** the model can call `list_themes`, `set_theme` and
+  `system_status` itself (Qwen3-Coder's own tool-call format), so "switch to a
+  dark theme" works. `/tools off` turns them off.
+
+Keys: type and press Enter to send; Esc stops an answer; Tab moves the focus between the chat and the
+panel; F1-F4 pick the panel; PgUp/PgDn and the arrows scroll the side that has
+the focus. The system prompt is processed in the background while the
+dashboard is already up, so the first answer starts sooner.
+
+Commands: `/reset` forgets the conversation, `/clear` clears the screen,
+`/tools on|off`, `/theme NAME` (or `default`), `/save` writes the transcript to
+`\chat.txt`, `/help`, `/exit`.
+
+Not carried over from llm.asm: the GPU figures (there is no NVIDIA driver),
+the HTTP server (AsmOS has no TCP/IP stack), `/effort` (Qwen3-Coder has no
+thinking mode) and running the model's code as apps; its code is collected in
+F2 and saved to the stick instead.
+
+`run /programs/qwen.bin classic` gives the plain terminal chat instead, where
+any key stops an answer. Other options: `run /programs/qwen.bin [model path]
+[ctx=N] [threads=N] [greedy] [classic]`. A path to a single file (under 4 GB) works too, for
 smaller models. The engine also runs Qwen3 and Qwen2.5-Coder dense models;
 weights must be Q4_K, Q6_K or F32. UTF-8 that the console can't draw
 becomes `?`; code blocks are shown in green.
