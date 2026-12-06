@@ -49,6 +49,37 @@ API_ALLOC_DMA    equ 136        ; RDI = bytes -> RAX = page-aligned memory below
                                 ;   4 GB for device DMA (0 if none). Not freed,
                                 ;   so a device still writing to it is harmless.
 
+; Themed user interface: the desktop's look, including the Kaleidoscope
+; scheme in use. These draw into a hidden buffer; UI_FLUSH shows a part of
+; it. A program that uses them returns to the terminal without "press a key".
+API_UI_DESKTOP   equ 144        ; the desktop background, whole screen
+API_UI_FRAME     equ 152        ; RDI = window: +0 x, +4 y, +8 w, +12 h (all
+                                ;   it covers), +16 title (dq), +24 focus (dd)
+                                ;   -> content area at +28 x, +32 y, +36 w, +40 h
+API_UI_BAR       equ 160        ; RDI = y, RSI = height, RDX = 0 top / 1 bottom
+                                ;   bar across the screen -> RAX = text colour
+API_UI_TEXT      equ 168        ; RDI = x, RSI = y, RDX = text, RCX = most
+                                ;   characters, R8 = colour, R9 = background
+                                ;   or -1 for none (8x16 font)
+API_UI_BIG       equ 176        ; RDI = x, RSI = y, RDX = text, RCX = scale,
+                                ;   R8 = colour (the font, enlarged)
+API_UI_FLUSH     equ 184        ; RDI = x, RSI = y, RDX = w, RCX = h: show it
+API_UI_COLORS    equ 192        ; RDI = 64-byte buffer <- the look's colours
+                                ;   (+0 text, +4 highlight, +8 dim, +12 program,
+                                ;   +16 mark, +20 panel, +24 selection, +28 its
+                                ;   inactive form, +32 selected text, +36 line,
+                                ;   +40 track, +44 thumb, +48 thumb light,
+                                ;   +52 big digits, +56 their shadow,
+                                ;   +60 scheme in use) -> RAX = scheme in use
+API_KEY_FULL     equ 200        ; -> RAX = 0 (no key) or scan code << 16 | char
+                                ;   (F1-F10 = scan 11-20, Esc 23, arrows 1-4,
+                                ;   PgUp 9, PgDn 10; Tab = char 9, Enter 13)
+API_THEME_LIST   equ 208        ; -> RAX = scheme files found, RDX = count;
+                                ;   320 bytes each: +0 path, +264 name offset
+API_THEME_APPLY  equ 216        ; RDI = scheme file path (0 = built-in look),
+                                ;   RSI = scheme number in it (-1 = next)
+                                ;   -> RAX = 0, RDX = its name; or RAX = error
+
 %macro api 1
     call [r15 + API_%1]
 %endmacro

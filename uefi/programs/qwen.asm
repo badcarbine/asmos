@@ -2,7 +2,7 @@
 ;  qwen.asm - chat with Qwen3-Coder-30B-A3B on AsmOS, on the CPU
 ;
 ;  Build:  nasm -f bin qwen.asm -o qwen.bin      (needs llm.inc, asmos.inc)
-;  Run:    run /programs/qwen.bin [model] [ctx=N] [threads=N] [greedy]
+;  Run:    run /programs/qwen.bin [model] [ctx=N] [threads=N] [greedy] [classic]
 ;
 ;  The model is a GGUF file on the USB stick. FAT32 can't hold a file over
 ;  4 GB, so a big model is split into parts that are read back to back:
@@ -40,6 +40,8 @@ F_CLOSE         equ 16
 F_READ          equ 32
 F_GETPOS        equ 48
 F_SETPOS        equ 56
+F_WRITE         equ 40
+F_FLUSH         equ 80
 
 MAX_PARTS       equ 64
 READ_CHUNK      equ 64 * 1024 * 1024
@@ -92,6 +94,7 @@ start:
     api TEXT_SIZE
     mov [q_cols], eax
     api SYSTEM_TABLE
+    mov [q_st], rax
     mov rax, [rax + 96]
     mov [q_bs], rax
     mov dword [q_ctx], DEFAULT_CTX
@@ -266,6 +269,7 @@ start:
     or rax, rdx
     mov rcx, rax
     LLM llm_seed
+    call proc_info              ; for the System panel
     call start_aps
     LLM llm_close_workers
     mov [q_nworkers], eax
@@ -282,6 +286,14 @@ start:
     LLM llm_tokenize
     mov eax, [q_tmp]
     mov [q_nltok], eax
+    lea rcx, [s_tc_open]        ; tool-call markers (single tokens in Qwen3)
+    mov edx, 11
+    LLM llm_token_id
+    mov [u_tc_open], eax
+    lea rcx, [s_tc_close]
+    mov edx, 12
+    LLM llm_token_id
+    mov [u_tc_close], eax
 
     mov ecx, LG_CTX             ; the context the engine settled on
     LLM llm_get
@@ -343,6 +355,11 @@ start:
     COLOR C_ERR
     PR {'The other cores did not start: running on one core (slow).', 10}
 .chat:
+    cmp byte [q_classic], 0     ; the dashboard, or the plain terminal chat
+    jne .classic
+    call ui_main
+    jmp .fail_all
+.classic:
     COLOR C_INFO
     PR {'Type a message and press Enter (\ at the end of a line continues it).', 10}
     PR {'Any key stops an answer. /help for commands.', 10}
@@ -365,6 +382,7 @@ start:
     mov ecx, [q_ctx]
     shl rcx, 2
     call free_pages
+    call close_root
     COLOR C_TEXT
     xor eax, eax
     ret
@@ -373,6 +391,7 @@ start:
     PR {'This program needs a processor with AVX2, FMA and F16C (Intel Haswell or', 10}
     PR {'newer, AMD Zen).', 10}
 .fail:
+    call close_root
     COLOR C_TEXT
     mov eax, 1
     ret
@@ -437,6 +456,12 @@ parse_args:
     mov dword [q_sp + SP_TEMP], 0
     jmp .word
 .w4:
+    lea rdi, [a_classic]
+    call prefix
+    jne .w5
+    mov byte [q_classic], 1
+    jmp .word
+.w5:
     cmp byte [rsi], '-'
     je .bad
     lea rdi, [q_name]           ; the model's path, '/' or '\'
@@ -473,7 +498,7 @@ parse_args:
     ret
 .bad:
     COLOR C_ERR
-    PR {'usage: run qwen.bin [model path] [ctx=N] [threads=N] [greedy]', 10}
+    PR {'usage: run qwen.bin [model path] [ctx=N] [threads=N] [greedy] [classic]', 10}
     stc
     ret
 
@@ -781,10 +806,18 @@ close_parts:
     jmp .l
 .r:
     mov dword [q_nparts], 0
+    pop rbx
+    ret
+
+; The volume the model came from stays open (the dashboard writes there)
+close_root:
     mov rcx, [q_root]
+    test rcx, rcx
+    jz .r
     mov rax, [rcx + F_CLOSE]
     call efi
-    pop rbx
+    mov qword [q_root], 0
+.r:
     ret
 
 ; ---- reading: every part into q_model, with a progress bar ---------------------------
@@ -847,6 +880,8 @@ read_model:
     inc ebx
     jmp .part
 .done:
+    mov eax, [q_nparts]
+    mov [u_nfiles], eax
     call close_parts
     PR '] '
     rdtsc
@@ -869,6 +904,7 @@ read_model:
 .div:
     xor edx, edx
     div rcx
+    mov [u_load_mbs], eax
     call out_dec
     PR {' MB/s', 10}
     clc
@@ -1543,6 +1579,7 @@ out_size:                       ; RAX = bytes -> "512 MB" or "17.3 GB"
 q_api       dq 0
 q_args      dq 0
 q_bs        dq 0
+q_st        dq 0
 q_mp        dq 0
 q_root      dq 0
 q_event     dq 0
@@ -1600,6 +1637,8 @@ s_asst      db '<|im_end|>', 10, '<|im_start|>assistant', 10, 0
 a_ctx       db 'ctx=', 0
 a_threads   db 'threads=', 0
 a_greedy    db 'greedy', 0
+a_classic   db 'classic', 0
+q_classic   db 0
 c_exit      db '/exit', 0
 c_quit      db '/quit', 0
 c_reset     db '/reset', 0
@@ -1645,5 +1684,6 @@ cp_map      dd 0x2018
 guid_sfs:   GUID 0x964e5b22, 0x6459, 0x11d2, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b
 guid_mp:    GUID 0x3fdda605, 0xa76e, 0x4f46, 0xad, 0x29, 0x12, 0xf4, 0x53, 0x1b, 0x3d, 0x08
 
+%include "qwen_ui.inc"
             align 64
 %include "llm.inc"

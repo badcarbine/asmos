@@ -2941,6 +2941,7 @@ run_program:
     lea rax, [run_crashed]
     mov [recover_rip], rax
     mov byte [gfx_used], 0
+    mov byte [ui_used], 0
     call exc_install
     mov [run_rsp], rsp
     and rsp, -16
@@ -2973,6 +2974,14 @@ run_crashed:                    ; CPU exception inside the program
     push qword [saved_flags]
     popfq
     RESTORE
+    mov byte [defer_flush], 0
+    cmp byte [ui_used], 0       ; a themed program: terminal back first, so
+    je .term                    ; the message stays on screen
+    mov byte [ui_used], 0
+    mov byte [gfx_used], 0
+    call draw_desktop
+    call con_clear
+.term:
     cmp dword [cur_col], 0
     je .crash_msg
     mov al, 10
@@ -2989,16 +2998,27 @@ run_crashed:                    ; CPU exception inside the program
     call con_print_hex
     lea rsi, [s_crash_end]
     call con_puts
+    mov byte [defer_flush], 0   ; the program's memory is kept: other
+    call free_loaded_files      ; processors (or devices) it started may
+    jmp run_finish.freed        ; still be running in it
 
 run_finish:
+    mov byte [defer_flush], 0
     call free_loaded_files
     mov rcx, [prog_base]
     mov rdx, [prog_pages]
     mov rax, [bs]
     EFI [rax + BS_FREE_PAGES]
+.freed:
+    cmp byte [ui_used], 0
+    jne .ui
     cmp byte [gfx_used], 0
     je .ret
     jmp wait_and_restore
+.ui:
+    mov byte [ui_used], 0       ; a themed program: straight back
+    call draw_desktop
+    jmp con_clear
 .ret:
     ret
 
@@ -3253,6 +3273,241 @@ api_alloc_dma:
     pop r8
     pop rdx
     pop rcx
+    ret
+
+; ---- themed user interface for programs (the desktop's look, Kaleidoscope
+; schemes included). Drawing goes to the back buffer; UI_FLUSH shows it. A
+; program that used these gets the terminal back without "press a key".
+
+ui_begin:                       ; every drawing call starts with this
+    mov byte [ui_used], 1
+    mov byte [gfx_used], 1
+    mov byte [defer_flush], 1
+    ret
+
+api_ui_desktop:                 ; the desktop background, whole screen
+    SAVE
+    call ui_begin
+    call draw_plates
+    RESTORE
+    ret
+
+; RDI = window: +0 x, +4 y, +8 w, +12 h (everything it covers, shadow
+; included), +16 title (dq), +24 focus (dd, 1 = active). Draws the window and
+; writes its content area to +28 x, +32 y, +36 w, +40 h.
+api_ui_frame:
+    SAVE
+    call ui_begin
+    call win_insets
+    mov r12, rdi
+    mov eax, [r12 + 8]          ; content width, at least 64
+    sub eax, [win_il]
+    sub eax, [win_ir]
+    cmp eax, 64
+    jge .w
+    mov eax, 64
+.w:
+    mov [r12 + 36], eax
+    mov eax, [r12 + 12]         ; content height, at least 32
+    sub eax, [win_it]
+    sub eax, [win_ib]
+    cmp eax, 32
+    jge .h
+    mov eax, 32
+.h:
+    mov [r12 + 40], eax
+    mov eax, [r12]              ; frame() places content at (x + 6, y + 30)
+    add eax, [win_il]
+    mov [r12 + 28], eax
+    sub eax, 6
+    mov ebx, [r12 + 4]
+    add ebx, [win_it]
+    mov [r12 + 32], ebx
+    sub ebx, 30
+    mov ecx, [r12 + 36]
+    add ecx, 12
+    mov edx, [r12 + 40]
+    add edx, 38
+    mov rsi, [r12 + 16]
+    mov edi, [r12 + 24]
+    call frame
+    RESTORE
+    ret
+
+; RDI = y, RSI = height, RDX = 0 menu bar (top) / 1 status bar (bottom),
+; across the whole screen -> RAX = a text colour that reads on it
+api_ui_bar:
+    SAVE
+    call ui_begin
+    mov ebx, edi
+    mov r8d, edx
+    mov edx, esi
+    cmp byte [ks_on], 0
+    je .builtin
+    xor eax, eax
+    mov ecx, [fb_w]
+    call ks_bar
+    mov eax, [ks_menu_text]
+    test r8d, r8d
+    jz .ret
+    mov eax, [ks_status_text]
+    jmp .ret
+.builtin:
+    mov ecx, 0xC87A40           ; copper pipe on top, steel below
+    mov eax, 0x2A160A
+    test r8d, r8d
+    jz .pipe
+    mov ecx, 0xA8A49C
+    mov eax, 0x1E1A16
+.pipe:
+    push rax
+    call pipe_rows
+    pop rax
+.ret:
+    mov [ui_ret], eax
+    RESTORE
+    mov eax, [ui_ret]
+    ret
+
+; RDI = x, RSI = y, RDX = text, RCX = most characters, R8 = colour,
+; R9 = background colour or -1 (none). 8x16 font.
+api_ui_text:
+    SAVE
+    call ui_begin
+    mov eax, edi
+    mov ebx, esi
+    mov esi, r8d
+    mov ebp, r9d
+    mov r10d, ecx
+.l:
+    test r10d, r10d
+    jle .d
+    mov cl, [rdx]
+    test cl, cl
+    jz .d
+    call draw_char
+    add eax, 8
+    inc rdx
+    dec r10d
+    jmp .l
+.d:
+    RESTORE
+    ret
+
+; RDI = x, RSI = y, RDX = text, RCX = scale, R8 = colour: big block digits
+; (the clock's font: 0-9 : . - and space)
+api_ui_big:
+    SAVE
+    call ui_begin
+    mov eax, edi
+    mov ebx, esi
+    mov r9, rcx
+    mov esi, r8d
+    mov ecx, r9d
+    call text_big
+    RESTORE
+    ret
+
+; RDI = x, RSI = y, RDX = w, RCX = h: copy that part of the back buffer to
+; the screen
+api_ui_flush:
+    SAVE
+    mov eax, edi
+    mov ebx, esi
+    mov r8, rcx
+    mov ecx, edx
+    mov edx, r8d
+    call end_draw
+    RESTORE
+    ret
+
+; RDI = 64-byte buffer <- the look's colours: +0 text, +4 highlight, +8 dim,
+; +12 program, +16 mark, +20 panel, +24 selection, +28 selection (inactive),
+; +32 selected text, +36 separator, +40 track, +44 thumb, +48 thumb light,
+; +52 big digits, +56 their shadow, +60 1 if a scheme is in use.
+; -> RAX = 1 if a scheme is in use
+api_ui_colors:
+    push rcx
+    push rsi
+    push rdi
+    lea rsi, [tc_first]
+    mov ecx, 15
+    rep movsd
+    movzx eax, byte [ks_on]
+    mov [rdi], eax
+    pop rdi
+    pop rsi
+    pop rcx
+    ret
+
+; -> RAX = 0 if no key is waiting, else scan code << 16 | character
+; (UEFI scan codes: 1-4 arrows, 5 Home, 6 End, 9 PgUp, 10 PgDn,
+; 11-20 F1-F10, 23 Esc; Tab is character 9, Enter 13, Backspace 8)
+api_key_full:
+    call gui_readkey
+    ret
+
+; -> RAX = the scheme files on the stick (in /programs, /programs/schemes,
+; /EFI/BOOT...), RDX = how many. Each entry is 320 bytes: +0 full path,
+; +264 offset of the file name in the path (dd).
+api_theme_list:
+    SAVE
+    mov qword [ui_ret], 0
+    mov qword [ui_ret64], 0
+    cmp byte [mounted], 0
+    je .r
+    call gui_init
+    jc .r
+    call gui_scan_programs
+    mov eax, [g_nsch]
+    mov [ui_ret64], rax
+    mov rax, [g_schs]
+    mov [ui_ret], rax
+.r:
+    RESTORE
+    mov rax, [ui_ret]
+    mov rdx, [ui_ret64]
+    ret
+
+; RDI = path of a scheme file (0 = AsmOS's built-in look), RSI = which
+; scheme in the file (0 = first, -1 = the next one after the one in use)
+; -> RAX = 0 and RDX = "Scheme: name (2 of 5)" on success, or RAX = error
+; message
+api_theme_apply:
+    SAVE
+    mov r13, rsi
+    test rdi, rdi
+    jnz .file
+    call ks_reset
+    lea rax, [s_ks_builtin_name]
+    mov [ui_ret64], rax
+    xor eax, eax
+    jmp .ret
+.file:
+    cmp byte [mounted], 0
+    je .fail
+    mov rsi, rdi
+    cmp r13d, -1
+    je .cycle
+    mov [ks_want], r13d
+    call ks_apply_skip
+    jmp .done
+.cycle:
+    call ks_cycle_path
+.done:
+    jc .ret
+    call ks_make_msg
+    lea rax, [ks_msg]
+    mov [ui_ret64], rax
+    xor eax, eax
+    jmp .ret
+.fail:
+    lea rax, [s_ks_notfound_ui]
+.ret:
+    mov [ui_ret], rax
+    RESTORE
+    mov rax, [ui_ret]
+    mov rdx, [ui_ret64]
     ret
 
 ; Free everything LOAD_FILE handed out
@@ -14452,6 +14707,10 @@ run_args     dq 0
 prog_base    dq 0
 prog_pages   dq 0
 gfx_used     db 0
+ui_used      db 0
+align 8
+ui_ret       dq 0
+ui_ret64     dq 0
 lf_count     dd 0
 dma_addr     dq 0
 lf_addr      dq 0
@@ -14460,13 +14719,15 @@ lf_bases     times LF_MAX dq 0
 lf_pages     times LF_MAX dq 0
 run_name     times 256 db 0
 
-api_table    times 16 dq 0
+api_table    times 32 dq 0
 api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_putc, api_puts, api_print_dec, api_print_hex
     dd api_getkey, api_key, api_color, api_pixel
     dd api_rect, api_clear_screen, api_screen_size, api_sleep
     dd api_exit, api_clear_text, api_system_table, api_text_size
-    dd api_load_file, api_alloc_dma, 0
+    dd api_load_file, api_alloc_dma, api_ui_desktop, api_ui_frame
+    dd api_ui_bar, api_ui_text, api_ui_big, api_ui_flush
+    dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply, 0
 
 exc_vectors:
     dd 0, exc_stub_0
@@ -15234,6 +15495,7 @@ s_gd_crash   db 'Divides by zero on purpose', 0
 s_g_generic  db 'AsmOS program', 0
 
 s_g_brand    db 'AsmOS', 0
+s_ks_notfound_ui db 'No disk is mounted', 0
 s_g_menu     db 'File Manager  -  Programs  -  Clock', 0
 s_g_files    db 'File Manager', 0
 s_g_viewer   db 'Viewer', 0
