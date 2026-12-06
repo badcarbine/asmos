@@ -5379,6 +5379,7 @@ G_VIEW_MAX  equ 256 * 1024      ; the viewer shows the first 256 KB
 G_ROW       equ 20              ; file list row height
 G_PROW      equ 36              ; program list row height
 TOPBAR_H    equ 32
+G_GAP       equ 10              ; clear space between windows
 BOTBAR_H    equ 28
 G_MARGIN    equ 16
 CUR_W       equ 11
@@ -5406,6 +5407,7 @@ C_SEL       equ 0x2E5A22        ; selection, focused panel
 C_SEL_OFF   equ 0x3A322A        ; selection, other panel
 
 KS_LIST_MAX     equ 32          ; pieces per window side in a scheme
+KS_TBAR_MAX     equ 40          ; tallest title bar for older schemes
 KS_NIMGS        equ 10          ; images kept for the current scheme
 KS_DESK_DEFAULT equ 0x6B7BA5    ; desktop when a scheme has no pattern
 
@@ -5523,49 +5525,77 @@ gui_init:
     clc
     ret
 
+; RSI = x, y, w, h: copy that part of the back buffer to the screen
+end_draw_rect:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    mov eax, [rsi]
+    mov ebx, [rsi + 4]
+    mov ecx, [rsi + 8]
+    mov edx, [rsi + 12]
+    call end_draw
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
 ; Window and list geometry from the screen size
 gui_layout:
     SAVE
-    mov eax, [fb_w]             ; files: left 55 %
-    sub eax, 3 * G_MARGIN
+    call win_insets
+    ; outer rectangles (everything a window draws, shadow included):
+    ; files on the left 55 %, clock above programs on the right,
+    ; G_GAP between windows, G_MARGIN to the screen edges and bars
+    mov r8d, [fb_w]             ; usable width and height
+    sub r8d, 2 * G_MARGIN
+    mov r9d, [fb_h]
+    sub r9d, TOPBAR_H + BOTBAR_H + 2 * G_MARGIN
+    lea eax, [r8d - G_GAP]
     imul eax, 55
     xor edx, edx
     mov ecx, 100
     div ecx
-    mov [g_fw], eax
-    mov dword [g_fx], G_MARGIN
-    mov r8d, [ks_extra_top]     ; taller title bars of a scheme
-    lea ebx, [r8d + TOPBAR_H + G_MARGIN]
-    mov [g_fy], ebx
-    mov ecx, [fb_h]
-    sub ecx, TOPBAR_H + BOTBAR_H + 2 * G_MARGIN
-    sub ecx, r8d
-    mov [g_fh], ecx
-    lea edx, [eax + 2 * G_MARGIN]   ; right column: clock above programs
-    mov [g_cx], edx
-    mov [g_px], edx
-    mov ebx, [fb_w]
-    sub ebx, edx
-    sub ebx, G_MARGIN
-    mov [g_cw], ebx
-    mov [g_pw], ebx
-    mov ebx, [g_fy]
-    mov [g_cy], ebx
-    lea eax, [ecx - G_MARGIN]
-    sub eax, r8d
+    lea rdi, [g_fo]             ; files
+    mov dword [rdi], G_MARGIN
+    mov dword [rdi + 4], TOPBAR_H + G_MARGIN
+    mov [rdi + 8], eax
+    mov [rdi + 12], r9d
+    lea r10d, [eax + G_MARGIN + G_GAP]  ; right column x
+    mov r11d, r8d
+    add r11d, G_MARGIN
+    sub r11d, r10d              ; and width
+    lea eax, [r9d - G_GAP]
     imul eax, 45
     xor edx, edx
-    mov ebx, 100
-    div ebx
-    mov [g_ch], eax
-    mov edx, [g_cy]
-    lea edx, [edx + eax + G_MARGIN]
-    add edx, r8d
-    mov [g_py], edx
-    sub ecx, eax
-    sub ecx, G_MARGIN
-    sub ecx, r8d
-    mov [g_ph], ecx
+    mov ecx, 100
+    div ecx
+    lea rdi, [g_co]             ; clock
+    mov [rdi], r10d
+    mov dword [rdi + 4], TOPBAR_H + G_MARGIN
+    mov [rdi + 8], r11d
+    mov [rdi + 12], eax
+    lea rdi, [g_po]             ; programs
+    mov [rdi], r10d
+    lea edx, [eax + TOPBAR_H + G_MARGIN + G_GAP]
+    mov [rdi + 4], edx
+    mov [rdi + 8], r11d
+    sub r9d, eax
+    sub r9d, G_GAP
+    mov [rdi + 12], r9d
+    ; frame arguments from them: the content area is the outer rectangle
+    ; less the look's borders, and frame() puts it at (x + 6, y + 30)
+    lea rsi, [g_fo]
+    lea rdi, [g_fx]
+    call .frame_args
+    lea rsi, [g_co]
+    lea rdi, [g_cx]
+    call .frame_args
+    lea rsi, [g_po]
+    lea rdi, [g_px]
+    call .frame_args
 
     mov eax, [g_fx]             ; file list
     add eax, 12
@@ -5615,6 +5645,186 @@ gui_layout:
     jg .r
     mov eax, 1
 .r:
+    ret
+; RSI = outer x, y, w, h -> RDI = frame x, y, w, h
+.frame_args:
+    mov eax, [rsi]
+    add eax, [win_il]
+    sub eax, 6
+    mov [rdi], eax
+    mov eax, [rsi + 4]
+    add eax, [win_it]
+    sub eax, 30
+    mov [rdi + 4], eax
+    mov eax, [rsi + 8]          ; content width, at least 64
+    sub eax, [win_il]
+    sub eax, [win_ir]
+    cmp eax, 64
+    jge .fw
+    mov eax, 64
+.fw:
+    add eax, 12
+    mov [rdi + 8], eax
+    mov eax, [rsi + 12]         ; content height, at least 64
+    sub eax, [win_it]
+    sub eax, [win_ib]
+    cmp eax, 64
+    jge .fh
+    mov eax, 64
+.fh:
+    add eax, 38
+    mov [rdi + 12], eax
+    ret
+
+; RAX = image: ks_marg (left, top, right, bottom) = how many columns and
+; rows at each edge are fully transparent. Called for the second picture,
+; it keeps the smaller margins of the two. (First call: set ks_marg_first.)
+ks_clear_margins:
+    test rax, rax
+    jz .ret
+    SAVE
+    mov r8d, [rax]              ; w
+    mov r9d, [rax + 4]          ; h
+    lea r10, [rax + 8]
+    mov r11d, r8d               ; opaque bounds: x0, y0, x1, y1
+    mov r12d, r9d
+    mov r13d, -1
+    mov r14d, -1
+    xor ebx, ebx                ; y
+.y:
+    cmp ebx, r9d
+    jae .done
+    xor ecx, ecx                ; x
+.x:
+    cmp ecx, r8d
+    jae .ny
+    test dword [r10], 0xFF000000
+    jz .nx
+    cmp ecx, r11d
+    jge .a
+    mov r11d, ecx
+.a:
+    cmp ebx, r12d
+    jge .b
+    mov r12d, ebx
+.b:
+    cmp ecx, r13d
+    jle .c
+    mov r13d, ecx
+.c:
+    mov r14d, ebx
+.nx:
+    add r10, 4
+    inc ecx
+    jmp .x
+.ny:
+    inc ebx
+    jmp .y
+.done:
+    test r13d, r13d
+    js .out                     ; nothing opaque: no margins
+    mov eax, r11d               ; margins of this picture
+    mov ebx, r12d
+    mov ecx, r8d
+    sub ecx, r13d
+    dec ecx
+    mov edx, r9d
+    sub edx, r14d
+    dec edx
+    cmp byte [ks_marg_first], 0
+    jne .set
+    cmp eax, [ks_marg]
+    jae .k1
+    mov [ks_marg], eax
+.k1:
+    cmp ebx, [ks_marg + 4]
+    jae .k2
+    mov [ks_marg + 4], ebx
+.k2:
+    cmp ecx, [ks_marg + 8]
+    jae .k3
+    mov [ks_marg + 8], ecx
+.k3:
+    cmp edx, [ks_marg + 12]
+    jae .out
+    mov [ks_marg + 12], edx
+    jmp .out
+.set:
+    mov [ks_marg], eax
+    mov [ks_marg + 4], ebx
+    mov [ks_marg + 8], ecx
+    mov [ks_marg + 12], edx
+    mov byte [ks_marg_first], 0
+.out:
+    RESTORE
+.ret:
+    ret
+
+; How far each window reaches past its content area, on each side, in the
+; look in use: win_il, win_it, win_ir, win_ib
+win_insets:
+    push rax
+    push rcx
+    cmp byte [ks_on], 0
+    jne .scheme
+    mov dword [win_il], 6       ; built-in: frame() plus its 6-pixel shadow
+    mov dword [win_it], 30
+    mov dword [win_ir], 6 + 6
+    mov dword [win_ib], 8 + 6
+    jmp .r
+.scheme:
+    cmp dword [ks_kind], 1
+    jne .old
+    mov rcx, [ks_win_a]         ; Kaleidoscope 2: the window picture around
+    mov eax, [ks_ct_l]          ; its content rectangle...
+    mov [win_il], eax
+    mov eax, [ks_ct_t]
+    mov [win_it], eax
+    mov eax, [rcx]
+    sub eax, [ks_ct_r]
+    mov [win_ir], eax
+    mov eax, [rcx + 4]
+    sub eax, [ks_ct_b]
+    mov [win_ib], eax
+    push rdx                    ; ...less margins that are see-through in
+    push rsi                    ; both the active and the inactive picture
+    push rdi
+    mov dword [ks_marg], 0
+    mov dword [ks_marg + 4], 0
+    mov dword [ks_marg + 8], 0
+    mov dword [ks_marg + 12], 0
+    mov byte [ks_marg_first], 1
+    mov rax, [ks_win_a]
+    call ks_clear_margins
+    mov rax, [ks_win_i]
+    call ks_clear_margins
+    lea rsi, [ks_marg]
+    lea rdi, [win_il]
+    mov ecx, 4
+.m:
+    mov eax, [rdi]
+    sub eax, [rsi]
+    jns .m_ok
+    xor eax, eax
+.m_ok:
+    mov [rdi], eax
+    add rsi, 4
+    add rdi, 4
+    loop .m
+    pop rdi
+    pop rsi
+    pop rdx
+    jmp .r
+.old:
+    call ks_old_tbar            ; older schemes: outline + title bar
+    add eax, 2
+    mov [win_it], eax
+    mov dword [win_il], 2
+    mov dword [win_ir], 2
+    mov dword [win_ib], 2
+.r:
+    pop rcx
+    pop rax
     ret
 
 ; ---- drawing helpers ---------------------------------------------------------
@@ -7315,13 +7525,8 @@ gui_draw_files:
 .list:
     call gui_draw_filelist
 .flush:
-    mov eax, [g_fx]
-    mov ebx, [g_fy]
-    mov ecx, [g_fw]
-    add ecx, 6
-    mov edx, [g_fh]
-    add edx, 6
-    call end_draw
+    lea rsi, [g_fo]
+    call end_draw_rect
     RESTORE
     ret
 
@@ -8164,13 +8369,8 @@ gui_draw_progs:
     mov edi, [g_plrows]
     call scrollbar
 .flush:
-    mov eax, [g_px]
-    mov ebx, [g_py]
-    mov ecx, [g_pw]
-    add ecx, 6
-    mov edx, [g_ph]
-    add edx, 6
-    call end_draw
+    lea rsi, [g_po]
+    call end_draw_rect
     RESTORE
     ret
 
@@ -11402,7 +11602,6 @@ ks_build:
     lea rdi, [ks_imgs]
     mov ecx, KS_NIMGS
     rep stosq
-    mov dword [ks_extra_top], 0
     mov dword [ks_kind], 3
     mov ebx, -14335             ; Kaleidoscope 2 window?
     call ks_cicn
@@ -11427,10 +11626,6 @@ ks_build:
 .inact:
     mov [ks_win_i], rax
     mov dword [ks_kind], 1
-    mov eax, [ks_ct_t]          ; tall title bars push the panels down
-    sub eax, 46
-    jle .parts
-    mov [ks_extra_top], eax
     jmp .parts
 .try_old:
     mov qword [ks_win_a], 0
@@ -12541,36 +12736,62 @@ ks_frame_new:
     add eax, [ks_tt_b]
     shr eax, 1
 .ty:
+    sub eax, 8                  ; text row, kept inside the visible
+    mov ecx, [kf_oh]            ; (not see-through) part of the picture
+    sub ecx, 16
+    sub ecx, [ks_marg + 12]
+    cmp eax, ecx
+    jle .ty_hi
+    mov eax, ecx
+.ty_hi:
+    cmp eax, [ks_marg + 4]
+    jge .ty_lo
+    mov eax, [ks_marg + 4]
+.ty_lo:
     add eax, [kf_oy]
-    sub eax, 8
     mov [kf_ty], eax
     RESTORE
     ret
 
 ; Older schemes (and colour-only ones): an outline, a title bar with the
 ; scheme's stripes and close box, a border in the title bar's colour
+; -> EAX = title bar height of an older scheme's frame
+ks_old_tbar:
+    push rcx
+    mov eax, 16
+    mov rcx, [ks_stripes]
+    test rcx, rcx
+    jz .s
+    cmp [rcx + 4], eax
+    jbe .s
+    mov eax, [rcx + 4]
+.s:
+    mov rcx, [ks_close_a]       ; both close boxes must fit
+    test rcx, rcx
+    jz .c
+    cmp [rcx + 4], eax
+    jbe .c
+    mov eax, [rcx + 4]
+.c:
+    mov rcx, [ks_close_i]
+    test rcx, rcx
+    jz .ci
+    cmp [rcx + 4], eax
+    jbe .ci
+    mov eax, [rcx + 4]
+.ci:
+    add eax, 4
+    cmp eax, KS_TBAR_MAX
+    jbe .r
+    mov eax, KS_TBAR_MAX
+.r:
+    pop rcx
+    ret
+
 ks_frame_old:
     SAVE
-    mov r15d, 16                ; title bar height
-    mov rax, [ks_stripes]
-    test rax, rax
-    jz .s
-    cmp [rax + 4], r15d
-    jbe .s
-    mov r15d, [rax + 4]
-.s:
-    mov rax, [ks_close_a]
-    test rax, rax
-    jz .c
-    cmp [rax + 4], r15d
-    jbe .c
-    mov r15d, [rax + 4]
-.c:
-    add r15d, 4
-    cmp r15d, 26
-    jbe .tb
-    mov r15d, 26
-.tb:
+    call ks_old_tbar
+    mov r15d, eax
     mov eax, [kf_cx]
     sub eax, 2
     mov [kf_ox], eax
@@ -12611,19 +12832,26 @@ ks_frame_old:
     mov rax, [ks_stripes]       ; stripes along the title bar
     test rax, rax
     jz .sep
-    mov ecx, [rax + 4]
+    mov ecx, [rax + 4]          ; stripe height, at most the bar's
+    lea edx, [r15d - 2]
+    cmp ecx, edx
+    jbe .sh
+    mov ecx, edx
+.sh:
+    push rcx
     mov edx, r15d
     sub edx, ecx
-    shr edx, 1
+    sar edx, 1
     add edx, r12d
+    pop rcx
     push r15
     mov r15, rax
     mov eax, [kf_ox]
     add eax, 4
     mov ebx, edx
+    mov edx, ecx
     mov ecx, [kf_ow]
     sub ecx, 8
-    mov edx, [r15 + 4]
     push rbx
     push rax
     push rcx
@@ -12642,9 +12870,12 @@ ks_frame_old:
     mov edx, 1
     mov esi, [ks_fc]
     call fill_rect
-    mov rax, r13                ; close box
+    mov rax, r13                ; close box, if it fits in the bar
     test rax, rax
     jz .nobox
+    mov ecx, [rax + 4]
+    cmp ecx, r15d
+    ja .nobox
     mov ecx, [kf_ox]
     add ecx, 8
     mov edx, r15d
@@ -13107,7 +13338,6 @@ ks_reset:
     mov ecx, tc_last - tc_first
     rep movsb
     mov byte [ks_on], 0
-    mov dword [ks_extra_top], 0
     pop rdi
     pop rsi
     pop rcx
@@ -13519,6 +13749,12 @@ cmd_kstest:
     call dir_iter
     call crc_init
     mov byte [defer_flush], 0
+    call ks_reset               ; the built-in look first
+    lea rsi, [s_kst_builtin]
+    call ser_puts
+    call kst_fit
+    mov al, 10
+    call ser_putc
     xor r12d, r12d
 .file:
     cmp r12d, [kst_n]
@@ -13564,9 +13800,10 @@ cmd_kstest:
     call ser_putc
     lea rsi, [ks_name]
     call ser_puts
+    call kst_draw
+    call kst_fit
     mov al, 10
     call ser_putc
-    call kst_draw
     jmp .next
 .err:
     lea rsi, [s_kst_err]
@@ -13638,6 +13875,139 @@ kst_cb:
 .stop:
     RESTORE
     stc
+    ret
+
+; Window spacing check: lay the desktop out, draw each window alone on a
+; key colour and find what it really covered. Prints, tab-separated,
+; "FIT", the most any drawing reaches outside its window's outer rectangle
+; (must be 0: windows are G_GAP apart) and the most room left unused on
+; one side (0 = exactly G_GAP between what is drawn).
+KST_KEY equ 0xFE01FE
+kst_fit:
+    SAVE
+    call gui_layout
+    xor r12d, r12d              ; worst overflow
+    xor r13d, r13d              ; worst slack
+    lea rsi, [g_fo]
+    lea rdi, [g_fx]
+    lea rdx, [s_g_files]
+    mov r8d, 1
+    call .one
+    lea rsi, [g_co]
+    lea rdi, [g_cx]
+    lea rdx, [s_g_clock]
+    xor r8d, r8d
+    call .one
+    lea rsi, [g_po]
+    lea rdi, [g_px]
+    lea rdx, [s_g_progs]
+    xor r8d, r8d
+    call .one
+    lea rsi, [s_kst_fit]
+    call ser_puts
+    mov eax, r12d
+    call ser_dec
+    mov al, 9
+    call ser_putc
+    mov eax, r13d
+    call ser_dec
+    RESTORE
+    ret
+; RSI outer rect, RDI frame args, RDX title, R8D focus
+.one:
+    push rsi
+    push rdx
+    push r8
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    mov edx, [fb_h]
+    mov esi, KST_KEY
+    call fill_rect
+    pop r8
+    pop rdx
+    mov eax, [rdi]
+    mov ebx, [rdi + 4]
+    mov ecx, [rdi + 8]
+    push rdx
+    mov edx, [rdi + 12]
+    pop rsi
+    push rdi
+    mov edi, r8d
+    call frame
+    pop rdi
+    pop rsi
+    mov eax, KST_KEY
+    call conv
+    mov r15d, eax               ; key in screen format
+    mov r8d, [fb_w]             ; bounding box x0, y0, x1, y1
+    mov r9d, [fb_h]
+    mov r10d, -1
+    mov r11d, -1
+    xor ebx, ebx
+.y:
+    cmp ebx, [fb_h]
+    jae .box
+    push rdi
+    xor eax, eax
+    call pixel_addr
+    xor ecx, ecx
+.x:
+    cmp ecx, [fb_w]
+    jae .ny
+    mov eax, [rdi + rcx * 4]
+    and eax, 0xFFFFFF
+    cmp eax, r15d
+    je .nx
+    cmp ecx, r8d
+    jge .a
+    mov r8d, ecx
+.a:
+    cmp ebx, r9d
+    jge .b
+    mov r9d, ebx
+.b:
+    cmp ecx, r10d
+    jle .c
+    mov r10d, ecx
+.c:
+    mov r11d, ebx
+.nx:
+    inc ecx
+    jmp .x
+.ny:
+    pop rdi
+    inc ebx
+    jmp .y
+.box:
+    inc r10d                    ; exclusive right, bottom
+    inc r11d
+    mov eax, [rsi]              ; left: outer x - x0
+    sub eax, r8d
+    call .side
+    mov eax, [rsi + 4]          ; top
+    sub eax, r9d
+    call .side
+    mov eax, r10d               ; right: x1 - (outer x + w)
+    sub eax, [rsi]
+    sub eax, [rsi + 8]
+    call .side
+    mov eax, r11d               ; bottom
+    sub eax, [rsi + 4]
+    sub eax, [rsi + 12]
+.side:                          ; EAX > 0 overflow, < 0 slack
+    test eax, eax
+    js .slack
+    cmp eax, r12d
+    jle .sr
+    mov r12d, eax
+.sr:
+    ret
+.slack:
+    neg eax
+    cmp eax, r13d
+    jle .sr
+    mov r13d, eax
     ret
 
 ; Draw the desktop with the scheme: two windows and both bars
@@ -14300,6 +14670,15 @@ g_vsize      dq 0
 g_vtop       dq 0
 g_last_sec   db 0xFF
 g_seed       dd 0x2545F491
+g_fo dd 0, 0, 0, 0             ; outer rectangles of the windows
+g_co dd 0, 0, 0, 0
+g_po dd 0, 0, 0, 0
+win_il dd 0                     ; borders of the look in use
+win_it dd 0
+win_ir dd 0
+win_ib dd 0
+ks_marg dd 0, 0, 0, 0           ; see-through edges of a window picture
+ks_marg_first db 0
 g_fx dd 0
 g_fy dd 0
 g_fw dd 0
@@ -14733,7 +15112,6 @@ ks_outlen    dd 0
 ks_kind      dd 0
 ks_menu_c    dd 0
 ks_plac_c    dd 0
-ks_extra_top dd 0
 ks_desk_col  dd KS_DESK_DEFAULT
 ks_menu_col  dd 0
 ks_menu_text dd 0
@@ -14796,6 +15174,8 @@ kst_crctab   times 256 dd 0
 s_kst_tag    db 'KS', 9, 0
 s_kst_err    db 'ERR', 9, 0
 s_kst_done   db 'KS DONE', 10, 0
+s_kst_fit    db 9, 'FIT', 9, 0
+s_kst_builtin db 'KS', 9, 'built-in', 0
 %endif
 
 s_ks_hqx        db '(This file must be converted with BinHex', 0

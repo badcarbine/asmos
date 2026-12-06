@@ -93,6 +93,12 @@ Older 1.x schemes (close box and title-bar "racing stripes") get a frame built
 around those pieces. The few schemes that draw windows with their own 68k code
 get a frame in their colours.
 
+Frames differ a lot in size from scheme to scheme (thin outlines, thick
+textured borders, tall title tabs), so the desktop measures the borders of the
+look in use (the window picture around its content area, less any edges
+that are see-through) and lays the windows out by their outer edges: there are
+always exactly 10 pixels between windows and they never overlap.
+
 Tested against every scheme archive from masswerk and the Mac Themes Garden
 (about 4,100 archives and 4,600 schemes): the unpacked resource forks match
 The Unarchiver byte for byte. The only exception is one archive that is
