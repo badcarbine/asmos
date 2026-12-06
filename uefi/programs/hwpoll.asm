@@ -1637,6 +1637,15 @@ cpuid_leaf:
     cpuid
     test r13d, r13d             ; subleaves: only those with something in them
     jz .show
+    cmp r12d, 0xB
+    je .topo
+    cmp r12d, 0x1F
+    jne .any
+.topo:
+    test ecx, 0xFF00            ; level type 0: no more levels
+    jnz .show
+    jmp .next
+.any:
     mov r8d, eax
     or r8d, ebx
     or r8d, ecx
@@ -2492,6 +2501,14 @@ pci_caps:
     and eax, 15
     lea rsi, [pcie_types]
     call lookup
+    mov eax, r14d
+    shr eax, 20
+    and eax, 15
+    cmp eax, 9                  ; integrated endpoint: no link
+    jne .link
+    call emit
+    jmp .next
+.link:
     OUT ', link '
     lea ecx, [r12d + 0x0C]      ; link capabilities
     call cfg_rd
@@ -2683,6 +2700,14 @@ nv_gpu:
     OUT ', PMC_BOOT_42 '
     mov eax, r8d
     call out_hex
+    mov eax, r8d
+    and eax, 0xFFFFF000
+    cmp eax, 0xBAD0A000
+    jne .chip
+    OUT ' -> register error: the GPU is clock-gated or in a low-power state'
+    call emits
+    jmp .r
+.chip:
     OUT ' -> chip '
     mov eax, r8d                ; architecture + implementation
     shr eax, 20
