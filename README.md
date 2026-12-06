@@ -258,6 +258,60 @@ It turns AVX on (CR4.OSXSAVE and XCR0) when the CPU has it. It writes to a
 device in only one place: it sizes the NVIDIA GPU's BARs, with decoding
 switched off, and skips that if the GPU drives the firmware's screen.
 
+### A local coding assistant: Qwen3-Coder on the CPU (`qwen`)
+
+`run /programs/qwen.bin` chats with **Qwen3-Coder-30B-A3B-Instruct**
+(Q4_K_M, an 18.6 GB GGUF file) with no operating system underneath: the
+inference engine, `uefi/programs/llm.inc`, is about 4000 lines of x86-64
+assembly using AVX2, FMA and F16C. It is a mixture-of-experts model: each
+token uses 8 of 128 experts per layer, about 3.3 billion of its 30.5 billion
+weights, so it runs at roughly 10-17 tokens/s on a laptop such as the Acer
+Nitro 5 AN515-54 (i5/i7 9th gen, 32 GB, dual-channel DDR4). Memory bandwidth
+sets the speed; the GTX 1050 can't help (no NVIDIA driver, and only 3 GB).
+
+How it works:
+
+- the model is read from the USB stick through the firmware's FAT driver
+  into one block of memory (it needs about 22 GB free: 18.6 GB of weights,
+  3 GB of KV cache for a 32K context, scratch space);
+- every core runs the engine: the boot processor in the program, the others
+  started with the firmware's MP Services protocol; idle cores wait with
+  MONITOR/MWAIT;
+- matrix rows are dotted with the activations quantised to 8 bits (llama.cpp's
+  Q4_K / Q6_K / Q8_K layouts, VPMADDUBSW); the KV cache is fp16;
+- the tokenizer (byte-level BPE with Qwen2's pre-tokenizer, 151,936 tokens)
+  is built from the GGUF file itself;
+- sampling uses Qwen's recommended settings: temperature 0.7, top-p 0.8,
+  top-k 20, repetition penalty 1.05.
+
+Getting the model onto the stick: FAT32 can't store a file of 4 GB or more,
+so `uefi/tools/split-model.sh` (macOS or Linux) copies it in 4000 MB parts to
+`\models\qwen3coder.gguf.000`, `.001`, ... on the stick:
+
+```bash
+sh uefi/tools/split-model.sh Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf /Volumes/STICK
+```
+
+The file is at
+huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF. A copy pulled with
+Ollama (`ollama pull qwen3-coder:30b`) is the largest file in
+`~/.ollama/models/blobs`; copy it rather than moving it, or Ollama will lose it.
+The stick needs about 20 GB free, and `programs/qwen.bin` on it too.
+
+In the chat, type a message and press Enter; end a line with `\` to go on to
+another line. Any key stops an answer. `/reset` forgets the conversation,
+`/exit` quits. Options: `run /programs/qwen.bin [model path] [ctx=N]
+[threads=N] [greedy]`. A path to a single file (under 4 GB) works too, for
+smaller models. The engine also runs Qwen3 and Qwen2.5-Coder dense models;
+weights must be Q4_K, Q6_K or F32. UTF-8 that the console can't draw
+becomes `?`; code blocks are shown in green.
+
+`uefi/tools/llmtest/` runs the same engine on Linux (`build.sh`, then
+`llmtest MODEL.gguf chat "question"`). It was checked against
+`ref_forward.py`, a NumPy implementation of the model: the tokenizer matches
+Hugging Face's on every test string, and the final logits agree to a
+correlation of 0.9992 with the same top-10 tokens.
+
 If a program - or a typed instruction - faults (divide by zero, bad memory
 access, invalid instruction...), AsmOS catches the CPU exception with its own
 interrupt handlers and reports it, with the offset in the file for programs,
