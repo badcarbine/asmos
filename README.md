@@ -233,6 +233,31 @@ It only reads: it does not size BARs (that means writing to device
 registers) or decode the DSDT's AML bytecode, and it cannot see devices
 attached behind USB or storage controllers, which would need those drivers.
 
+### Hardware survey for running a language model (`hwpoll`)
+
+`run /programs/hwpoll.bin` (or `run /programs/hwpoll.bin nobench` to skip
+the speed tests) collects what a program that runs a large language model on
+the machine needs to know, and saves the full report to `\HWPOLL.TXT` at the
+root of the stick through the firmware's FAT driver. The report is saved again
+after every section, so it survives a hang. A short summary is shown on
+screen:
+
+- firmware, SMBIOS (model, BIOS, every memory module with type and speed);
+- CPU: every `cpuid` leaf, features (AVX2, FMA, AVX-512, VNNI, AMX), caches,
+  topology, frequencies, control registers, Intel power and turbo MSRs;
+- the UEFI memory map, and how much memory a program can really allocate;
+- ACPI tables, PCI devices with their capabilities (power state, PCIe link,
+  MSI). An NVIDIA GPU gets more detail: chip ID and BAR sizes;
+- screen modes, disks (with a 64 MB read-speed test);
+- memory bandwidth and AVX2/FMA/int8 throughput, on one core and on all cores
+  at once (through the firmware's MP Services);
+- a table of how Qwen3-Coder-30B-A3B fits: GGUF quantisations, KV cache for
+  8K and 32K context, and an estimate of the best possible tokens per second.
+
+It turns AVX on (CR4.OSXSAVE and XCR0) when the CPU has it. It writes to a
+device in only one place: it sizes the NVIDIA GPU's BARs, with decoding
+switched off, and skips that if the GPU drives the firmware's screen.
+
 If a program - or a typed instruction - faults (divide by zero, bad memory
 access, invalid instruction...), AsmOS catches the CPU exception with its own
 interrupt handlers and reports it, with the offset in the file for programs,
