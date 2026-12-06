@@ -5934,8 +5934,9 @@ text_big:
     mov r8d, eax
     mov r9d, ebx
     mov r10d, ecx
+    mov r15, rdx                ; string (RDX is the block height below)
 .ch:
-    movzx eax, byte [rdx]
+    movzx eax, byte [r15]
     test eax, eax
     jz .done
     sub eax, 32
@@ -5977,7 +5978,7 @@ text_big:
     mov eax, r10d
     shl eax, 3
     add r8d, eax
-    inc rdx
+    inc r15
     jmp .ch
 .done:
     RESTORE
