@@ -4,7 +4,7 @@ A tiny x86 operating system written entirely in NASM assembly, in two versions:
 
 | Version | File | For | Size |
 |---|---|---|---|
-| **UEFI** (64-bit) | `uefi/asmos-uefi.asm` -> `BOOTX64.EFI` | modern PCs, including UEFI-only ones | 40 KB |
+| **UEFI** (64-bit) | `uefi/asmos-uefi.asm` -> `BOOTX64.EFI` | modern PCs, including UEFI-only ones | 56 KB |
 | **Legacy BIOS** (32-bit) | `asmos.asm` -> `asmos.img` | older PCs, or newer ones with CSM/Legacy boot | 6 KB |
 
 ## UEFI version (use this on UEFI-only PCs)
@@ -15,6 +15,46 @@ A complete UEFI application, PE32+ header written by hand in the source, so
 NASM is the only tool needed. Display driver on the UEFI Graphics Output
 Protocol framebuffer (RGB/BGR pixel formats, mode selection, RAM back buffer);
 keyboard, clock, memory map, reboot and shutdown through UEFI services.
+
+### Desktop (`gui`)
+
+Type `gui` (or `desktop`) for a graphical desktop with three panels:
+
+- **File Manager**: browse the mounted FAT32 volume. Folders first, then
+  files, with sizes; `.bin` programs are shown in green. Enter opens a folder,
+  runs a program or shows a text file in a scrollable viewer; Backspace goes
+  up a folder.
+- **Clock**: a brass pressure-gauge clock with hour, minute and second hands,
+  plus the time and date (with the weekday) from the real-time clock. The time
+  is also shown in the top bar.
+- **Programs**: every AsmOS program found in `/EFI/BOOT/programs`,
+  `/programs`, `/EFI/BOOT` and the root (only files that start with
+  `ASMOSPRG`), with a short description. Programs run from their own folder,
+  so `hwinfo` finds `pci.ids` there.
+
+| Key | |
+|---|---|
+| Tab | switch between File Manager and Programs |
+| arrows, PgUp, PgDn, Home, End | move the selection (scroll in the viewer) |
+| Enter | open a folder, view a file, run a program |
+| A | run the selected program with arguments |
+| Backspace | parent folder (closes the viewer) |
+| D | rescan disks |
+| F5 | refresh |
+| Esc | back to the terminal |
+
+A program's output appears in the terminal window; press a key afterwards to
+return to the desktop. The volume is found again by its serial number after
+each program, so the desktop still works after `cam.bin` hands the USB
+controller back. If the firmware offers a mouse (UEFI Simple Pointer, usually
+USB mice; laptop touchpads often aren't supported by firmware), a click
+selects and a second click opens or runs.
+
+The look is an original industrial theme (riveted steel plates, copper and
+steel pipes, a brass gauge, green indicator lamps), all drawn in code. It is
+inspired by **"BoilerPlate", a Kaleidoscope scheme by timechanic industries
+(1998)** for Mac OS 7-9. See it on
+[Mac Themes Garden](https://macthemes.garden/themes/95a85cd284c4-BoilerPlate).
 
 ### FAT32 file system
 

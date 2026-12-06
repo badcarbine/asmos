@@ -16,6 +16,9 @@
 ;                never reads slow VRAM.
 ;    * Keyboard: UEFI Simple Text Input (works with USB keyboards)
 ;    * Clock, memory map, reboot, shutdown: UEFI boot/runtime services
+;    * Desktop ("gui"): file manager, clock and program launcher. Its look is
+;      inspired by "BoilerPlate", a Kaleidoscope scheme by timechanic
+;      industries (1998); the artwork is original and drawn in code.
 ; =============================================================================
 
 bits 64
@@ -396,6 +399,8 @@ pixel_addr:
 flush_rect:
     cmp byte [have_back], 0
     je .ret
+    cmp byte [defer_flush], 0   ; the desktop draws in batches
+    jne .ret
     SAVE
     mov r8d, ecx
     call pixel_addr
@@ -5346,6 +5351,3469 @@ exec_init:
     call api_init
     ret
 
+; =============================================================================
+;  Desktop ("gui"): file manager, clock and program launcher
+;
+;  Look: an original industrial theme - riveted steel plates, copper pipes,
+;  a brass pressure-gauge clock and green indicator lamps - inspired by the
+;  Kaleidoscope scheme "BoilerPlate" by timechanic industries (1998, Mac OS
+;  7-9; see https://macthemes.garden/themes/95a85cd284c4-BoilerPlate).
+;  None of their artwork is copied: everything here is drawn by code.
+;
+;  Keys: Tab switches panel, arrows / PgUp / PgDn / Home / End move,
+;  Enter opens a folder, views a file or runs a program, Backspace goes up,
+;  A runs a program with arguments, D rescans disks, F5 refreshes,
+;  Esc goes back to the terminal. A mouse works too when the firmware
+;  offers one (UEFI Simple Pointer): click selects, click again opens.
+; =============================================================================
+G_MAX       equ 1024            ; entries shown per folder
+G_ENT       equ 272             ; name[256], attributes @256, size @264
+G_PMAX      equ 32              ; programs in the launcher
+G_PENT      equ 320             ; path[256], size @256, name offset @264
+G_BUF_SIZE  equ G_MAX * G_ENT + G_MAX * 4 + G_PMAX * G_PENT
+G_VIEW_MAX  equ 256 * 1024      ; the viewer shows the first 256 KB
+G_ROW       equ 20              ; file list row height
+G_PROW      equ 36              ; program list row height
+TOPBAR_H    equ 32
+BOTBAR_H    equ 28
+G_MARGIN    equ 16
+CUR_W       equ 11
+CUR_H       equ 18
+
+SC_UP       equ 1               ; UEFI scan codes
+SC_DOWN     equ 2
+SC_RIGHT    equ 3
+SC_LEFT     equ 4
+SC_HOME     equ 5
+SC_END      equ 6
+SC_PGUP     equ 9
+SC_PGDN     equ 10
+SC_F5       equ 0x0F
+SC_ESC      equ 0x17
+
+C_TEXT      equ 0xE8D8B8        ; parchment
+C_BRASS     equ 0xF2C66D
+C_DIM       equ 0x9A8C78
+C_PROG      equ 0x9CF08A
+C_GREEN     equ 0x7CFF6B
+C_IRON      equ 0x2B2622
+C_PANEL     equ 0x15120F
+C_SEL       equ 0x2E5A22        ; selection, focused panel
+C_SEL_OFF   equ 0x3A322A        ; selection, other panel
+
+cmd_gui:
+    call gui_init
+    jc .nomem
+    mov byte [defer_flush], 0
+    call gui_layout
+    call gui_scan_programs
+    call gui_load_dir
+    mov byte [g_view], 0
+    mov byte [g_quit], 0
+    mov qword [g_msg], 0
+.full:
+    mov byte [g_redraw], 0
+    call gui_draw_all
+.loop:
+    cmp byte [g_quit], 0
+    jne .exit
+    call gui_tick
+    call gui_mouse
+    call gui_readkey
+    test eax, eax
+    jz .idle
+    call gui_key
+    jmp .redraw
+.idle:
+    cmp byte [g_redraw], 0
+    jne .redraw
+    mov ecx, 15000              ; 15 ms
+    mov rax, [bs]
+    EFI [rax + BS_STALL]
+    jmp .loop
+.redraw:
+    movzx eax, byte [g_redraw]
+    cmp eax, 2
+    jae .full
+    mov byte [g_redraw], 0
+    test eax, eax
+    jz .loop
+    call gui_draw_panels
+    call cursor_draw
+    jmp .loop
+.exit:
+    mov byte [defer_flush], 0
+    call draw_desktop
+    call con_clear
+    ret
+.nomem:
+    lea rsi, [s_g_nomem]
+    jmp con_puts
+
+; One-time setup: list buffers, viewer buffer, the mouse. CF=1 if no memory.
+gui_init:
+    cmp qword [g_buf], 0
+    jne .view
+    xor ecx, ecx
+    mov edx, 2
+    mov r8d, (G_BUF_SIZE + 4095) / 4096
+    lea r9, [g_buf]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jz .got
+    mov qword [g_buf], 0
+    stc
+    ret
+.got:
+    mov rax, [g_buf]
+    add rax, G_MAX * G_ENT
+    mov [g_order], rax
+    add rax, G_MAX * 4
+    mov [g_progs], rax
+.view:
+    cmp qword [g_vbuf], 0       ; no viewer buffer is not fatal
+    jne .ptr
+    xor ecx, ecx
+    mov edx, 2
+    mov r8d, G_VIEW_MAX / 4096
+    lea r9, [g_vbuf]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jz .ptr
+    mov qword [g_vbuf], 0
+.ptr:
+    cmp byte [g_ptr_tried], 0
+    jne .ok
+    mov byte [g_ptr_tried], 1
+    mov qword [g_ptr], 0
+    cmp byte [have_back], 0     ; the cursor is erased from the back buffer
+    je .ok
+    lea rcx, [ptr_guid]
+    xor edx, edx
+    lea r8, [tmp_ptr]
+    mov rax, [bs]
+    EFI [rax + BS_LOCATE_PROT]
+    test rax, rax
+    jnz .ok
+    mov rcx, [tmp_ptr]
+    test rcx, rcx
+    jz .ok
+    mov [g_ptr], rcx
+    xor edx, edx                ; Reset(this, FALSE)
+    EFI [rcx]
+    mov eax, [fb_w]
+    shr eax, 1
+    mov [g_mx], eax
+    mov eax, [fb_h]
+    shr eax, 1
+    mov [g_my], eax
+.ok:
+    clc
+    ret
+
+; Window and list geometry from the screen size
+gui_layout:
+    SAVE
+    mov eax, [fb_w]             ; files: left 55 %
+    sub eax, 3 * G_MARGIN
+    imul eax, 55
+    xor edx, edx
+    mov ecx, 100
+    div ecx
+    mov [g_fw], eax
+    mov dword [g_fx], G_MARGIN
+    mov dword [g_fy], TOPBAR_H + G_MARGIN
+    mov ecx, [fb_h]
+    sub ecx, TOPBAR_H + BOTBAR_H + 2 * G_MARGIN
+    mov [g_fh], ecx
+    lea edx, [eax + 2 * G_MARGIN]   ; right column: clock above programs
+    mov [g_cx], edx
+    mov [g_px], edx
+    mov ebx, [fb_w]
+    sub ebx, edx
+    sub ebx, G_MARGIN
+    mov [g_cw], ebx
+    mov [g_pw], ebx
+    mov dword [g_cy], TOPBAR_H + G_MARGIN
+    lea eax, [ecx - G_MARGIN]
+    imul eax, 45
+    xor edx, edx
+    mov ebx, 100
+    div ebx
+    mov [g_ch], eax
+    lea edx, [eax + TOPBAR_H + 2 * G_MARGIN]
+    mov [g_py], edx
+    sub ecx, eax
+    sub ecx, G_MARGIN
+    mov [g_ph], ecx
+
+    mov eax, [g_fx]             ; file list
+    add eax, 12
+    mov [g_flx], eax
+    mov eax, [g_fy]
+    add eax, 62
+    mov [g_fly], eax
+    mov eax, [g_fw]
+    sub eax, 36
+    mov [g_flw], eax
+    mov eax, [g_fh]
+    sub eax, 72
+    xor edx, edx
+    mov ecx, G_ROW
+    div ecx
+    call .at_least_1
+    mov [g_flrows], eax
+    mov eax, [g_fh]             ; viewer
+    sub eax, 70
+    shr eax, 4
+    call .at_least_1
+    mov [g_vrows], eax
+    mov eax, [g_fw]
+    sub eax, 28
+    shr eax, 3
+    mov [g_vcols], eax
+    mov eax, [g_px]             ; program list
+    add eax, 12
+    mov [g_plx], eax
+    mov eax, [g_py]
+    add eax, 36
+    mov [g_ply], eax
+    mov eax, [g_pw]
+    sub eax, 36
+    mov [g_plw], eax
+    mov eax, [g_ph]
+    sub eax, 46
+    xor edx, edx
+    mov ecx, G_PROW
+    div ecx
+    call .at_least_1
+    mov [g_plrows], eax
+    RESTORE
+    ret
+.at_least_1:
+    test eax, eax
+    jg .r
+    mov eax, 1
+.r:
+    ret
+
+; ---- drawing helpers ---------------------------------------------------------
+
+begin_draw:
+    mov byte [defer_flush], 1
+    ret
+
+; EAX, EBX, ECX, EDX = rectangle: stop deferring and copy it to the screen
+end_draw:
+    SAVE
+    mov byte [defer_flush], 0
+    cmp eax, [fb_w]
+    jae .done
+    cmp ebx, [fb_h]
+    jae .done
+    mov esi, eax
+    add esi, ecx
+    cmp esi, [fb_w]
+    jbe .w
+    mov ecx, [fb_w]
+    sub ecx, eax
+.w:
+    mov esi, ebx
+    add esi, edx
+    cmp esi, [fb_h]
+    jbe .h
+    mov edx, [fb_h]
+    sub edx, ebx
+.h:
+    test ecx, ecx
+    jz .done
+    test edx, edx
+    jz .done
+    call flush_rect
+.done:
+    RESTORE
+    ret
+
+; EAX = 0xRRGGBB, ECX = factor 0..255 -> EAX darkened
+shade:
+    push rbx
+    push rdx
+    push rsi
+    mov esi, eax
+    mov eax, esi
+    shr eax, 16
+    and eax, 0xFF
+    imul eax, ecx
+    shr eax, 8
+    shl eax, 16
+    mov ebx, eax
+    mov eax, esi
+    shr eax, 8
+    and eax, 0xFF
+    imul eax, ecx
+    shr eax, 8
+    shl eax, 8
+    or ebx, eax
+    mov eax, esi
+    and eax, 0xFF
+    imul eax, ecx
+    shr eax, 8
+    or eax, ebx
+    pop rsi
+    pop rdx
+    pop rbx
+    ret
+
+; ESI = colour 1, EDI = colour 2, EAX = t 0..256 -> EAX between them
+lerp:
+    push rbx
+    push rcx
+    push rdx
+    push r8
+    mov r8d, eax
+    xor ebx, ebx
+    mov ecx, 16
+.ch:
+    mov eax, esi
+    shr eax, cl
+    and eax, 0xFF
+    mov edx, edi
+    shr edx, cl
+    and edx, 0xFF
+    sub edx, eax
+    imul edx, r8d
+    sar edx, 8
+    add eax, edx
+    and eax, 0xFF
+    shl eax, cl
+    or ebx, eax
+    sub ecx, 8
+    jns .ch
+    mov eax, ebx
+    pop r8
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; EAX x, EBX y, ECX w, EDX h, ESI top colour, EDI bottom colour
+vgrad:
+    SAVE
+    mov r12d, edx
+    mov r13d, eax
+    mov r14d, ecx
+    xor r15d, r15d
+.row:
+    cmp r15d, r12d
+    jae .done
+    mov eax, r15d
+    shl eax, 8
+    xor edx, edx
+    mov ecx, r12d
+    div ecx
+    call lerp
+    push rsi
+    mov esi, eax
+    mov eax, r13d
+    mov ecx, r14d
+    mov edx, 1
+    call fill_rect
+    pop rsi
+    inc ebx
+    inc r15d
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; EAX x, EBX y, ECX w, EDX h, ESI light (top/left), EDI dark, R8D thickness
+bevel:
+    SAVE
+    mov r9d, ecx
+    mov r10d, edx
+    mov edx, r8d                ; top
+    call fill_rect
+    mov ecx, r8d                ; left
+    mov edx, r10d
+    call fill_rect
+    mov esi, edi
+    mov ecx, r9d                ; bottom
+    mov edx, r8d
+    push rbx
+    add ebx, r10d
+    sub ebx, r8d
+    call fill_rect
+    pop rbx
+    add eax, r9d                ; right
+    sub eax, r8d
+    mov ecx, r8d
+    mov edx, r10d
+    call fill_rect
+    RESTORE
+    ret
+
+; EAX = n -> EAX = floor(sqrt(n))
+isqrt:
+    push rbx
+    push rcx
+    push rdx
+    mov ecx, eax
+    xor eax, eax
+    mov ebx, 1 << 30
+.top:
+    cmp ebx, ecx
+    jbe .loop
+    shr ebx, 2
+    jnz .top
+.loop:
+    test ebx, ebx
+    jz .done
+    lea edx, [eax + ebx]
+    cmp ecx, edx
+    jb .skip
+    sub ecx, edx
+    shr eax, 1
+    add eax, ebx
+    jmp .next
+.skip:
+    shr eax, 1
+.next:
+    shr ebx, 2
+    jmp .loop
+.done:
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; EAX = centre x, EBX = centre y, ECX = radius, ESI = colour
+disc:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r10d, ecx
+    mov r11d, ecx
+    neg r11d                    ; dy
+.row:
+    cmp r11d, r10d
+    jg .done
+    mov eax, r10d
+    imul eax, eax
+    mov edx, r11d
+    imul edx, edx
+    sub eax, edx
+    call isqrt
+    mov ecx, eax
+    lea ecx, [ecx * 2 + 1]
+    mov edx, r8d
+    sub edx, eax
+    mov eax, edx
+    lea ebx, [r9d + r11d]
+    mov edx, 1
+    call fill_rect
+    inc r11d
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; EAX, EBX = centre of a rivet
+rivet:
+    SAVE
+    mov ecx, 3
+    inc eax
+    inc ebx
+    mov esi, 0x120F0C
+    call disc
+    dec eax
+    dec ebx
+    mov esi, 0x7A7066
+    call disc
+    dec eax
+    dec ebx
+    mov ecx, 1
+    mov esi, 0xCFC5B8
+    call disc
+    RESTORE
+    ret
+
+; EAX, EBX = centre, ESI = 0 off / 1 on
+lamp:
+    SAVE
+    mov edi, esi
+    mov ecx, 6
+    mov esi, 0x0A0806
+    call disc
+    mov ecx, 5
+    mov esi, 0x1A2E18
+    test edi, edi
+    jz .off
+    mov esi, 0x2FB82A
+    call disc
+    mov ecx, 3
+    mov esi, 0x8CFF7A
+    call disc
+    dec eax
+    dec ebx
+    mov ecx, 1
+    mov esi, 0xEAFFE2
+    call disc
+    jmp .done
+.off:
+    call disc
+    mov ecx, 2
+    mov esi, 0x284A24
+    call disc
+.done:
+    RESTORE
+    ret
+
+; RDX = string -> ECX = length
+g_strlen:
+    xor ecx, ecx
+.l:
+    cmp byte [rdx + rcx], 0
+    je .d
+    inc ecx
+    jmp .l
+.d:
+    ret
+
+; EAX x, EBX y, RDX string, ESI colour, ECX = most characters (transparent)
+text_n:
+    SAVE
+    mov ebp, -1
+    mov r8d, ecx
+.l:
+    test r8d, r8d
+    jle .d
+    mov cl, [rdx]
+    test cl, cl
+    jz .d
+    call draw_char
+    add eax, 8
+    inc rdx
+    dec r8d
+    jmp .l
+.d:
+    RESTORE
+    ret
+
+; Same with a dark drop shadow
+text_sh:
+    SAVE
+    mov edi, esi
+    inc eax
+    inc ebx
+    mov esi, 0x050403
+    call text_n
+    dec eax
+    dec ebx
+    mov esi, edi
+    call text_n
+    RESTORE
+    ret
+
+; Engraved text on light metal: ESI = dark colour, EDI = highlight
+text_eng:
+    SAVE
+    xchg esi, edi
+    inc ebx
+    call text_n
+    dec ebx
+    xchg esi, edi
+    call text_n
+    RESTORE
+    ret
+
+; EAX x, EBX y, RDX string, ESI colour, ECX scale: big pixel font
+text_big:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r10d, ecx
+.ch:
+    movzx eax, byte [rdx]
+    test eax, eax
+    jz .done
+    sub eax, 32
+    cmp eax, 95
+    jb .ok
+    mov eax, '?' - 32
+.ok:
+    shl eax, 4
+    lea r11, [font]
+    add r11, rax
+    xor r12d, r12d
+.row:
+    cmp r12d, 16
+    jae .next_ch
+    mov r13b, [r11 + r12]
+    xor r14d, r14d
+.col:
+    cmp r14d, 8
+    jae .next_row
+    test r13b, 0x80
+    jz .skip
+    mov eax, r14d
+    imul eax, r10d
+    add eax, r8d
+    mov ebx, r12d
+    imul ebx, r10d
+    add ebx, r9d
+    mov ecx, r10d
+    mov edx, r10d
+    call fill_rect
+.skip:
+    shl r13b, 1
+    inc r14d
+    jmp .col
+.next_row:
+    inc r12d
+    jmp .row
+.next_ch:
+    mov eax, r10d
+    shl eax, 3
+    add r8d, eax
+    inc rdx
+    jmp .ch
+.done:
+    RESTORE
+    ret
+
+; EAX x, EBX y, ECX kind: 0 folder, 1 file, 2 program, 3 parent folder
+icon:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    cmp ecx, 1
+    je .file
+    cmp ecx, 2
+    je .prog
+    cmp ecx, 3
+    je .up
+    lea eax, [r8d + 1]          ; folder: brass box with a tab
+    lea ebx, [r9d + 2]
+    mov ecx, 6
+    mov edx, 3
+    mov esi, 0xB8892E
+    call fill_rect
+    lea ebx, [r9d + 4]
+    mov ecx, 14
+    mov edx, 10
+    mov esi, 0xD9A440
+    call fill_rect
+    lea eax, [r8d + 2]
+    lea ebx, [r9d + 5]
+    mov ecx, 12
+    mov edx, 1
+    mov esi, 0xF2CC7A
+    call fill_rect
+    lea eax, [r8d + 1]
+    lea ebx, [r9d + 13]
+    mov ecx, 14
+    mov esi, 0x7A5418
+    call fill_rect
+    jmp .done
+.file:                          ; steel sheet with a folded corner
+    lea eax, [r8d + 3]
+    lea ebx, [r9d + 1]
+    mov ecx, 10
+    mov edx, 14
+    mov esi, 0xC8C2B6
+    call fill_rect
+    lea eax, [r8d + 10]
+    mov ecx, 3
+    mov edx, 3
+    mov esi, 0x6E685E
+    call fill_rect
+    lea eax, [r8d + 5]
+    mov ecx, 6
+    mov edx, 1
+    mov ebx, r9d
+    add ebx, 6
+    call fill_rect
+    add ebx, 3
+    call fill_rect
+    add ebx, 3
+    call fill_rect
+    jmp .done
+.prog:                          ; iron box with a green lamp
+    lea eax, [r8d + 1]
+    lea ebx, [r9d + 3]
+    mov ecx, 14
+    mov edx, 11
+    mov esi, 0x3A3530
+    call fill_rect
+    mov edx, 1
+    mov esi, 0x8A8076
+    call fill_rect
+    lea eax, [r8d + 8]
+    lea ebx, [r9d + 8]
+    mov esi, 1
+    call lamp
+    jmp .done
+.up:                            ; brass arrow
+    lea eax, [r8d + 7]
+    lea ebx, [r9d + 4]
+    mov ecx, 2
+    mov edx, 10
+    mov esi, C_BRASS
+    call fill_rect
+    lea eax, [r8d + 6]
+    lea ebx, [r9d + 5]
+    mov ecx, 4
+    mov edx, 1
+    call fill_rect
+    lea eax, [r8d + 5]
+    inc ebx
+    mov ecx, 6
+    call fill_rect
+    lea eax, [r8d + 4]
+    inc ebx
+    mov ecx, 8
+    call fill_rect
+.done:
+    RESTORE
+    ret
+
+; EAX x, EBX y, ECX w, EDX h, RSI title, EDI 1 = focused
+frame:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r10d, ecx
+    mov r11d, edx
+    mov r12, rsi
+    mov r13d, edi
+    add eax, 6                  ; shadow
+    add ebx, 6
+    mov esi, 0x0A0806
+    call fill_rect
+    mov eax, r8d                ; iron body with a raised edge
+    mov ebx, r9d
+    mov esi, C_IRON
+    call fill_rect
+    mov esi, 0x6E655C
+    mov edi, 0x0E0C0A
+    push r8
+    mov r8d, 2
+    call bevel
+    pop r8
+    lea eax, [r8d + 4]          ; title bar: copper when focused, steel if not
+    lea ebx, [r9d + 4]
+    lea ecx, [r10d - 8]
+    mov edx, 24
+    mov esi, 0xA8783C
+    mov edi, 0x4A2E12
+    test r13d, r13d
+    jnz .grad
+    mov esi, 0x6A625A
+    mov edi, 0x2E2A26
+.grad:
+    call vgrad
+    mov esi, 0xD8B07A
+    test r13d, r13d
+    jnz .hl
+    mov esi, 0x8A8278
+.hl:
+    mov edx, 1
+    call fill_rect
+    lea eax, [r8d + 12]         ; rivets at both ends
+    lea ebx, [r9d + 16]
+    call rivet
+    lea eax, [r8d + r10d - 12]
+    call rivet
+    lea eax, [r8d + r10d - 30]  ; indicator lamp
+    mov esi, r13d
+    call lamp
+    lea eax, [r8d + 24]         ; title
+    lea ebx, [r9d + 8]
+    mov rdx, r12
+    mov esi, C_BRASS
+    test r13d, r13d
+    jnz .tc
+    mov esi, 0xC8BCA8
+.tc:
+    mov ecx, r10d
+    sub ecx, 64
+    shr ecx, 3
+    call text_sh
+    lea eax, [r8d + 6]          ; recessed content panel
+    lea ebx, [r9d + 30]
+    lea ecx, [r10d - 12]
+    lea edx, [r11d - 38]
+    mov esi, C_PANEL
+    call fill_rect
+    mov esi, 0x050403
+    mov edi, 0x4A423A
+    push r8
+    mov r8d, 2
+    call bevel
+    pop r8
+    RESTORE
+    ret
+
+; ---- desktop, top bar, bottom bar --------------------------------------------
+
+; Riveted steel plates with noise and a little rust, straight into the
+; back buffer
+draw_plates:
+    SAVE
+    xor ebx, ebx                ; y
+    xor r10d, r10d              ; y inside the plate
+    xor r13d, r13d              ; plate row
+.row:
+    cmp ebx, [fb_h]
+    jae .done
+    xor eax, eax
+    call pixel_addr
+    xor r8d, r8d                ; x
+    xor r9d, r9d                ; x inside the plate
+    xor r12d, r12d              ; plate column
+.px:
+    cmp r8d, [fb_w]
+    jae .next_row
+    cmp r9d, 2                  ; seams
+    jb .seam
+    cmp r10d, 2
+    jb .seam
+    je .edge
+    cmp r9d, 2
+    je .edge
+    mov eax, r9d                ; rivets near the plate corners
+    sub eax, 10
+    cmp r9d, 80
+    jb .rx
+    sub eax, 140
+.rx:
+    mov ecx, r10d
+    sub ecx, 10
+    cmp r10d, 60
+    jb .ry
+    sub ecx, 100
+.ry:
+    mov edx, eax
+    imul edx, edx
+    mov r11d, ecx
+    imul r11d, r11d
+    add edx, r11d
+    cmp edx, 13
+    ja .metal
+    add eax, ecx
+    mov edx, 0x6E655C
+    cmp eax, -1
+    jge .r2
+    mov edx, 0xA59A8E
+.r2:
+    cmp eax, 1
+    jle .put
+    mov edx, 0x1C1814
+    jmp .put
+.metal:
+    mov eax, r12d               ; plate tint
+    imul eax, 7
+    mov ecx, r13d
+    imul ecx, 13
+    add eax, ecx
+    and eax, 3
+    lea rcx, [plate_tints]
+    mov edx, [rcx + rax * 4]
+    mov eax, [g_seed]           ; noise
+    imul eax, 1103515245
+    add eax, 12345
+    mov [g_seed], eax
+    mov ecx, eax
+    shr ecx, 16
+    and ecx, 15
+    imul ecx, 0x010101
+    add edx, ecx
+    sub edx, 0x080808
+    shr eax, 24
+    cmp eax, 3                  ; occasional rust speck
+    ja .put
+    mov edx, 0x5A3A22
+    jmp .put
+.seam:
+    mov edx, 0x161310
+    jmp .put
+.edge:
+    mov edx, 0x5A524A
+.put:
+    mov eax, edx
+    call conv
+    stosd
+    inc r8d
+    inc r9d
+    cmp r9d, 160
+    jb .px
+    xor r9d, r9d
+    inc r12d
+    jmp .px
+.next_row:
+    inc ebx
+    inc r10d
+    cmp r10d, 120
+    jb .row
+    xor r10d, r10d
+    inc r13d
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; ECX = base colour, EBX = first row, EDX = rows: a horizontal pipe
+pipe_rows:
+    SAVE
+    mov r8d, ecx
+    mov r9d, edx
+    xor r10d, r10d
+.row:
+    cmp r10d, r9d
+    jae .done
+    mov eax, r10d               ; profile index = row * 32 / rows
+    shl eax, 5
+    xor edx, edx
+    div r9d
+    lea rcx, [pipe_profile]
+    movzx ecx, byte [rcx + rax]
+    mov eax, r8d
+    call shade
+    mov esi, eax
+    xor eax, eax
+    mov ecx, [fb_w]
+    mov edx, 1
+    call fill_rect
+    inc ebx
+    inc r10d
+    jmp .row
+.done:
+    RESTORE
+    ret
+
+; EAX = x, EBX = y, EDX = height: a steel pipe flange with two rivets
+flange:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r11d, edx
+    xor r10d, r10d
+.col:
+    cmp r10d, 14
+    jae .rivets
+    mov eax, r10d               ; vertical profile: shade by column
+    shl eax, 5
+    xor edx, edx
+    mov ecx, 14
+    div ecx
+    lea rcx, [pipe_profile]
+    movzx ecx, byte [rcx + rax]
+    mov eax, 0xA09A92
+    call shade
+    mov esi, eax
+    lea eax, [r8d + r10d]
+    mov ebx, r9d
+    mov ecx, 1
+    mov edx, r11d
+    call fill_rect
+    inc r10d
+    jmp .col
+.rivets:
+    lea eax, [r8d + 7]
+    lea ebx, [r9d + 7]
+    call rivet
+    lea ebx, [r9d + r11d - 8]
+    call rivet
+    RESTORE
+    ret
+
+draw_topbar:
+    SAVE
+    mov ecx, 0xC87A40           ; copper pipe
+    xor ebx, ebx
+    mov edx, TOPBAR_H
+    call pipe_rows
+    mov eax, 180
+.fl:
+    mov ebx, 0
+    mov edx, TOPBAR_H
+    call flange
+    add eax, 260
+    mov ecx, [fb_w]
+    sub ecx, 330                ; keep the right end free for the clock
+    cmp eax, ecx
+    jl .fl
+    mov eax, 14                 ; engraved brand and panel names
+    mov ebx, 8
+    lea rdx, [s_g_brand]
+    mov esi, 0x2A160A
+    mov edi, 0xF8D8A8
+    mov ecx, 40
+    call text_eng
+    mov eax, 70
+    lea rdx, [s_g_menu]
+    mov esi, 0x3A2412
+    mov ecx, 60
+    call text_eng
+    RESTORE
+    ret
+
+draw_bottombar:
+    SAVE
+    mov ecx, 0xA8A49C           ; steel pipe
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H
+    mov edx, BOTBAR_H
+    call pipe_rows
+    mov r12d, [fb_w]            ; room for text, in characters
+    sub r12d, 24
+    shr r12d, 3
+    mov rdx, [g_msg]            ; message on the right
+    test rdx, rdx
+    jz .hints
+    call g_strlen
+    mov r13d, ecx
+    lea eax, [ecx * 8]
+    neg eax
+    add eax, [fb_w]
+    sub eax, 14
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H - 6
+    mov esi, 0x5A0A04
+    mov edi, 0xF0E8E0
+    call text_eng
+    sub r12d, r13d
+    sub r12d, 3
+.hints:
+    lea rdx, [s_g_hints]
+    cmp byte [g_view], 0
+    je .h
+    lea rdx, [s_g_vhints]
+.h:
+    mov eax, 12
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H - 6
+    mov esi, 0x1E1A16
+    mov edi, 0xE8E4DC
+    mov ecx, r12d
+    call text_eng
+    RESTORE
+    ret
+
+gui_draw_all:
+    SAVE
+    call begin_draw
+    call draw_plates
+    call draw_topbar
+    call draw_bottombar
+    call gui_draw_files
+    call gui_draw_progs
+    call begin_draw
+    mov eax, [g_cx]
+    mov ebx, [g_cy]
+    mov ecx, [g_cw]
+    mov edx, [g_ch]
+    lea rsi, [s_g_clock]
+    xor edi, edi
+    call frame
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    mov edx, [fb_h]
+    call end_draw
+    mov byte [g_last_sec], 0xFF
+    call gui_tick
+    call cursor_draw
+    RESTORE
+    ret
+
+gui_draw_panels:
+    SAVE
+    call gui_draw_files
+    call gui_draw_progs
+    call begin_draw
+    call draw_bottombar
+    xor eax, eax
+    mov ebx, [fb_h]
+    sub ebx, BOTBAR_H
+    mov ecx, [fb_w]
+    mov edx, BOTBAR_H
+    call end_draw
+    RESTORE
+    ret
+
+; ---- clock --------------------------------------------------------------------
+
+; Once a second: top-bar clock and the gauge
+gui_tick:
+    SAVE
+    lea rcx, [efi_time]
+    xor edx, edx
+    mov rax, [rt]
+    EFI [rax + RT_GET_TIME]
+    test rax, rax
+    jnz .done
+    mov al, [efi_time + 6]
+    cmp al, [g_last_sec]
+    je .done
+    mov [g_last_sec], al
+    call gui_fmt_time
+    call gui_draw_clock
+    call cursor_draw
+.done:
+    RESTORE
+    ret
+
+; AL = 0..99 -> two digits at RDI
+put2:
+    push rdx
+    movzx eax, al
+    mov dl, 10
+    div dl
+    add ax, '00'
+    stosw
+    pop rdx
+    ret
+
+; efi_time -> g_tstr "HH:MM:SS", g_dstr "Sat 2026-12-05"
+gui_fmt_time:
+    SAVE
+    lea rdi, [g_tstr]
+    mov al, [efi_time + 4]
+    call put2
+    mov al, ':'
+    stosb
+    mov al, [efi_time + 5]
+    call put2
+    mov al, ':'
+    stosb
+    mov al, [efi_time + 6]
+    call put2
+    mov byte [rdi], 0
+    movzx ebx, word [efi_time]  ; weekday (Sakamoto)
+    movzx ecx, byte [efi_time + 2]
+    movzx r8d, byte [efi_time + 3]
+    cmp ecx, 1
+    jb .bad
+    cmp ecx, 12
+    ja .bad
+    cmp ecx, 3
+    jae .y
+    dec ebx
+.y:
+    mov eax, ebx
+    shr eax, 2
+    add eax, ebx
+    push rax
+    mov eax, ebx
+    xor edx, edx
+    mov r9d, 100
+    div r9d
+    mov r9d, eax                ; y / 100
+    pop rax
+    sub eax, r9d
+    shr r9d, 2                  ; y / 400
+    add eax, r9d
+    lea rdx, [dow_table]
+    movzx edx, byte [rdx + rcx - 1]
+    add eax, edx
+    add eax, r8d
+    xor edx, edx
+    mov r9d, 7
+    div r9d
+    lea rsi, [s_g_days]
+    lea rsi, [rsi + rdx * 2]
+    add rsi, rdx
+    lea rdi, [g_dstr]
+    movsw
+    movsb
+    mov al, ' '
+    stosb
+    jmp .date
+.bad:
+    lea rdi, [g_dstr]
+.date:
+    movzx eax, word [efi_time]
+    call itoa_dec
+    mov al, '-'
+    stosb
+    mov al, [efi_time + 2]
+    call put2
+    mov al, '-'
+    stosb
+    mov al, [efi_time + 3]
+    call put2
+    mov byte [rdi], 0
+    RESTORE
+    ret
+
+gui_draw_clock:
+    SAVE
+    call begin_draw             ; ---- top bar: date and a lit display
+    mov eax, [fb_w]
+    sub eax, 8 * 8 + 24
+    mov r12d, eax               ; display x
+    mov ebx, 5
+    mov ecx, 8 * 8 + 12
+    mov edx, 22
+    mov esi, 0x040604
+    call fill_rect
+    mov esi, 0x2A1A0C
+    mov edi, 0xE8B080
+    mov r8d, 1
+    call bevel
+    lea eax, [r12d + 6]
+    mov ebx, 8
+    lea rdx, [g_tstr]
+    mov esi, C_GREEN
+    mov ecx, 8
+    call text_sh
+    lea rdx, [g_dstr]
+    call g_strlen
+    lea eax, [ecx * 8 + 14]
+    neg eax
+    add eax, r12d
+    lea r13d, [eax - 4]
+    mov ebx, 8
+    mov esi, 0x2A160A
+    mov edi, 0xF8D8A8
+    call text_eng_on_pipe       ; (uses R12D = display x as its right edge)
+    mov eax, r13d
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    sub ecx, eax
+    mov edx, TOPBAR_H
+    call end_draw
+
+    call begin_draw             ; ---- the gauge
+    mov eax, [g_cx]
+    add eax, 8
+    mov ebx, [g_cy]
+    add ebx, 32
+    mov ecx, [g_cw]
+    sub ecx, 16
+    mov edx, [g_ch]
+    sub edx, 42
+    mov esi, C_PANEL
+    call fill_rect
+    mov r12d, [g_cw]            ; content size
+    sub r12d, 12
+    mov r13d, [g_ch]
+    sub r13d, 38
+    mov eax, r12d               ; diameter = min(w - 24, h - 80)
+    sub eax, 24
+    mov ecx, r13d
+    sub ecx, 80
+    cmp eax, ecx
+    jle .d
+    mov eax, ecx
+.d:
+    shr eax, 1
+    cmp eax, 24
+    jge .r_ok
+    mov eax, 24
+.r_ok:
+    mov r14d, eax               ; radius
+    mov r8d, r12d
+    shr r8d, 1
+    add r8d, [g_cx]
+    add r8d, 6                  ; centre x
+    mov r9d, [g_cy]
+    add r9d, 30 + 12
+    add r9d, r14d               ; centre y
+
+    lea eax, [r8d + 3]          ; shadow, brass rim, dial
+    lea ebx, [r9d + 3]
+    lea ecx, [r14d + 9]
+    mov esi, 0x050403
+    call disc
+    mov eax, r8d
+    mov ebx, r9d
+    lea ecx, [r14d + 8]
+    mov esi, 0x3A2A14
+    call disc
+    lea ecx, [r14d + 6]
+    mov esi, 0xB8893A
+    call disc
+    lea ecx, [r14d + 4]
+    mov esi, 0xE0B868
+    call disc
+    lea ecx, [r14d + 2]
+    mov esi, 0x5A4220
+    call disc
+    mov ecx, r14d
+    mov esi, 0xD6C8A2
+    call disc
+
+    xor r15d, r15d              ; 60 ticks, every fifth one heavy
+.tick:
+    cmp r15d, 60
+    jae .numbers
+    mov eax, r15d
+    xor edx, edx
+    mov ecx, 5
+    div ecx
+    mov r11d, 1                 ; thickness
+    mov ecx, 14                 ; length = radius / 14 (or / 6)
+    test edx, edx
+    jnz .tlen
+    mov r11d, 3
+    mov ecx, 6
+.tlen:
+    mov eax, r14d
+    xor edx, edx
+    div ecx
+    mov r10d, eax
+.tdraw:
+    mov ecx, r15d
+    lea edx, [r14d - 3]
+    sub edx, r10d
+    push r8
+    push r9
+    mov eax, r8d
+    mov ebx, r9d
+    lea r8d, [r14d - 3]
+    mov r9d, r11d
+    mov esi, 0x2A2016
+    call ray
+    pop r9
+    pop r8
+    inc r15d
+    jmp .tick
+
+.numbers:
+    cmp r14d, 56                ; hour numbers when there is room
+    jl .label
+    mov r15d, 1
+.num:
+    cmp r15d, 12
+    ja .label
+    imul ecx, r15d, 5           ; position index (12 o'clock is 0)
+    cmp ecx, 60
+    jb .pos
+    xor ecx, ecx
+.pos:
+    mov eax, r14d
+    imul eax, 72
+    xor edx, edx
+    mov r10d, 100
+    div r10d
+    mov r10d, eax               ; radius for the numbers
+    lea rdx, [sin_table]
+    movsx eax, word [rdx + rcx * 2]
+    imul eax, r10d
+    sar eax, 10
+    add eax, r8d
+    mov r11d, eax
+    lea ebx, [ecx + 15]
+    cmp ebx, 60
+    jb .c
+    sub ebx, 60
+.c:
+    movsx ebx, word [rdx + rbx * 2]
+    imul ebx, r10d
+    sar ebx, 10
+    neg ebx
+    add ebx, r9d
+    sub ebx, 8
+    lea rdx, [hour_labels]
+    lea rdx, [rdx + r15 * 4 - 4]
+    call g_strlen
+    shl ecx, 2
+    mov eax, r11d
+    sub eax, ecx
+    mov esi, 0x2A2016
+    mov ecx, 2
+    call text_n
+    inc r15d
+    jmp .num
+
+.label:
+    mov eax, r14d               ; maker's label under the centre
+    shr eax, 1
+    lea ebx, [r9d + eax - 4]
+    mov eax, r8d
+    sub eax, 20
+    lea rdx, [s_g_dial]
+    mov esi, 0x6A5A40
+    mov ecx, 5
+    cmp r14d, 40
+    jl .hands
+    call text_n
+
+.hands:
+    movzx eax, byte [efi_time + 4]  ; hour hand
+    xor edx, edx
+    mov ecx, 12
+    div ecx
+    imul ecx, edx, 5
+    movzx eax, byte [efi_time + 5]
+    xor edx, edx
+    mov ebx, 12
+    div ebx
+    add ecx, eax
+    mov eax, r14d
+    imul eax, 5
+    xor edx, edx
+    mov ebx, 10
+    div ebx
+    push r8
+    push r9
+    mov r10d, eax
+    mov eax, r8d
+    mov ebx, r9d
+    mov edx, -6
+    mov r8d, r10d
+    mov r9d, 5
+    mov esi, 0x1A1410
+    call ray
+    pop r9
+    pop r8
+    movzx ecx, byte [efi_time + 5]  ; minute hand
+    mov eax, r14d
+    imul eax, 8
+    xor edx, edx
+    mov ebx, 10
+    div ebx
+    push r8
+    push r9
+    mov r10d, eax
+    mov eax, r8d
+    mov ebx, r9d
+    mov edx, -8
+    mov r8d, r10d
+    mov r9d, 3
+    mov esi, 0x1A1410
+    call ray
+    pop r9
+    pop r8
+    movzx ecx, byte [efi_time + 6]  ; second hand
+    mov eax, r14d
+    imul eax, 9
+    xor edx, edx
+    mov ebx, 10
+    div ebx
+    push r8
+    push r9
+    mov r10d, eax
+    mov eax, r8d
+    mov ebx, r9d
+    mov edx, -12
+    mov r8d, r10d
+    mov r9d, 2
+    mov esi, 0xB0281A
+    call ray
+    pop r9
+    pop r8
+    mov eax, r8d                ; centre cap
+    mov ebx, r9d
+    mov ecx, 5
+    mov esi, 0xB8893A
+    call disc
+    mov ecx, 2
+    mov esi, 0x3A2A14
+    call disc
+
+    lea ebx, [r9d + r14d + 14]  ; big digital time and the date
+    mov eax, r8d
+    sub eax, 64
+    lea rdx, [g_tstr]
+    mov esi, 0x0E2A0C
+    mov ecx, 2
+    push rax
+    push rbx
+    add eax, 2
+    add ebx, 2
+    call text_big
+    pop rbx
+    pop rax
+    mov esi, C_GREEN
+    call text_big
+    add ebx, 36
+    lea rdx, [g_dstr]
+    call g_strlen
+    shl ecx, 2
+    mov eax, r8d
+    sub eax, ecx
+    mov esi, C_BRASS
+    mov ecx, 20
+    call text_sh
+
+    mov eax, [g_cx]
+    mov ebx, [g_cy]
+    mov ecx, [g_cw]
+    mov edx, [g_ch]
+    call end_draw
+    RESTORE
+    ret
+
+; Text on the copper pipe: repaints the pipe behind it first.
+; EAX x, EBX y, RDX string, ESI dark, EDI highlight
+text_eng_on_pipe:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r10, rdx
+    xor r11d, r11d              ; repaint pipe columns from x-4 to the display
+.row:
+    cmp r11d, TOPBAR_H
+    jae .text
+    mov eax, r11d
+    lea rcx, [pipe_profile]
+    movzx ecx, byte [rcx + rax]
+    mov eax, 0xC87A40
+    call shade
+    push rsi
+    mov esi, eax
+    lea eax, [r8d - 4]
+    mov ebx, r11d
+    mov ecx, r12d
+    sub ecx, eax
+    mov edx, 1
+    call fill_rect
+    pop rsi
+    inc r11d
+    jmp .row
+.text:
+    mov eax, r8d
+    mov ebx, r9d
+    mov rdx, r10
+    mov ecx, 20
+    call text_eng
+    RESTORE
+    ret
+
+; A line of squares from the centre outward: a hand or a tick.
+; EAX cx, EBX cy, ECX position 0..59, EDX from radius, R8D to radius,
+; R9D thickness, ESI colour
+ray:
+    SAVE
+    mov r10d, eax
+    mov r11d, ebx
+    lea rax, [sin_table]
+    movsx r12d, word [rax + rcx * 2]    ; sin
+    add ecx, 15
+    cmp ecx, 60
+    jb .c
+    sub ecx, 60
+.c:
+    movsx r13d, word [rax + rcx * 2]    ; cos
+    mov r14d, edx
+    mov r15d, r9d
+    shr r9d, 1                  ; half thickness
+.l:
+    cmp r14d, r8d
+    jg .done
+    mov eax, r12d
+    imul eax, r14d
+    sar eax, 10
+    add eax, r10d
+    sub eax, r9d
+    mov ebx, r13d
+    imul ebx, r14d
+    sar ebx, 10
+    neg ebx
+    add ebx, r11d
+    sub ebx, r9d
+    mov ecx, r15d
+    mov edx, r15d
+    call fill_rect
+    inc r14d
+    jmp .l
+.done:
+    RESTORE
+    ret
+
+; ---- file manager --------------------------------------------------------------
+
+; -> ECX = rows in the file list (".." included)
+gui_ftotal:
+    movzx ecx, byte [g_has_up]
+    add ecx, [g_count]
+    ret
+
+; EAX = row -> RSI = entry (0 for ".."), ECX = kind (0 dir, 1 file, 2 program, 3 up)
+gui_entry:
+    push rax
+    push rdx
+    cmp byte [g_has_up], 0
+    je .noup
+    test eax, eax
+    jnz .dec
+    xor esi, esi
+    mov ecx, 3
+    jmp .ret
+.dec:
+    dec eax
+.noup:
+    mov rdx, [g_order]
+    mov eax, [rdx + rax * 4]
+    imul rax, rax, G_ENT
+    mov rsi, [g_buf]
+    add rsi, rax
+    xor ecx, ecx
+    test dword [rsi + 256], 0x10
+    jnz .ret
+    mov ecx, 1
+    call is_bin
+    jnz .ret
+    mov ecx, 2
+.ret:
+    pop rdx
+    pop rax
+    ret
+
+; RSI = name -> ZF=1 if it ends in ".bin" (any case)
+is_bin:
+    push rax
+    push rcx
+    xor ecx, ecx
+.l:
+    cmp byte [rsi + rcx], 0
+    je .e
+    inc ecx
+    jmp .l
+.e:
+    cmp ecx, 4
+    jb .no
+    mov eax, [rsi + rcx - 4]
+    or eax, 0x20202000
+    cmp eax, '.bin'
+    jmp .r
+.no:
+    or ecx, 1
+.r:
+    pop rcx
+    pop rax
+    ret
+
+; Read the current folder (cwd_path) into the list
+gui_load_dir:
+    SAVE
+    mov dword [g_count], 0
+    mov byte [g_has_up], 0
+    mov dword [g_sel], 0
+    mov dword [g_top], 0
+    cmp byte [mounted], 0
+    je .done
+.again:
+    mov byte [g_has_up], 0
+    cmp byte [cwd_path], 0
+    je .root
+    mov byte [g_has_up], 1
+.root:
+    lea rsi, [cwd_path]
+    call resolve_path
+    jc .bad
+    test dword [res_attr], 0x10
+    jz .bad
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    lea r15, [gui_cb_collect]
+    call dir_iter
+    call gui_sort
+    jmp .done
+.bad:
+    cmp byte [cwd_path], 0      ; the folder is gone: back to the root
+    je .done
+    mov byte [cwd_path], 0
+    jmp .again
+.done:
+    RESTORE
+    ret
+
+gui_cb_collect:
+    SAVE
+    mov eax, [g_count]
+    cmp eax, G_MAX
+    jae .full
+    test dword [ent_attr], 0x02     ; hidden
+    jnz .skip
+    imul r8, rax, G_ENT
+    add r8, [g_buf]
+    lea rsi, [ent_name]
+    xor ecx, ecx
+.cp:
+    mov dl, [rsi + rcx]
+    mov [r8 + rcx], dl
+    test dl, dl
+    jz .copied
+    inc ecx
+    cmp ecx, 255
+    jb .cp
+    mov byte [r8 + rcx], 0
+.copied:
+    mov edx, [ent_attr]
+    mov [r8 + 256], edx
+    mov rdx, [ent_size]
+    mov [r8 + 264], rdx
+    mov rdx, [g_order]
+    mov [rdx + rax * 4], eax
+    inc dword [g_count]
+.skip:
+    RESTORE
+    clc
+    ret
+.full:
+    RESTORE
+    stc
+    ret
+
+; Folders first, then by name (insertion sort of g_order)
+gui_sort:
+    SAVE
+    mov r12, [g_order]
+    mov r13d, [g_count]
+    mov ecx, 1
+.outer:
+    cmp ecx, r13d
+    jae .done
+    mov r14d, [r12 + rcx * 4]
+    mov edx, ecx
+.inner:
+    test edx, edx
+    jz .place
+    mov r15d, [r12 + rdx * 4 - 4]
+    mov eax, r14d
+    mov ebx, r15d
+    call gui_cmp
+    jnc .place
+    mov [r12 + rdx * 4], r15d
+    dec edx
+    jmp .inner
+.place:
+    mov [r12 + rdx * 4], r14d
+    inc ecx
+    jmp .outer
+.done:
+    RESTORE
+    ret
+
+; EAX, EBX = entry numbers -> CF=1 if EAX sorts first
+gui_cmp:
+    SAVE
+    mov rsi, [g_buf]
+    imul rax, rax, G_ENT
+    add rsi, rax
+    mov rdi, [g_buf]
+    imul rbx, rbx, G_ENT
+    add rdi, rbx
+    mov eax, [rsi + 256]
+    and eax, 0x10
+    mov edx, [rdi + 256]
+    and edx, 0x10
+    cmp eax, edx
+    je .names
+    ja .less
+    jmp .notless
+.names:
+    call str_icmp
+    jb .less
+.notless:
+    RESTORE
+    clc
+    ret
+.less:
+    RESTORE
+    stc
+    ret
+
+; RSI, RDI = strings -> flags as for an unsigned compare, ignoring case
+str_icmp:
+    push rax
+    push rbx
+    push rsi
+    push rdi
+.l:
+    mov al, [rsi]
+    mov bl, [rdi]
+    cmp al, 'a'
+    jb .a
+    cmp al, 'z'
+    ja .a
+    sub al, 32
+.a:
+    cmp bl, 'a'
+    jb .b
+    cmp bl, 'z'
+    ja .b
+    sub bl, 32
+.b:
+    cmp al, bl
+    jne .r
+    test al, al
+    jz .r
+    inc rsi
+    inc rdi
+    jmp .l
+.r:
+    pop rdi
+    pop rsi
+    pop rbx
+    pop rax
+    ret
+
+; Reload the folder but keep the selection
+gui_reload:
+    push qword [g_sel]
+    push qword [g_top]
+    call gui_load_dir
+    pop rax
+    mov [g_top], eax
+    pop rax
+    mov [g_sel], eax
+    lea rsi, [g_sel]
+    lea rdi, [g_top]
+    call gui_ftotal
+    mov edx, [g_flrows]
+    jmp clamp_sel
+
+; RSI = &sel, RDI = &top, ECX = total, EDX = visible rows: keep both valid
+clamp_sel:
+    push rax
+    push rbx
+    mov eax, [rsi]
+    cmp eax, ecx
+    jl .s1
+    lea eax, [ecx - 1]
+.s1:
+    test eax, eax
+    jns .s2
+    xor eax, eax
+.s2:
+    mov [rsi], eax
+    cmp eax, [rdi]
+    jge .a
+    mov [rdi], eax
+.a:
+    mov ebx, [rdi]
+    add ebx, edx
+    cmp eax, ebx
+    jl .b
+    lea ebx, [eax + 1]
+    sub ebx, edx
+    mov [rdi], ebx
+.b:
+    mov ebx, ecx
+    sub ebx, edx
+    jns .c
+    xor ebx, ebx
+.c:
+    cmp [rdi], ebx
+    jle .d
+    mov [rdi], ebx
+.d:
+    cmp dword [rdi], 0
+    jge .e
+    mov dword [rdi], 0
+.e:
+    pop rbx
+    pop rax
+    ret
+
+; EBX = scan code, RSI = &sel, RDI = &top, ECX = total, EDX = rows.
+; CF=1 if it was a movement key (and the selection moved).
+list_nav:
+    push rax
+    mov eax, [rsi]
+    cmp ebx, SC_UP
+    jne .1
+    dec eax
+    jmp .set
+.1:
+    cmp ebx, SC_DOWN
+    jne .2
+    inc eax
+    jmp .set
+.2:
+    cmp ebx, SC_PGUP
+    jne .3
+    sub eax, edx
+    jmp .set
+.3:
+    cmp ebx, SC_PGDN
+    jne .4
+    add eax, edx
+    jmp .set
+.4:
+    cmp ebx, SC_HOME
+    jne .5
+    xor eax, eax
+    jmp .set
+.5:
+    cmp ebx, SC_END
+    jne .no
+    mov eax, ecx
+    dec eax
+.set:
+    mov [rsi], eax
+    call clamp_sel
+    pop rax
+    stc
+    ret
+.no:
+    pop rax
+    clc
+    ret
+
+gui_draw_files:
+    SAVE
+    call begin_draw
+    mov eax, [g_fx]
+    mov ebx, [g_fy]
+    mov ecx, [g_fw]
+    mov edx, [g_fh]
+    lea rsi, [s_g_files]
+    cmp byte [g_view], 0
+    je .t
+    lea rsi, [s_g_viewer]
+.t:
+    xor edi, edi
+    cmp byte [g_focus], 0
+    sete dil
+    call frame
+    cmp byte [g_view], 0
+    je .list
+    call gui_draw_view
+    jmp .flush
+.list:
+    call gui_draw_filelist
+.flush:
+    mov eax, [g_fx]
+    mov ebx, [g_fy]
+    mov ecx, [g_fw]
+    add ecx, 6
+    mov edx, [g_fh]
+    add edx, 6
+    call end_draw
+    RESTORE
+    ret
+
+gui_draw_filelist:
+    SAVE
+    mov r12d, [g_fw]            ; characters across
+    sub r12d, 28
+    shr r12d, 3
+    mov eax, [g_fx]             ; "LABEL: /path"
+    add eax, 14
+    mov ebx, [g_fy]
+    add ebx, 36
+    cmp byte [mounted], 0
+    jne .mounted
+    lea rdx, [s_g_nomount]
+    mov esi, C_BRASS
+    mov ecx, r12d
+    call text_sh
+    add ebx, 30
+    lea rdx, [s_g_nomount2]
+    mov esi, C_DIM
+    call text_sh
+    jmp .done
+.mounted:
+    lea rdx, [m_label]
+    cmp byte [rdx], 0
+    jne .lab
+    lea rdx, [s_no_label]
+.lab:
+    call g_strlen
+    mov r13d, ecx
+    mov ecx, r12d
+    mov esi, C_DIM
+    call text_sh
+    lea eax, [eax + r13d * 8]
+    lea rdx, [s_g_colon]
+    call text_sh
+    add eax, 16
+    sub r12d, r13d
+    sub r12d, 2
+    lea rdx, [cwd_path]
+    cmp byte [rdx], 0
+    jne .path
+    lea rdx, [s_slash]
+.path:
+    mov ecx, r12d
+    mov esi, C_BRASS
+    call text_sh
+    mov eax, [g_fx]             ; separator
+    add eax, 10
+    mov ebx, [g_fy]
+    add ebx, 56
+    mov ecx, [g_fw]
+    sub ecx, 20
+    mov edx, 1
+    mov esi, 0x4A423A
+    call fill_rect
+
+    call gui_ftotal
+    mov r14d, ecx               ; total
+    test ecx, ecx
+    jnz .rows
+    mov eax, [g_flx]
+    add eax, 4
+    mov ebx, [g_fly]
+    add ebx, 2
+    lea rdx, [s_g_empty]
+    mov esi, C_DIM
+    mov ecx, 40
+    call text_sh
+    jmp .done
+.rows:
+    xor r15d, r15d              ; visible row
+.row:
+    cmp r15d, [g_flrows]
+    jae .scroll
+    mov eax, [g_top]
+    add eax, r15d
+    cmp eax, r14d
+    jae .scroll
+    mov r13d, eax               ; entry number
+    mov ebx, r15d
+    imul ebx, G_ROW
+    add ebx, [g_fly]
+    mov r12d, ebx               ; row y
+    cmp r13d, [g_sel]
+    jne .nosel
+    mov eax, [g_flx]
+    sub eax, 2
+    mov ecx, [g_flw]
+    add ecx, 4
+    mov edx, G_ROW
+    mov esi, C_SEL_OFF
+    cmp byte [g_focus], 0
+    jne .sc
+    mov esi, C_SEL
+.sc:
+    call fill_rect
+    cmp byte [g_focus], 0
+    jne .nosel
+    mov ecx, 3
+    mov esi, C_GREEN
+    call fill_rect
+.nosel:
+    mov eax, r13d
+    call gui_entry
+    mov r10, rsi
+    mov r11d, ecx               ; kind
+    mov eax, [g_flx]
+    add eax, 6
+    lea ebx, [r12d + 2]
+    call icon
+    mov eax, [g_flx]
+    add eax, 28
+    lea rdx, [s_g_up]
+    mov esi, C_BRASS
+    cmp r11d, 3
+    je .name
+    mov rdx, r10
+    mov esi, C_BRASS
+    test r11d, r11d
+    jz .name
+    mov esi, C_PROG
+    cmp r11d, 2
+    je .name
+    mov esi, C_TEXT
+.name:
+    cmp r13d, [g_sel]
+    jne .nc
+    cmp byte [g_focus], 0
+    jne .nc
+    mov esi, 0xFFFFFF
+.nc:
+    mov ecx, [g_flw]
+    sub ecx, 28 + 11 * 8
+    shr ecx, 3
+    call text_sh
+    cmp r11d, 3                 ; right column: size or <DIR>
+    je .next
+    lea rdi, [g_numstr]
+    lea rdx, [s_g_dir]
+    mov esi, C_DIM
+    test r11d, r11d
+    jz .right
+    mov rax, [r10 + 264]
+    call fmt_size
+    lea rdx, [g_numstr]
+.right:
+    call g_strlen
+    mov eax, [g_flx]
+    add eax, [g_flw]
+    sub eax, 6
+    shl ecx, 3
+    sub eax, ecx
+    mov ecx, 12
+    call text_sh
+.next:
+    inc r15d
+    jmp .row
+.scroll:
+    mov eax, [g_fx]             ; scroll bar
+    add eax, [g_fw]
+    sub eax, 20
+    mov ebx, [g_fly]
+    mov ecx, [g_flrows]
+    imul ecx, G_ROW
+    mov edx, r14d
+    mov esi, [g_top]
+    mov edi, [g_flrows]
+    call scrollbar
+.done:
+    RESTORE
+    ret
+
+; EAX x, EBX y, ECX track height, EDX total, ESI top, EDI visible rows
+scrollbar:
+    SAVE
+    cmp edx, edi
+    jbe .done
+    mov r8d, eax
+    mov r9d, ebx
+    mov r10d, ecx
+    mov r11d, edx
+    mov r12d, esi
+    mov r13d, edi
+    mov edx, ecx
+    mov ecx, 8
+    mov esi, 0x0A0806
+    call fill_rect
+    mov eax, r10d               ; thumb length
+    imul eax, r13d
+    xor edx, edx
+    div r11d
+    cmp eax, 10
+    jge .l
+    mov eax, 10
+.l:
+    mov r13d, eax
+    mov eax, r10d               ; thumb position
+    imul eax, r12d
+    xor edx, edx
+    div r11d
+    lea ebx, [r9d + eax]
+    mov eax, r9d
+    add eax, r10d
+    sub eax, r13d
+    cmp ebx, eax
+    jle .p
+    mov ebx, eax
+.p:
+    lea eax, [r8d + 1]
+    mov ecx, 6
+    mov edx, r13d
+    mov esi, 0xB8893A
+    call fill_rect
+    mov ecx, 2
+    mov esi, 0xF2CC7A
+    call fill_rect
+.done:
+    RESTORE
+    ret
+
+; RAX = bytes, RDI = buffer -> "123 B" / "45 KB" / "6 MB"
+fmt_size:
+    push rax
+    push rsi
+    push rdi
+    lea rsi, [s_g_b]
+    cmp rax, 1024
+    jb .n
+    lea rsi, [s_kb]
+    cmp rax, 1 << 20
+    jb .k
+    shr rax, 20
+    lea rsi, [s_mb]
+    jmp .n
+.k:
+    shr rax, 10
+.n:
+    call itoa_dec
+.cp:
+    lodsb
+    stosb
+    test al, al
+    jnz .cp
+    pop rdi
+    pop rsi
+    pop rax
+    ret
+
+; ---- text viewer ---------------------------------------------------------------
+
+gui_draw_view:
+    SAVE
+    mov eax, [g_fx]
+    add eax, 14
+    mov ebx, [g_fy]
+    add ebx, 36
+    lea rdx, [g_vname]
+    mov esi, C_BRASS
+    mov ecx, 40
+    call text_sh
+    call g_strlen
+    cmp ecx, 40
+    jbe .nl_ok
+    mov ecx, 40
+.nl_ok:
+    lea r12d, [eax + ecx * 8 + 16]
+    lea rdi, [g_numstr]
+    mov rax, [g_vsize]
+    call fmt_size
+    lea rdx, [g_numstr]
+    mov eax, r12d
+    mov esi, C_DIM
+    mov ecx, 12
+    call text_sh
+    mov eax, [g_fx]
+    add eax, 10
+    mov ebx, [g_fy]
+    add ebx, 56
+    mov ecx, [g_fw]
+    sub ecx, 20
+    mov edx, 1
+    mov esi, 0x4A423A
+    call fill_rect
+
+    mov r12, [g_vbuf]
+    mov r13, r12
+    add r13, [g_vsize]
+    add r12, [g_vtop]
+    xor r14d, r14d              ; row
+.line:
+    cmp r14d, [g_vrows]
+    jae .done
+    xor r15d, r15d              ; column
+.ch:
+    cmp r12, r13
+    jae .done
+    movzx ecx, byte [r12]
+    inc r12
+    cmp cl, 10
+    je .nl
+    cmp cl, 13
+    je .ch
+    cmp cl, 9
+    je .tab
+    cmp cl, 32
+    jb .dot
+    cmp cl, 126
+    jbe .draw
+.dot:
+    mov cl, '.'
+.draw:
+    cmp r15d, [g_vcols]
+    jae .ch
+    mov eax, r15d
+    shl eax, 3
+    add eax, [g_fx]
+    add eax, 14
+    mov ebx, r14d
+    shl ebx, 4
+    add ebx, [g_fy]
+    add ebx, 62
+    mov esi, C_TEXT
+    mov ebp, -1
+    call draw_char
+    inc r15d
+    jmp .ch
+.tab:
+    add r15d, 4
+    and r15d, -4
+    jmp .ch
+.nl:
+    inc r14d
+    jmp .line
+.done:
+    RESTORE
+    ret
+
+; RSI = file name in the current folder: load it into the viewer
+gui_view_open:
+    cmp qword [g_vbuf], 0
+    jne .have
+    lea rax, [s_g_nomem_short]
+    mov [g_msg], rax
+    mov byte [g_redraw], 1
+    ret
+.have:
+    mov r12, rsi
+    call make_path
+    lea rsi, [path_buf]
+    call resolve_path
+    jc .err
+    test dword [res_attr], 0x10
+    jnz .err
+    mov rdx, [res_size]
+    cmp rdx, G_VIEW_MAX
+    jbe .sz
+    mov edx, G_VIEW_MAX
+.sz:
+    mov eax, [res_cluster]
+    call stream_start
+    mov rdi, [g_vbuf]
+    xor r13d, r13d
+.read:
+    call stream_next
+    jc .io
+    test rcx, rcx
+    jz .loaded
+    add r13, rcx
+    mov rsi, [clus_buf]
+    rep movsb
+    jmp .read
+.io:
+    lea rax, [s_g_readerr]
+    mov [g_msg], rax
+.loaded:
+    mov [g_vsize], r13
+    mov qword [g_vtop], 0
+    mov rsi, r12
+    lea rdi, [g_vname]
+    mov ecx, 60
+.nm:
+    lodsb
+    stosb
+    test al, al
+    jz .named
+    loop .nm
+    mov byte [rdi], 0
+.named:
+    mov byte [g_view], 1
+    mov byte [g_focus], 0
+    mov byte [g_redraw], 1
+    ret
+.err:
+    lea rax, [s_g_readerr]
+    mov [g_msg], rax
+    mov byte [g_redraw], 1
+    ret
+
+view_down:
+    mov rax, [g_vtop]
+    mov rdx, [g_vbuf]
+.l:
+    cmp rax, [g_vsize]
+    jae .r
+    cmp byte [rdx + rax], 10
+    je .nl
+    inc rax
+    jmp .l
+.nl:
+    inc rax
+    cmp rax, [g_vsize]
+    jae .r
+    mov [g_vtop], rax
+.r:
+    ret
+
+view_up:
+    mov rax, [g_vtop]
+    test rax, rax
+    jz .r
+    mov rdx, [g_vbuf]
+    dec rax
+.l:
+    test rax, rax
+    jz .set
+    cmp byte [rdx + rax - 1], 10
+    je .set
+    dec rax
+    jmp .l
+.set:
+    mov [g_vtop], rax
+.r:
+    ret
+
+; R12D = scan code, R13D = character
+gui_view_key:
+    mov byte [g_redraw], 1
+    cmp r12d, SC_ESC
+    je .close
+    cmp r12d, SC_LEFT
+    je .close
+    cmp r13d, 8
+    je .close
+    mov eax, r13d
+    or eax, 0x20
+    cmp eax, 'q'
+    je .close
+    cmp r12d, SC_DOWN
+    je view_down
+    cmp r12d, SC_UP
+    je view_up
+    cmp r12d, SC_HOME
+    jne .end
+    mov qword [g_vtop], 0
+    ret
+.end:
+    mov r14d, [g_vrows]
+    cmp r12d, SC_END
+    jne .pgdn
+    mov rax, [g_vsize]
+    mov [g_vtop], rax
+    jmp .ups
+.pgdn:
+    cmp r12d, SC_PGDN
+    jne .pgup
+.downs:
+    call view_down
+    dec r14d
+    jnz .downs
+    ret
+.pgup:
+    cmp r12d, SC_PGUP
+    jne .none
+.ups:
+    call view_up
+    dec r14d
+    jnz .ups
+    ret
+.none:
+    mov byte [g_redraw], 0
+    ret
+.close:
+    mov byte [g_view], 0
+    ret
+
+; ---- program launcher ------------------------------------------------------------
+
+; Find .bin programs in the usual folders; keep the ones that really are
+; AsmOS programs (they start with "ASMOSPRG")
+gui_scan_programs:
+    SAVE
+    mov dword [g_pcount], 0
+    mov dword [g_psel], 0
+    mov dword [g_ptop], 0
+    cmp byte [mounted], 0
+    je .done
+    lea r12, [g_prog_dirs]
+.dir:
+    mov eax, [r12]
+    test eax, eax
+    jz .validate
+    lea rsi, [img_base]
+    add rsi, rax
+    call resolve_path
+    jc .next
+    test dword [res_attr], 0x10
+    jz .next
+    lea rsi, [canon_buf]
+    lea rdi, [g_folder]
+.cf:
+    lodsb
+    stosb
+    test al, al
+    jnz .cf
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    lea r15, [gui_cb_prog]
+    call dir_iter
+.next:
+    add r12, 4
+    jmp .dir
+.validate:
+    xor r13d, r13d              ; read index
+    xor r14d, r14d              ; write index
+.v:
+    cmp r13d, [g_pcount]
+    jae .vdone
+    imul rsi, r13, G_PENT
+    add rsi, [g_progs]
+    mov r15, rsi
+    call resolve_path
+    jc .drop
+    test dword [res_attr], 0x10
+    jnz .drop
+    mov eax, [res_cluster]
+    mov rdx, [res_size]
+    call stream_start
+    call stream_next
+    jc .drop
+    cmp rcx, 8
+    jb .drop
+    mov rax, [clus_buf]
+    mov rdx, 'ASMOSPRG'
+    cmp [rax], rdx
+    jne .drop
+    cmp r13d, r14d
+    je .keep
+    imul rdi, r14, G_PENT
+    add rdi, [g_progs]
+    mov rsi, r15
+    mov ecx, G_PENT
+    rep movsb
+.keep:
+    inc r14d
+.drop:
+    inc r13d
+    jmp .v
+.vdone:
+    mov [g_pcount], r14d
+.done:
+    RESTORE
+    ret
+
+gui_cb_prog:
+    SAVE
+    test dword [ent_attr], 0x10
+    jnz .ret
+    lea rsi, [ent_name]
+    call is_bin
+    jnz .ret
+    mov eax, [g_pcount]
+    cmp eax, G_PMAX
+    jae .stop
+    imul r8, rax, G_PENT
+    add r8, [g_progs]
+    lea rsi, [g_folder]
+    xor ecx, ecx
+.f:
+    mov al, [rsi + rcx]
+    test al, al
+    jz .fe
+    cmp ecx, 200
+    jae .ret
+    mov [r8 + rcx], al
+    inc ecx
+    jmp .f
+.fe:
+    mov byte [r8 + rcx], '/'
+    inc ecx
+    mov [r8 + 264], ecx         ; where the name starts
+    lea rsi, [ent_name]
+.n:
+    mov al, [rsi]
+    mov [r8 + rcx], al
+    test al, al
+    jz .ne
+    inc rsi
+    inc ecx
+    cmp ecx, 255
+    jb .n
+    mov byte [r8 + rcx], 0
+.ne:
+    mov rax, [ent_size]
+    mov [r8 + 256], rax
+    inc dword [g_pcount]
+.ret:
+    RESTORE
+    clc
+    ret
+.stop:
+    RESTORE
+    stc
+    ret
+
+; RSI = program file name -> RDX = description
+prog_desc:
+    push rax
+    push rdi
+    lea rax, [prog_descs]
+.l:
+    mov edi, [rax]
+    test edi, edi
+    jz .none
+    lea rdx, [img_base]
+    add rdi, rdx
+    call str_icmp
+    je .found
+    add rax, 8
+    jmp .l
+.found:
+    mov edx, [rax + 4]
+    lea rax, [img_base]
+    add rdx, rax
+    jmp .r
+.none:
+    lea rdx, [s_g_generic]
+.r:
+    pop rdi
+    pop rax
+    ret
+
+gui_draw_progs:
+    SAVE
+    call begin_draw
+    mov eax, [g_px]
+    mov ebx, [g_py]
+    mov ecx, [g_pw]
+    mov edx, [g_ph]
+    lea rsi, [s_g_progs]
+    xor edi, edi
+    cmp byte [g_focus], 1
+    sete dil
+    call frame
+    mov r14d, [g_pcount]
+    test r14d, r14d
+    jnz .rows
+    mov eax, [g_plx]
+    add eax, 4
+    mov ebx, [g_ply]
+    add ebx, 4
+    mov ecx, [g_plw]
+    shr ecx, 3
+    lea rdx, [s_g_noprogs]
+    mov esi, C_BRASS
+    call text_sh
+    add ebx, 20
+    lea rdx, [s_g_noprogs2]
+    mov esi, C_DIM
+    call text_sh
+    jmp .flush
+.rows:
+    xor r15d, r15d
+.row:
+    cmp r15d, [g_plrows]
+    jae .scroll
+    mov eax, [g_ptop]
+    add eax, r15d
+    cmp eax, r14d
+    jae .scroll
+    mov r13d, eax
+    mov ebx, r15d
+    imul ebx, G_PROW
+    add ebx, [g_ply]
+    mov r12d, ebx
+    cmp r13d, [g_psel]
+    jne .nosel
+    mov eax, [g_plx]
+    sub eax, 2
+    mov ecx, [g_plw]
+    add ecx, 4
+    mov edx, G_PROW - 2
+    mov esi, C_SEL_OFF
+    cmp byte [g_focus], 1
+    jne .sc
+    mov esi, C_SEL
+.sc:
+    call fill_rect
+    cmp byte [g_focus], 1
+    jne .nosel
+    mov ecx, 3
+    mov esi, C_GREEN
+    call fill_rect
+.nosel:
+    imul r10, r13, G_PENT
+    add r10, [g_progs]
+    mov eax, [g_plx]
+    add eax, 6
+    lea ebx, [r12d + 9]
+    mov ecx, 2
+    call icon
+    mov eax, [r10 + 264]
+    lea r11, [r10 + rax]        ; file name
+    mov eax, [g_plx]
+    add eax, 28
+    lea ebx, [r12d + 1]
+    mov rdx, r11
+    mov esi, C_PROG
+    cmp r13d, [g_psel]
+    jne .nc
+    cmp byte [g_focus], 1
+    jne .nc
+    mov esi, 0xFFFFFF
+.nc:
+    mov ecx, [g_plw]
+    sub ecx, 28 + 10 * 8
+    shr ecx, 3
+    call text_sh
+    mov rsi, r11
+    call prog_desc
+    add ebx, 17
+    mov esi, C_DIM
+    mov ecx, [g_plw]
+    sub ecx, 32
+    shr ecx, 3
+    call text_sh
+    lea rdi, [g_numstr]
+    mov rax, [r10 + 256]
+    call fmt_size
+    lea rdx, [g_numstr]
+    call g_strlen
+    mov eax, [g_plx]
+    add eax, [g_plw]
+    sub eax, 6
+    shl ecx, 3
+    sub eax, ecx
+    lea ebx, [r12d + 1]
+    mov esi, C_DIM
+    mov ecx, 12
+    call text_sh
+    inc r15d
+    jmp .row
+.scroll:
+    mov eax, [g_px]
+    add eax, [g_pw]
+    sub eax, 20
+    mov ebx, [g_ply]
+    mov ecx, [g_plrows]
+    imul ecx, G_PROW
+    mov edx, r14d
+    mov esi, [g_ptop]
+    mov edi, [g_plrows]
+    call scrollbar
+.flush:
+    mov eax, [g_px]
+    mov ebx, [g_py]
+    mov ecx, [g_pw]
+    add ecx, 6
+    mov edx, [g_ph]
+    add edx, 6
+    call end_draw
+    RESTORE
+    ret
+
+; RSI = file name -> g_runbuf = name, plus " " and g_args if there are any
+build_run:
+    push rax
+    push rsi
+    push rdi
+    lea rdi, [g_runbuf]
+    mov ecx, 255
+.n:
+    lodsb
+    test al, al
+    jz .ne
+    stosb
+    loop .n
+.ne:
+    cmp byte [g_args], 0
+    je .end
+    mov al, ' '
+    stosb
+    lea rsi, [g_args]
+.a:
+    lodsb
+    stosb
+    test al, al
+    jnz .a
+    dec rdi
+.end:
+    mov byte [rdi], 0
+    pop rdi
+    pop rsi
+    pop rax
+    ret
+
+; Run g_runbuf (relative to cwd_path) in the terminal window, then come back
+gui_exec:
+    SAVE
+    mov byte [defer_flush], 0
+    call draw_desktop
+    call con_clear
+    lea rsi, [s_g_running]
+    mov eax, 0x7FDBFF
+    call con_puts_color
+    lea rsi, [g_runbuf]
+    call con_puts
+    mov al, 10
+    call con_putc
+    mov byte [gfx_used], 0
+    lea rsi, [g_runbuf]
+    call cmd_run
+    cmp byte [gfx_used], 0      ; programs that drew already waited for a key
+    jne .back
+    lea rsi, [s_g_return]
+    mov eax, 0x7FDBFF
+    call con_puts_color
+    call kbd_getchar
+.back:
+    call gui_remount
+    mov byte [g_redraw], 2
+    RESTORE
+    ret
+
+; Run the selected launcher program from its own folder (so it finds its
+; data files, e.g. pci.ids for hwinfo)
+gui_run_prog:
+    cmp dword [g_pcount], 0
+    je .ret
+    mov eax, [g_psel]
+    imul r12, rax, G_PENT
+    add r12, [g_progs]
+    lea rsi, [cwd_path]
+    lea rdi, [g_saved_cwd]
+    mov ecx, PATH_MAX
+    rep movsb
+    mov ecx, [r12 + 264]        ; folder = path up to the last '/'
+    dec ecx
+    mov rsi, r12
+    lea rdi, [cwd_path]
+    rep movsb
+    mov byte [rdi], 0
+    mov eax, [r12 + 264]
+    lea rsi, [r12 + rax]
+    call build_run
+    call gui_exec
+    lea rsi, [g_saved_cwd]
+    lea rdi, [cwd_path]
+    mov ecx, PATH_MAX
+    rep movsb
+    jmp gui_after_run
+.ret:
+    ret
+
+gui_after_run:
+    call gui_scan_programs
+    jmp gui_reload
+
+; After a program (cam.bin takes the USB controller over): find the volume
+; again by its serial number and keep the current folder
+gui_remount:
+    SAVE
+    lea rsi, [cwd_path]
+    lea rdi, [g_rm_cwd]
+    mov ecx, PATH_MAX
+    rep movsb
+    mov r12d, [m_serial]
+    mov r13b, [mounted]
+    mov byte [mounted], 0
+    call scan_volumes
+    xor ebx, ebx
+.l:
+    cmp ebx, [vol_count]
+    jae .any
+    mov eax, ebx
+    call fs_mount
+    jc .n
+    test r13b, r13b
+    jz .restore
+    cmp [m_serial], r12d
+    je .restore
+.n:
+    inc ebx
+    jmp .l
+.any:
+    cmp dword [vol_count], 0
+    je .done
+    xor eax, eax
+    call fs_mount
+    jmp .done
+.restore:
+    lea rsi, [g_rm_cwd]
+    lea rdi, [cwd_path]
+    mov ecx, PATH_MAX
+    rep movsb
+.done:
+    RESTORE
+    ret
+
+; Ask for arguments. RDX = program name. CF=1 if cancelled.
+gui_ask_args:
+    SAVE
+    mov r12, rdx
+    mov byte [g_args], 0
+    xor r13d, r13d              ; length
+.draw:
+    call begin_draw
+    mov eax, [fb_w]
+    sub eax, 520
+    shr eax, 1
+    mov r8d, eax
+    mov ebx, [fb_h]
+    sub ebx, 140
+    shr ebx, 1
+    mov r9d, ebx
+    mov ecx, 520
+    mov edx, 140
+    lea rsi, [s_g_args_t]
+    mov edi, 1
+    call frame
+    lea eax, [r8d + 18]
+    lea ebx, [r9d + 40]
+    lea rdx, [s_g_prog]
+    mov esi, C_DIM
+    mov ecx, 9
+    call text_sh
+    add eax, 9 * 8
+    mov rdx, r12
+    mov esi, C_PROG
+    mov ecx, 50
+    call text_sh
+    lea eax, [r8d + 16]         ; input field
+    lea ebx, [r9d + 64]
+    mov ecx, 488
+    mov edx, 24
+    mov esi, 0x040604
+    call fill_rect
+    mov esi, 0x050403
+    mov edi, 0x6E655C
+    push r8
+    mov r8d, 2
+    call bevel
+    pop r8
+    lea eax, [r8d + 24]
+    lea ebx, [r9d + 68]
+    lea rdx, [g_args]
+    mov esi, C_GREEN
+    mov ecx, 60
+    call text_sh
+    lea eax, [r8d + 24]         ; cursor
+    lea eax, [eax + r13d * 8]
+    lea ebx, [r9d + 82]
+    mov ecx, 8
+    mov edx, 2
+    mov esi, C_GREEN
+    call fill_rect
+    lea eax, [r8d + 18]
+    lea ebx, [r9d + 104]
+    lea rdx, [s_g_args_hint]
+    mov esi, C_DIM
+    mov ecx, 60
+    call text_sh
+    mov eax, r8d
+    mov ebx, r9d
+    mov ecx, 526
+    mov edx, 146
+    call end_draw
+    call cursor_draw
+.key:
+    call gui_readkey
+    test eax, eax
+    jnz .got
+    mov ecx, 10000
+    mov rax, [bs]
+    EFI [rax + BS_STALL]
+    jmp .key
+.got:
+    mov ebx, eax
+    shr ebx, 16
+    movzx eax, ax
+    cmp ebx, SC_ESC
+    je .cancel
+    cmp eax, 13
+    je .ok
+    cmp eax, 8
+    jne .ch
+    test r13d, r13d
+    jz .key
+    dec r13d
+    lea rdx, [g_args]
+    mov byte [rdx + r13], 0
+    jmp .draw
+.ch:
+    cmp eax, 32
+    jb .key
+    cmp eax, 126
+    ja .key
+    cmp r13d, 60
+    jae .key
+    lea rdx, [g_args]
+    mov [rdx + r13], al
+    inc r13d
+    mov byte [rdx + r13], 0
+    jmp .draw
+.ok:
+    mov byte [g_redraw], 2
+    RESTORE
+    clc
+    ret
+.cancel:
+    mov byte [g_args], 0
+    mov byte [g_redraw], 2
+    RESTORE
+    stc
+    ret
+
+; ---- input ---------------------------------------------------------------------
+
+; -> EAX = scan code << 16 | character, 0 if no key is waiting
+gui_readkey:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rcx, [conin]
+    lea rdx, [key]
+    EFI [rcx + CONIN_READKEY]
+    test rax, rax
+    jnz .none
+    mov eax, [key]              ; ScanCode (low word), UnicodeChar (high word)
+    ror eax, 16
+    jmp .ret
+.none:
+    xor eax, eax
+.ret:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    ret
+
+; EAX = key from gui_readkey
+gui_key:
+    mov r12d, eax
+    shr r12d, 16                ; scan code
+    movzx r13d, ax              ; character
+    cmp qword [g_msg], 0
+    je .nomsg
+    mov qword [g_msg], 0
+    mov byte [g_redraw], 1
+.nomsg:
+    cmp byte [g_view], 0
+    jne gui_view_key
+    cmp r12d, SC_ESC
+    jne .not_esc
+    mov byte [g_quit], 1
+    ret
+.not_esc:
+    cmp r13d, 9
+    jne .not_tab
+    xor byte [g_focus], 1
+    mov byte [g_redraw], 1
+    ret
+.not_tab:
+    cmp r12d, SC_F5
+    je .refresh
+    mov eax, r13d
+    or eax, 0x20
+    cmp eax, 'd'
+    je .disks
+    cmp byte [g_focus], 0
+    je gui_files_key
+    jmp gui_progs_key
+.refresh:
+    call gui_scan_programs
+    call gui_reload
+    mov byte [g_redraw], 1
+    ret
+.disks:
+    call gui_remount
+    call gui_scan_programs
+    call gui_reload
+    lea rax, [s_g_rescanned]
+    cmp byte [mounted], 0
+    jne .m
+    lea rax, [s_g_novol]
+.m:
+    mov [g_msg], rax
+    mov byte [g_redraw], 1
+    ret
+
+gui_files_key:
+    mov ebx, r12d
+    lea rsi, [g_sel]
+    lea rdi, [g_top]
+    call gui_ftotal
+    mov edx, [g_flrows]
+    call list_nav
+    jc .moved
+    cmp r13d, 13
+    je gui_open_sel
+    cmp ebx, SC_RIGHT
+    je gui_open_sel
+    cmp r13d, 8
+    je .up
+    cmp ebx, SC_LEFT
+    je .up
+    mov eax, r13d
+    or eax, 0x20
+    cmp eax, 'a'
+    je .args
+    ret
+.moved:
+    mov byte [g_redraw], 1
+    ret
+.up:
+    cmp byte [g_has_up], 0
+    je .r
+    jmp gui_go_up
+.args:
+    call gui_ftotal
+    cmp [g_sel], ecx
+    jae .notprog
+    mov eax, [g_sel]
+    call gui_entry
+    cmp ecx, 2
+    jne .notprog
+    mov r14, rsi
+    mov rdx, rsi
+    call gui_ask_args
+    jc .r
+    mov rsi, r14
+    call build_run
+    call gui_exec
+    jmp gui_after_run
+.notprog:
+    lea rax, [s_g_notprog]
+    mov [g_msg], rax
+    mov byte [g_redraw], 1
+.r:
+    ret
+
+gui_progs_key:
+    mov ebx, r12d
+    lea rsi, [g_psel]
+    lea rdi, [g_ptop]
+    mov ecx, [g_pcount]
+    mov edx, [g_plrows]
+    call list_nav
+    jc .moved
+    cmp r13d, 13
+    je .run
+    cmp ebx, SC_RIGHT
+    je .run
+    mov eax, r13d
+    or eax, 0x20
+    cmp eax, 'a'
+    je .args
+    ret
+.moved:
+    mov byte [g_redraw], 1
+    ret
+.run:
+    mov byte [g_args], 0
+    jmp gui_run_prog
+.args:
+    cmp dword [g_pcount], 0
+    je .r
+    mov eax, [g_psel]
+    imul rdx, rax, G_PENT
+    add rdx, [g_progs]
+    mov eax, [rdx + 264]
+    add rdx, rax
+    call gui_ask_args
+    jc .r
+    jmp gui_run_prog
+.r:
+    ret
+
+; Open the selected file-list row
+gui_open_sel:
+    call gui_ftotal
+    mov eax, [g_sel]
+    cmp eax, ecx
+    jae .r
+    call gui_entry
+    cmp ecx, 3
+    je gui_go_up
+    test ecx, ecx
+    jz .dir
+    cmp ecx, 2
+    je .prog
+    jmp gui_view_open
+.dir:
+    lea rdi, [cwd_path]
+    xor edx, edx
+.len:
+    cmp byte [rdi + rdx], 0
+    je .lend
+    inc edx
+    jmp .len
+.lend:
+    xor ecx, ecx
+.nlen:
+    cmp byte [rsi + rcx], 0
+    je .nlend
+    inc ecx
+    jmp .nlen
+.nlend:
+    lea eax, [edx + ecx + 2]
+    cmp eax, PATH_MAX
+    jae .long
+    mov byte [rdi + rdx], '/'
+    inc edx
+.cp:
+    mov al, [rsi]
+    mov [rdi + rdx], al
+    inc rsi
+    inc edx
+    test al, al
+    jnz .cp
+    call gui_load_dir
+    mov byte [g_redraw], 1
+.r:
+    ret
+.long:
+    lea rax, [s_g_toolong]
+    mov [g_msg], rax
+    mov byte [g_redraw], 1
+    ret
+.prog:
+    mov byte [g_args], 0
+    call build_run
+    call gui_exec
+    jmp gui_after_run
+
+; Go to the parent folder and select the folder we came from
+gui_go_up:
+    lea rsi, [cwd_path]
+    xor ecx, ecx
+    mov edx, -1
+.l:
+    mov al, [rsi + rcx]
+    test al, al
+    jz .e
+    cmp al, '/'
+    jne .n
+    mov edx, ecx
+.n:
+    inc ecx
+    jmp .l
+.e:
+    test edx, edx
+    js .r
+    lea r8, [rsi + rdx + 1]
+    lea rdi, [g_want]
+.cp:
+    mov al, [r8]
+    mov [rdi], al
+    inc r8
+    inc rdi
+    test al, al
+    jnz .cp
+    mov byte [rsi + rdx], 0
+    call gui_load_dir
+    call gui_ftotal
+    mov r14d, ecx
+    xor r15d, r15d
+.find:
+    cmp r15d, r14d
+    jae .done
+    mov eax, r15d
+    call gui_entry
+    test rsi, rsi
+    jz .next
+    lea rdi, [g_want]
+    call str_icmp
+    je .found
+.next:
+    inc r15d
+    jmp .find
+.found:
+    mov [g_sel], r15d
+    lea rsi, [g_sel]
+    lea rdi, [g_top]
+    mov ecx, r14d
+    mov edx, [g_flrows]
+    call clamp_sel
+.done:
+    mov byte [g_redraw], 1
+.r:
+    ret
+
+; ---- mouse (UEFI Simple Pointer) -------------------------------------------------
+
+gui_mouse:
+    SAVE
+    mov rcx, [g_ptr]
+    test rcx, rcx
+    jz .done
+    lea rdx, [g_pstate]
+    EFI [rcx + 8]               ; GetState
+    test rax, rax
+    jnz .done
+    mov rcx, [g_ptr]
+    mov rcx, [rcx + 24]         ; Mode
+    movsxd rax, dword [g_pstate]
+    mov r8, [rcx]               ; ResolutionX
+    call .scale
+    add eax, [g_mx]
+    mov edx, [fb_w]
+    call .clamp
+    mov r12d, eax
+    movsxd rax, dword [g_pstate + 4]
+    mov rcx, [g_ptr]
+    mov rcx, [rcx + 24]
+    mov r8, [rcx + 8]           ; ResolutionY
+    call .scale
+    add eax, [g_my]
+    mov edx, [fb_h]
+    call .clamp
+    mov r13d, eax
+    cmp r12d, [g_mx]
+    jne .moved
+    cmp r13d, [g_my]
+    je .buttons
+.moved:
+    call cursor_erase
+    mov [g_mx], r12d
+    mov [g_my], r13d
+    call cursor_draw
+.buttons:
+    mov al, [g_pstate + 12]     ; LeftButton
+    mov dl, [g_mbtn]
+    mov [g_mbtn], al
+    cmp al, dl
+    je .done
+    test al, al
+    jz .done
+    mov eax, [g_mx]
+    mov ebx, [g_my]
+    call gui_click
+.done:
+    RESTORE
+    ret
+.scale:                         ; RAX counts, R8 counts per mm -> pixels
+    test r8, r8
+    jz .s_ret
+    test rax, rax
+    jz .s_ret
+    push rdx
+    push rbx
+    mov rbx, rax
+    imul rax, rax, 16
+    cqo
+    idiv r8
+    test rax, rax
+    jnz .s_pop
+    mov rax, rbx                ; at least one pixel
+    sar rax, 63
+    or rax, 1
+.s_pop:
+    pop rbx
+    pop rdx
+.s_ret:
+    ret
+.clamp:                         ; EAX into 0 .. EDX - 1
+    test eax, eax
+    jns .c1
+    xor eax, eax
+.c1:
+    cmp eax, edx
+    jl .c2
+    lea eax, [edx - 1]
+.c2:
+    ret
+
+; EAX, EBX = click position
+gui_click:
+    cmp byte [g_view], 0
+    jne .r
+    mov ecx, [g_fx]             ; file manager?
+    cmp eax, ecx
+    jb .progs
+    add ecx, [g_fw]
+    cmp eax, ecx
+    jae .progs
+    mov ecx, [g_fy]
+    cmp ebx, ecx
+    jb .r
+    add ecx, [g_fh]
+    cmp ebx, ecx
+    jae .r
+    mov dl, [g_focus]
+    mov byte [g_focus], 0
+    mov byte [g_redraw], 1
+    sub ebx, [g_fly]
+    jb .r
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, G_ROW
+    div ecx
+    cmp eax, [g_flrows]
+    jae .r
+    add eax, [g_top]
+    call gui_ftotal
+    cmp eax, ecx
+    jae .r
+    cmp eax, [g_sel]
+    mov [g_sel], eax
+    jne .r
+    jmp gui_open_sel
+.progs:
+    mov ecx, [g_px]
+    cmp eax, ecx
+    jb .r
+    add ecx, [g_pw]
+    cmp eax, ecx
+    jae .r
+    mov ecx, [g_py]
+    cmp ebx, ecx
+    jb .r
+    add ecx, [g_ph]
+    cmp ebx, ecx
+    jae .r
+    mov byte [g_focus], 1
+    mov byte [g_redraw], 1
+    sub ebx, [g_ply]
+    jb .r
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, G_PROW
+    div ecx
+    cmp eax, [g_plrows]
+    jae .r
+    add eax, [g_ptop]
+    cmp eax, [g_pcount]
+    jae .r
+    cmp eax, [g_psel]
+    mov [g_psel], eax
+    jne .r
+    mov byte [g_args], 0
+    jmp gui_run_prog
+.r:
+    ret
+
+; Draw the pointer straight onto the screen (not the back buffer), so
+; erasing it is just copying the back buffer over it again
+cursor_draw:
+    cmp qword [g_ptr], 0
+    je .ret
+    SAVE
+    xor r9d, r9d
+.row:
+    cmp r9d, CUR_H
+    jae .done
+    mov ebx, [g_my]
+    add ebx, r9d
+    cmp ebx, [fb_h]
+    jae .done
+    imul esi, r9d, CUR_W
+    lea rax, [cursor_bits]
+    add rsi, rax
+    xor r8d, r8d
+.col:
+    cmp r8d, CUR_W
+    jae .next
+    mov eax, [g_mx]
+    add eax, r8d
+    cmp eax, [fb_w]
+    jae .next
+    movzx edx, byte [rsi + r8]
+    test edx, edx
+    jz .skip
+    push rax
+    mov eax, 0x1A1208
+    cmp edx, 1
+    je .c
+    mov eax, C_BRASS
+.c:
+    call conv
+    mov ecx, eax
+    pop rax
+    call pixel_addr
+    sub rdi, [back]
+    add rdi, [fb_addr]
+    mov [rdi], ecx
+.skip:
+    inc r8d
+    jmp .col
+.next:
+    inc r9d
+    jmp .row
+.done:
+    RESTORE
+.ret:
+    ret
+
+cursor_erase:
+    cmp qword [g_ptr], 0
+    je .ret
+    SAVE
+    mov eax, [g_mx]
+    mov ebx, [g_my]
+    mov ecx, CUR_W
+    mov edx, CUR_H
+    call end_draw
+    RESTORE
+.ret:
+    ret
+
     align 0x1000, db 0
 text_end:
 
@@ -5484,6 +8952,8 @@ cmd_table:                      ; RVAs of name and handler
     dd s_c_vol,      cmd_vol
     dd s_c_run,      cmd_run
     dd s_c_asm,      cmd_asm
+    dd s_c_gui,      cmd_gui
+    dd s_c_desk,     cmd_gui
     dd 0
 
 mandel_pal:
@@ -5502,7 +8972,7 @@ s_prompt   db 'asmos', 0
 s_prompt_end db '> ', 0
 s_unknown  db 'Unknown command: ', 0
 s_banner1  db 'AsmOS 1.0 for UEFI - 64-bit long mode, 100% x86 assembly', 10, 0
-s_banner2  db 'Type "help" for a list of commands.', 10, 10, 0
+s_banner2  db 'Type "help" for a list of commands, "gui" for the desktop.', 10, 10, 0
 s_help     db 'Commands:', 10
            db '  help      this list', 10
            db '  info      display driver, video mode, firmware and memory', 10
@@ -5519,6 +8989,7 @@ s_help     db 'Commands:', 10
            db '  mount N   switch to volume N from "disks"', 10
            db '  asm       live assembler: type x86-64 instructions, run them', 10
            db '  run F     run an assembled program from the disk', 10
+           db '  gui       desktop: file manager, clock, program launcher', 10
            db '  clear     clear the terminal', 10
            db '  about     about AsmOS', 10
            db '  reboot    restart the machine', 10
@@ -5528,7 +8999,9 @@ s_about    db 'AsmOS for UEFI: a PE32+ UEFI application written entirely in', 10
            db 'NASM, header included. Display driver on the UEFI Graphics', 10
            db 'Output Protocol framebuffer with a RAM back buffer. Its own', 10
            db 'read-only FAT32 driver (long file names included) on top of', 10
-           db 'UEFI Block I/O. No C, no libraries, no linker.', 10, 0
+           db 'UEFI Block I/O. No C, no libraries, no linker.', 10
+           db 'Desktop theme inspired by "BoilerPlate", a Kaleidoscope', 10
+           db 'scheme by timechanic industries (1998).', 10, 0
 s_i_driver db 'Display driver : UEFI GOP linear framebuffer', 10, 0
 s_i_mode   db 'GOP mode       : ', 0
 s_of       db ' of ', 0
@@ -5825,6 +9298,170 @@ s_err_need1    db 'this instruction needs one operand', 0
 s_err_shift    db 'shift count must be a number or cl', 0
 s_err_push64   db 'push and pop take 64-bit registers', 0
 s_err_no_ops   db 'this instruction takes no operands', 0
+
+; ---- desktop ("gui") ----
+; Theme inspired by "BoilerPlate", a Kaleidoscope scheme by timechanic
+; industries (1998). Colours and shapes here are original, drawn by code.
+defer_flush  db 0               ; 1 = flush_rect does nothing (batch drawing)
+g_buf        dq 0               ; file list entries, sort order, programs
+g_order      dq 0
+g_progs      dq 0
+g_vbuf       dq 0               ; viewer buffer
+g_count      dd 0
+g_has_up     db 0
+g_sel        dd 0
+g_top        dd 0
+g_pcount     dd 0
+g_psel       dd 0
+g_ptop       dd 0
+g_focus      db 0               ; 0 = file manager, 1 = programs
+g_view       db 0               ; 1 = viewer shown in the file manager
+g_quit       db 0
+g_redraw     db 0               ; 1 = panels, 2 = everything
+g_msg        dq 0               ; message in the bottom bar
+g_vsize      dq 0
+g_vtop       dq 0
+g_last_sec   db 0xFF
+g_seed       dd 0x2545F491
+g_fx dd 0
+g_fy dd 0
+g_fw dd 0
+g_fh dd 0
+g_cx dd 0
+g_cy dd 0
+g_cw dd 0
+g_ch dd 0
+g_px dd 0
+g_py dd 0
+g_pw dd 0
+g_ph dd 0
+g_flx dd 0
+g_fly dd 0
+g_flw dd 0
+g_flrows dd 0
+g_plx dd 0
+g_ply dd 0
+g_plw dd 0
+g_plrows dd 0
+g_vrows dd 0
+g_vcols dd 0
+g_ptr        dq 0               ; UEFI Simple Pointer protocol, or 0
+g_ptr_tried  db 0
+g_mx         dd 0
+g_my         dd 0
+g_mbtn       db 0
+g_pstate     times 16 db 0
+g_tstr       times 16 db 0
+g_dstr       times 24 db 0
+g_numstr     times 32 db 0
+g_vname      times 64 db 0
+g_args       times 64 db 0
+g_want       times 260 db 0
+g_runbuf     times 340 db 0
+g_folder     times PATH_MAX db 0
+g_saved_cwd  times PATH_MAX db 0
+g_rm_cwd     times PATH_MAX db 0
+
+ptr_guid:                       ; EFI_SIMPLE_POINTER_PROTOCOL
+    dd 0x31878C87
+    dw 0x0B75, 0x11D5
+    db 0x9A, 0x4F, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+
+plate_tints  dd 0x3B3631, 0x403830, 0x36332F, 0x45362A
+pipe_profile db 65, 82, 96, 112, 130, 152, 178, 204, 226, 240, 241, 232, 214, 194, 175, 161
+             db 152, 145, 141, 137, 133, 129, 124, 119, 113, 107, 100, 93, 86, 78, 69, 59
+sin_table    dw 0, 107, 213, 316, 416, 512, 602, 685, 761, 828, 887, 935, 974, 1002, 1018
+             dw 1024, 1018, 1002, 974, 935, 887, 828, 761, 685, 602, 512, 416, 316, 213, 107
+             dw 0, -107, -213, -316, -416, -512, -602, -685, -761, -828, -887, -935, -974, -1002, -1018
+             dw -1024, -1018, -1002, -974, -935, -887, -828, -761, -685, -602, -512, -416, -316, -213, -107
+hour_labels  db '1',0,0,0, '2',0,0,0, '3',0,0,0, '4',0,0,0, '5',0,0,0, '6',0,0,0
+             db '7',0,0,0, '8',0,0,0, '9',0,0,0, '10',0,0, '11',0,0, '12',0,0
+dow_table    db 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4
+
+cursor_bits:                    ; 0 = clear, 1 = outline, 2 = brass
+    db 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0
+    db 1, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0
+    db 1, 2, 2, 1, 0, 0, 0, 0, 0, 0, 0
+    db 1, 2, 2, 2, 1, 0, 0, 0, 0, 0, 0
+    db 1, 2, 2, 2, 2, 1, 0, 0, 0, 0, 0
+    db 1, 2, 2, 2, 2, 2, 1, 0, 0, 0, 0
+    db 1, 2, 2, 2, 2, 2, 2, 1, 0, 0, 0
+    db 1, 2, 2, 2, 2, 2, 2, 2, 1, 0, 0
+    db 1, 2, 2, 2, 2, 2, 2, 2, 2, 1, 0
+    db 1, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1
+    db 1, 2, 2, 1, 2, 2, 1, 0, 0, 0, 0
+    db 1, 2, 1, 0, 1, 2, 2, 1, 0, 0, 0
+    db 1, 1, 0, 0, 1, 2, 2, 1, 0, 0, 0
+    db 1, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0
+    db 0, 0, 0, 0, 0, 1, 2, 2, 1, 0, 0
+    db 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0
+    db 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0
+
+g_prog_dirs  dd s_g_pd1, s_g_pd2, s_g_pd3, s_g_pd4, 0
+s_g_pd1      db '/EFI/BOOT/programs', 0
+s_g_pd2      db '/programs', 0
+s_g_pd3      db '/EFI/BOOT', 0
+s_g_pd4      db 0                ; the root
+
+prog_descs:                     ; file name, description
+    dd s_gp_cam, s_gd_cam
+    dd s_gp_wifi, s_gd_wifi
+    dd s_gp_hwinfo, s_gd_hwinfo
+    dd s_gp_hello, s_gd_hello
+    dd s_gp_primes, s_gd_primes
+    dd s_gp_bounce, s_gd_bounce
+    dd s_gp_crash, s_gd_crash
+    dd 0
+s_gp_cam     db 'cam.bin', 0
+s_gd_cam     db 'USB webcam viewer with live filters', 0
+s_gp_wifi    db 'wifi.bin', 0
+s_gd_wifi    db 'AR9462 Wi-Fi scanner, join, DHCP, ping', 0
+s_gp_hwinfo  db 'hwinfo.bin', 0
+s_gd_hwinfo  db 'CPU, SMBIOS, PCI and ACPI details', 0
+s_gp_hello   db 'hello.bin', 0
+s_gd_hello   db 'Text and arguments example', 0
+s_gp_primes  db 'primes.bin', 0
+s_gd_primes  db 'Prime numbers (arithmetic example)', 0
+s_gp_bounce  db 'bounce.bin', 0
+s_gd_bounce  db 'Animation example, any key stops it', 0
+s_gp_crash   db 'crash.bin', 0
+s_gd_crash   db 'Divides by zero on purpose', 0
+s_g_generic  db 'AsmOS program', 0
+
+s_g_brand    db 'AsmOS', 0
+s_g_menu     db 'File Manager  -  Programs  -  Clock', 0
+s_g_files    db 'File Manager', 0
+s_g_viewer   db 'Viewer', 0
+s_g_progs    db 'Programs', 0
+s_g_clock    db 'Clock', 0
+s_g_dial     db 'AsmOS', 0
+s_g_days     db 'SunMonTueWedThuFriSat'
+s_g_hints    db 'Tab panel  Enter open/run  A arguments  Bksp up  D disks  F5 refresh  Esc terminal', 0
+s_g_vhints   db 'Up/Down PgUp/PgDn Home/End scroll   Esc close', 0
+s_g_colon    db ': ', 0
+s_g_up       db '..', 0
+s_g_dir      db '<DIR>', 0
+s_g_b        db ' B', 0
+s_g_empty    db '(empty folder)', 0
+s_g_nomount  db 'No FAT32 volume mounted.', 0
+s_g_nomount2 db 'Press D to look for disks.', 0
+s_g_noprogs  db 'No AsmOS programs found.', 0
+s_g_noprogs2 db 'Put .bin files in /EFI/BOOT/programs', 0
+s_g_running  db 'Running: ', 0
+s_g_return   db 10, 'Press any key to return to the desktop.', 0
+s_g_nomem    db 'Not enough memory for the desktop.', 10, 0
+s_g_nomem_short db 'Not enough memory', 0
+s_g_args_t   db 'Run with arguments', 0
+s_g_prog     db 'Program: ', 0
+s_g_args_hint db 'Enter runs it, Esc cancels', 0
+s_g_notprog  db 'Pick a .bin program first', 0
+s_g_toolong  db 'Path too long', 0
+s_g_rescanned db 'Disks rescanned', 0
+s_g_novol    db 'No FAT32 volume found', 0
+s_g_readerr  db 'Could not read that file', 0
+s_c_gui      db 'gui', 0
+s_c_desk     db 'desktop', 0
 
 status_str times 32 db 0
 num_buf    times 24 db 0
