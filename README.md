@@ -328,8 +328,11 @@ disk's EFI partition) and runs `qwen.bin` from the first of `/programs`, `/EFI/B
 there is none, a line says so), after a 3-second pause in which any key keeps you in the terminal.
 A file `\autorun.txt` replaces that command with its first line (for example
 `run /programs/qwen.bin classic`); an empty `\autorun.txt` turns autorun
-off. While the model loads, the bar shows its closing `]` from the start, so
-you can see how much is left.
+off. The look is applied as soon as qwen starts, before the model: it is
+read in a window of that look, with a meter, the size read so far, the
+speed and the time left (and the fans already follow the curve). Errors at
+that stage are shown there too, until a key is pressed. In the classic
+chat the terminal's bar shows its closing `]` from the start.
 
 - **Top bar:** cores, RAM in use, speed, context used, clock; tabs for the
   four panels, which side has the focus, and the engine's state (warming

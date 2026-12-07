@@ -130,6 +130,368 @@ SCN_ESC     equ 23
 %endmacro
 
 ; =============================================================================
+;  The loading window: the look is applied and shown before the model is
+;  read, and the start-up messages (and the reading's progress) appear in a
+;  window of that look instead of the terminal
+; =============================================================================
+BL_LINES    equ 16              ; messages kept
+BL_W        equ 110             ; characters a line
+
+boot_begin:
+    push r15
+    mov r15, [q_api]
+    call sensors_init
+    call ui_load_cfg            ; the look first (first run: Syzygy)
+    call fan_init               ; and the fans, during the reading too
+    mov byte [u_booted], 1
+    mov byte [u_bootui], 1
+    mov dword [u_bl_n], 1
+    mov dword [u_bl_x], 0
+    mov dword [u_load_pm], -1
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov [u_bl_t], rax
+    mov [u_bl_fan], rax
+    COLOR C_TITLE
+    PR {'Qwen3-Coder for AsmOS - a local coding assistant on the CPU', 10}
+    COLOR C_INFO
+    pop r15
+    ret
+
+; EDI = colour (the terminal's, or the loading window's kind of line)
+set_color:
+    cmp byte [u_bootui], 0
+    je .term
+    mov eax, K_TEXT             ; the line's colour, in the look's terms
+    cmp edi, C_ERR
+    jne .t1
+    mov eax, K_ERR
+.t1:
+    cmp edi, C_TITLE
+    jne .t2
+    mov eax, K_QWEN
+.t2:
+    cmp edi, C_INFO
+    jne .t3
+    mov eax, K_DIM
+.t3:
+    mov [u_bl_k], al
+    ret
+.term:
+    push r15
+    mov r15, [q_api]
+    api COLOR
+    pop r15
+    ret
+
+; AL = character, into the loading window's lines (jumped to from out_c)
+boot_putc:
+    push rax
+    push rcx
+    push rdx
+    push rdi
+    cmp al, 10
+    je .nl
+    cmp al, 13
+    je .cr
+    mov ecx, [u_bl_x]
+    cmp ecx, BL_W - 1
+    jae .r
+    mov edx, [u_bl_n]
+    dec edx
+    imul edx, edx, BL_W
+    lea rdi, [u_bl]
+    add rdi, rdx
+    mov [rdi + rcx], al
+    mov byte [rdi + rcx + 1], 0
+    inc dword [u_bl_x]
+    mov edx, [u_bl_n]           ; the line takes the colour in use
+    lea rdi, [u_bl_kind]
+    mov cl, [u_bl_k]
+    mov [rdi + rdx - 1], cl
+    jmp .r
+.cr:
+    mov dword [u_bl_x], 0
+    jmp .r
+.nl:
+    mov dword [u_bl_x], 0
+    mov eax, [u_bl_n]
+    cmp eax, BL_LINES
+    jb .more
+    push rsi                    ; full: up a line
+    lea rdi, [u_bl]
+    lea rsi, [rdi + BL_W]
+    mov ecx, (BL_LINES - 1) * BL_W
+    rep movsb
+    lea rdi, [u_bl_kind]
+    lea rsi, [rdi + 1]
+    mov ecx, BL_LINES - 1
+    rep movsb
+    pop rsi
+    jmp .clr
+.more:
+    inc dword [u_bl_n]
+.clr:
+    mov edx, [u_bl_n]
+    dec edx
+    imul edx, edx, BL_W
+    lea rdi, [u_bl]
+    mov byte [rdi + rdx], 0
+    call boot_draw
+.r:
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+; RAX = bytes read so far: the meter (redrawn at most 5 times a second, and
+; once at the end); the fans once a second
+boot_progress:
+    push rbx
+    push r12
+    push r13
+    mov r12, rax
+    mov rax, r12                ; per mille
+    imul rax, rax, 1000
+    xor edx, edx
+    div qword [q_total]
+    mov [u_load_pm], eax
+    mov [u_load_done], r12
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r13, rax
+    sub rax, [u_bl_fan]         ; the fans
+    cmp rax, [q_hz]
+    jb .nf
+    mov [u_bl_fan], r13
+    push r15
+    mov r15, [q_api]
+    call sensors_read
+    call fan_update
+    pop r15
+.nf:
+    cmp r12, [q_total]
+    jae .draw
+    mov rax, r13
+    sub rax, [u_bl_t]
+    mov rcx, [q_hz]
+    shr rcx, 2
+    cmp rax, rcx
+    jb .r
+.draw:
+    mov [u_bl_t], r13
+    call boot_draw
+.r:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; The loading window, on the desktop of the look in use
+boot_draw:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r12
+    push r15
+    mov r15, [q_api]
+    lea rdi, [u_col]
+    api UI_COLORS
+    api UI_DESKTOP
+    api SCREEN_SIZE
+    mov [u_sw], eax
+    mov [u_sh], edx
+    mov ecx, eax                ; a window: 900 wide at most, centred
+    sub ecx, 80
+    cmp ecx, 900
+    jbe .w
+    mov ecx, 900
+.w:
+    mov [u_bwin + 8], ecx
+    sub eax, ecx
+    shr eax, 1
+    mov [u_bwin], eax
+    mov eax, BL_LINES * 16 + 96
+    mov [u_bwin + 12], eax
+    mov ecx, [u_sh]
+    sub ecx, eax
+    shr ecx, 1
+    mov [u_bwin + 4], ecx
+    lea rax, [s_boot_title]
+    mov [u_bwin + 16], rax
+    mov dword [u_bwin + 24], 1
+    lea rdi, [u_bwin]
+    api UI_FRAME
+    mov edi, [u_bwin + 28]      ; the inside
+    mov esi, [u_bwin + 32]
+    mov edx, [u_bwin + 36]
+    mov ecx, [u_bwin + 40]
+    mov r8d, [u_col + 20]
+    call rect
+    mov [u_px], edi
+    add dword [u_px], 10
+    mov [u_py], esi
+    add dword [u_py], 8
+    mov eax, edx
+    sub eax, 20
+    mov [u_pw], eax
+    xor ebx, ebx                ; the messages
+.l:
+    cmp ebx, [u_bl_n]
+    jae .meter
+    lea rsi, [u_bl_kind]
+    movzx eax, byte [rsi + rbx]
+    call kcolor
+    mov r8d, eax
+    imul edx, ebx, BL_W
+    lea rax, [u_bl]
+    add rdx, rax
+    mov edi, [u_px]
+    mov esi, [u_py]
+    mov ecx, [u_pw]
+    shr ecx, 3
+    call text
+    add dword [u_py], 16
+    inc ebx
+    jmp .l
+.meter:
+    cmp dword [u_load_pm], 0
+    jl .flush
+    mov eax, [u_bwin + 32]      ; at the bottom of the window
+    add eax, [u_bwin + 40]
+    sub eax, 52
+    mov [u_py], eax
+    call sb_reset
+    SB 'Reading the model  '
+    mov eax, [u_load_pm]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    call sb_dec
+    SB ' %   '
+    mov rax, [u_load_done]
+    call sb_gb
+    SB ' of '
+    mov rax, [q_total]
+    call sb_gb
+    SB ' GB'
+    rdtsc                       ; speed and time left
+    shl rdx, 32
+    or rax, rdx
+    sub rax, [q_t0]
+    xor edx, edx
+    div qword [q_hz]            ; seconds so far
+    test rax, rax
+    jz .nospd
+    mov r12, rax
+    mov rax, [u_load_done]
+    shr rax, 20
+    xor edx, edx
+    div r12                     ; MB/s
+    test rax, rax
+    jz .nospd
+    push rax
+    SB '   '
+    call sb_dec
+    SB ' MB/s'
+    pop rcx
+    cmp dword [u_load_pm], 1000
+    jae .nospd
+    mov rax, [q_total]          ; seconds left
+    sub rax, [u_load_done]
+    shr rax, 20
+    xor edx, edx
+    div rcx
+    SB '   '
+    call sb_mmss
+    SB ' left'
+.nospd:
+    mov edi, [u_px]
+    mov esi, [u_py]
+    mov r8d, [u_col]
+    call text_sb
+    mov edi, [u_px]             ; the meter
+    mov esi, [u_py]
+    add esi, 20
+    mov edx, [u_pw]
+    mov ecx, 14
+    mov eax, [u_load_pm]
+    mov r8d, [u_col + 12]
+    call meter
+.flush:
+    xor edi, edi
+    xor esi, esi
+    mov edx, [u_sw]
+    mov ecx, [u_sh]
+    api UI_FLUSH
+    pop r15
+    pop r12
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+; RAX = bytes -> "8.2 GB" onto u_sb
+sb_gb:
+    shr rax, 20                 ; MB
+    imul rax, rax, 10
+    xor edx, edx
+    mov ecx, 1024
+    div rcx
+    jmp sb_dec1
+
+; EAX = seconds -> "m:ss" onto u_sb
+sb_mmss:
+    xor edx, edx
+    mov ecx, 60
+    div ecx
+    push rdx
+    call sb_dec
+    mov al, ':'
+    call sb_c
+    pop rax
+    cmp eax, 10
+    jae .two
+    push rax
+    mov al, '0'
+    call sb_c
+    pop rax
+.two:
+    jmp sb_dec
+
+; At the end of qwen.bin: the fans back to the firmware; an error shown in
+; the loading window waits for a key
+boot_exit:
+    push r15
+    mov r15, [q_api]
+    call fan_auto
+    cmp byte [u_bootui], 0
+    je .r
+    COLOR C_INFO
+    PR {10, 'Press a key to go back to the terminal.', 10}
+.k:
+    api KEY_FULL
+    test eax, eax
+    jz .k
+    mov byte [u_bootui], 0
+.r:
+    pop r15
+    ret
+
+; =============================================================================
 ;  Start and main loop
 ; =============================================================================
 ui_main:
@@ -141,10 +503,14 @@ ui_main:
     mov r15, [q_api]
     call ui_alloc
     jc .nomem
+    mov byte [u_bootui], 0      ; the loading window is done
+    cmp byte [u_booted], 0
+    jne .bt
     call sensors_init
-    call meminfo
     call ui_load_cfg            ; the look chosen last time (first run: Syzygy)
     call fan_init               ; fan control, on laptops whose EC is known
+.bt:
+    call meminfo
     rdtsc
     shl rdx, 32
     or rax, rdx
@@ -4727,6 +5093,19 @@ u_th dd 0
 u_panel_dirty db 0
 u_tools     db 1
 u_warm      db 0
+u_bootui    db 0
+u_booted    db 0
+u_bl_k      db 0
+align 8
+u_bl_t      dq 0
+u_bl_fan    dq 0
+u_load_done dq 0
+u_bl_n      dd 0
+u_bl_x      dd 0
+u_load_pm   dd -1
+u_bwin      times 48 db 0
+u_bl_kind   times BL_LINES db 0
+u_bl        times BL_LINES * BL_W db 0
 u_sysok     db 0
 u_kvsave    db 0
 align 4
@@ -4849,6 +5228,7 @@ w_off_u     db 'OFF', 0
 w_greedy_u  db 'GREEDY', 0
 w_sample_u  db 'T0.7', 0
 w_dflt   db 'default', 0
+s_boot_title db 'AsmOS :: starting Qwen3-Coder', 0
 w_syzygy db 'syzygy', 0
 w_asmos     db 'asmos', 0
 w_theme_eq  db 'theme=', 0

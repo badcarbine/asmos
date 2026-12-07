@@ -76,7 +76,7 @@ C_TITLE         equ 0x88C0D0
 %macro COLOR 1
     push rdi
     mov edi, %1
-    api COLOR
+    call set_color
     pop rdi
 %endmacro
 
@@ -151,6 +151,10 @@ start:
     PR {'See tools/split-model.sh in the AsmOS repository.', 10}
     jmp .fail
 .found:
+    cmp byte [q_classic], 0     ; the dashboard: its look and a loading
+    jne .term                   ; window first, before the model
+    call boot_begin
+.term:
     PR 'Model: '
     lea rsi, [q_name]
     call out_w
@@ -383,6 +387,7 @@ start:
     shl rcx, 2
     call free_pages
     call close_root
+    call boot_exit
     COLOR C_TEXT
     xor eax, eax
     ret
@@ -392,6 +397,7 @@ start:
     PR {'newer, AMD Zen).', 10}
 .fail:
     call close_root
+    call boot_exit
     COLOR C_TEXT
     mov eax, 1
     ret
@@ -826,6 +832,8 @@ read_model:
     push r12
     push r13
     push r14
+    cmp byte [u_bootui], 0      ; (the loading window has a meter)
+    jne .nobar
     PR 'Loading ['              ; the empty bar with its end, then back over it
     mov ecx, 40
 .sp:
@@ -833,6 +841,7 @@ read_model:
     call out_c
     loop .sp
     PR {']', 13, 'Loading ['}
+.nobar:
     rdtsc
     shl rdx, 32
     or rax, rdx
@@ -869,6 +878,12 @@ read_model:
     add r12, rax
     add r13, rax
     sub r14, rax
+    cmp byte [u_bootui], 0
+    je .hash
+    mov rax, r13
+    call boot_progress
+    jmp .chunk
+.hash:
     mov rax, r13                ; bar: 40 marks
     imul rax, rax, 40
     xor edx, edx
@@ -889,7 +904,15 @@ read_model:
     mov eax, [q_nparts]
     mov [u_nfiles], eax
     call close_parts
+    cmp byte [u_bootui], 0
+    jne .wl
     PR '] '
+    jmp .wt
+.wl:
+    mov rax, [q_total]          ; the meter: full
+    call boot_progress
+    PR 'Loaded in '
+.wt:
     rdtsc
     shl rdx, 32
     or rax, rdx
@@ -1440,6 +1463,8 @@ show_ascii:
 
 ; ---- console output, keeping track of the column --------------------------------------
 out_c:                          ; AL
+    cmp byte [u_bootui], 0      ; into the loading window instead
+    jne boot_putc
     push rax
     push rdi
     movzx edi, al
