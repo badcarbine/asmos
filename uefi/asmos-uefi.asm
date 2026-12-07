@@ -45,6 +45,7 @@ BS_HANDLE_PROT  equ 152
 BS_STALL        equ 248
 BS_WATCHDOG     equ 256
 BS_CONNECT      equ 264
+BS_INSTALL_PROT equ 128
 BS_LOCATE_HBUF  equ 312
 BS_LOCATE_PROT  equ 320
 BLKIO_MEDIA     equ 8
@@ -1061,8 +1062,14 @@ print_banner:
     lea rsi, [s_fs_banner2]
     jmp con_puts
 .no_fs:
+    push rbx
+    call nb_pxe                 ; started from the network: the drive may
+    pop rbx                     ; come from the Mac in a moment
+    jnc .r
     lea rsi, [s_no_fs_banner]
     jmp con_puts
+.r:
+    ret
 
 ; At boot: run the first line of \autorun.txt (an empty file turns this
 ; off), or else /programs/qwen.bin if it is there - unless a key is pressed
@@ -14966,7 +14973,8 @@ api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_load_file, api_alloc_dma, api_ui_desktop, api_ui_frame
     dd api_ui_bar, api_ui_text, api_ui_big, api_ui_flush
     dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply
-    dd api_image_handle, api_desktop_next, api_net_report, 0
+    dd api_image_handle, api_desktop_next, api_net_report
+    dd api_net_size, api_net_read, 0
 
 exc_vectors:
     dd 0, exc_stub_0

@@ -207,6 +207,8 @@ registers except `RAX`:
 | `IMAGE_HANDLE` | `RAX` = AsmOS's UEFI image handle (the agent handle for `OpenProtocol`) |
 | `DESKTOP_NEXT` | when the program ends, open the desktop (file manager) instead of the terminal |
 | `NET_REPORT` | `RDI` = one line of status for the AsmOS Netboot app; `RAX` = 1 if AsmOS was not started from the network |
+| `NET_SIZE` | `RDI` = model name (e.g. `qwen3coder-q3k.gguf`); `RAX` = its size on the AsmOS Netboot Mac, or -1 |
+| `NET_READ` | `RDI` = model name, `RSI` = offset, `RDX` = length, `RCX` = buffer; `RAX` = 0 or an error |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
@@ -508,8 +510,25 @@ a "boots from here" switch. The status column shows the last report. Qwen sends
 one every 5 s: its state, weight type, tok/s, context and CPU temperature.
 **Wake** sends a Wake-on-LAN packet. The *AsmOS files* folder is the
 `uefi/` folder of this repository. After `nasm` rebuilds `BOOTX64.EFI` or
-a program there, the next network start of each PC picks it up. Models never
-go over the network, because they stay on the sticks.
+a program there, the next network start of each PC picks it up.
+
+**A PC without an AsmOS stick** works too. The Mac sends it a small FAT32
+drive image with AsmOS, the programs, the schemes and its `autorun.txt`
+(about 3 MB, because empty space is not sent). AsmOS makes it a drive in
+memory, so `run`, autorun and the schemes work as from a stick. Changes to
+that drive are lost when the PC is turned off.
+
+**Models over the network.** Put the models in `~/models` on the Mac (the
+*Models* folder on the page). Name them as `tools/split-model.sh` does: the
+4000 MB parts `qwen3coder-q3k.gguf.000`, `.001`, ... or a whole
+`qwen3coder-q3k.gguf`. When `qwen.bin` runs on a PC started from the Mac,
+it finds the largest of `qwen3coder-q6k`, `-q4k`, `-q3k` and
+`qwen3coder.gguf` the Mac has that fits that PC's memory. It shows the name
+and size, plus the stick's model if there is one, and **asks before loading**:
+Y loads it from the Mac, N uses the stick's model (or loads nothing). The
+model comes over in 16 MB pieces by TFTP. In QEMU that took 82 s for 0.9 GB
+(11 MB/s), and a real network should be at least that fast. A stick is
+faster, so keep using a stick model where you have one.
 
 How it works: the router still hands out addresses. The Mac answers only
 PXE requests from UEFI x64 PCs (proxy DHCP on ports 67 and 4011) and sends
@@ -520,7 +539,12 @@ each retry, and the form that worked is remembered for that PC. Once started, As
 the PXE information and fetches `asmos/sync/<mac>.txt`, a list of files
 with their sizes and CRC32s. It downloads the files that differ to the
 FAT32 drive that has `\models` (or else `\programs`), and sends
-"boot updated N of M files" back on UDP port 41230. Programs can send their
+"boot updated N of M files" back on UDP port 41230. With no such drive, it
+fetches `asmos/ram/<mac>.img` instead: runs of the drive image's non-zero 4 KB
+pages, put into memory and given a Block I/O protocol of AsmOS's own.
+`qwen.bin` asks for a model's size with `asmos/msize/<name>` and reads it as
+`asmos/m/<name>/<offset>/<length>`, through the `NET_SIZE` and `NET_READ`
+calls. Programs can send their
 own status lines with `NET_REPORT`. When started from the network, AsmOS also
 connects every controller first, because the firmware sets up only the network card on
 that path and the USB stick would otherwise be missing.

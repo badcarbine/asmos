@@ -178,10 +178,19 @@ netboot_sync:
     mov rax, [nb_list]
     mov rdx, [nb_listpg]
     call nb_free
+    call nb_ramdisk             ; no AsmOS drive: run from one in memory
+    jnc .ram
     lea rsi, [s_nb_novol]
     mov eax, 0xFF7070
     call con_puts_color
     lea rsi, [s_nb_r_novol]
+    call nb_send
+    jmp .ret
+.ram:
+    lea rsi, [s_nb_ram]
+    mov eax, 0x7FDBFF
+    call con_puts_color
+    lea rsi, [s_nb_r_ram]
     call nb_send
 .ret:
     RESTORE
@@ -757,6 +766,390 @@ nb_send:
     stc
     ret
 
+; ---- a drive in memory, for a PC with no AsmOS stick --------------------------------
+; The server builds a FAT32 image of AsmOS, the programs, the schemes and this
+; PC's autorun.txt, and sends it without its zero pages:
+;   "ASMOSRAM", u64 size, u32 runs, u32 0, then per run: u64 offset, u64 length, bytes
+; It becomes a disk here (our own Block I/O on a new handle), so the firmware's
+; FAT driver and AsmOS's own both see it like a USB stick. CF=1 if none came.
+nb_ramdisk:
+    SAVE
+    lea rdi, [nb_path]
+    lea rsi, [s_nb_ram_path]
+    call nb_strcpy
+    lea rsi, [nb_mac]
+    call nb_strcpy
+    lea rsi, [s_nb_img]
+    call nb_strcpy
+    lea rsi, [nb_path]
+    call nb_get
+    jc .fail
+    mov r12, rax                ; the download
+    mov r13, rdx                ; its pages
+    mov rax, 'ASMOSRAM'
+    cmp [r12], rax
+    jne .bad
+    mov r14, [r12 + 8]          ; disk size
+    test r14, 511
+    jnz .bad
+    mov rax, r14
+    add rax, 4095
+    shr rax, 12
+    mov [nb_ram_pg], rax
+    xor ecx, ecx
+    mov edx, 2
+    mov r8, rax
+    lea r9, [nb_ram]
+    mov rax, [bs]
+    EFI [rax + BS_ALLOC_PAGES]
+    test rax, rax
+    jnz .bad
+    mov rdi, [nb_ram]           ; zeros, then the runs
+    mov rcx, [nb_ram_pg]
+    shl rcx, 9
+    xor eax, eax
+    cld
+    rep stosq
+    mov ebx, [r12 + 16]         ; runs
+    lea rsi, [r12 + 24]
+.run:
+    test ebx, ebx
+    jz .ran
+    mov rdi, [rsi]              ; offset
+    mov rcx, [rsi + 8]          ; length
+    add rsi, 16
+    mov rax, rdi
+    add rax, rcx
+    cmp rax, r14
+    ja .bad2
+    add rdi, [nb_ram]
+    rep movsb
+    dec ebx
+    jmp .run
+.ran:
+    mov rax, r12
+    mov rdx, r13
+    call nb_free
+    mov rax, r14                ; Block I/O: media and functions
+    shr rax, 9
+    dec rax
+    mov [nb_media + 24], rax    ; LastBlock
+    lea rax, [nb_media]
+    mov [nb_bio + 8], rax
+    lea rax, [nb_bio_reset]
+    mov [nb_bio + 16], rax
+    lea rax, [nb_bio_read]
+    mov [nb_bio + 24], rax
+    lea rax, [nb_bio_write]
+    mov [nb_bio + 32], rax
+    lea rax, [nb_bio_reset]     ; FlushBlocks: nothing to flush
+    mov [nb_bio + 40], rax
+    mov qword [nb_ram_h], 0
+    lea rcx, [nb_ram_h]
+    lea rdx, [nb_dp_guid]
+    xor r8d, r8d                ; EFI_NATIVE_INTERFACE
+    lea r9, [nb_dp]
+    mov rax, [bs]
+    EFI [rax + BS_INSTALL_PROT]
+    test rax, rax
+    jnz .fail
+    lea rcx, [nb_ram_h]
+    lea rdx, [blkio_guid]
+    xor r8d, r8d
+    lea r9, [nb_bio]
+    mov rax, [bs]
+    EFI [rax + BS_INSTALL_PROT]
+    test rax, rax
+    jnz .fail
+    mov rcx, [nb_ram_h]         ; the firmware's FAT driver (for programs
+    xor edx, edx                ; that use its file protocol)
+    xor r8d, r8d
+    mov r9d, 1
+    mov rax, [bs]
+    EFI [rax + BS_CONNECT]
+    call scan_volumes
+    mov rax, [nb_ram_h]
+    mov [nb_vol], rax           ; netboot_mount mounts it
+    RESTORE
+    clc
+    ret
+.bad2:
+    mov rax, [nb_ram]
+    mov rdx, [nb_ram_pg]
+    call nb_free
+.bad:
+    mov rax, r12
+    mov rdx, r13
+    call nb_free
+.fail:
+    RESTORE
+    stc
+    ret
+
+; Block I/O functions, called by the firmware (Microsoft x64 calling convention)
+nb_bio_reset:
+    xor eax, eax
+    ret
+
+; RCX = This, EDX = MediaId, R8 = LBA, R9 = BufferSize, [RSP + 40] = Buffer
+nb_bio_read:
+    push rsi
+    push rdi
+    call nb_bio_range           ; -> RSI = disk address, RCX = bytes, or RAX = error
+    jc .r
+    mov rdi, [rsp + 16 + 40]
+    cld
+    rep movsb
+    xor eax, eax
+.r:
+    pop rdi
+    pop rsi
+    ret
+
+nb_bio_write:
+    push rsi
+    push rdi
+    call nb_bio_range
+    jc .r
+    mov rdi, rsi
+    mov rsi, [rsp + 16 + 40]
+    cld
+    rep movsb
+    xor eax, eax
+.r:
+    pop rdi
+    pop rsi
+    ret
+
+nb_bio_range:
+    mov rax, 0x8000000000000004 ; EFI_BAD_BUFFER_SIZE
+    test r9, 511
+    jnz .err
+    mov rax, 0x8000000000000002 ; EFI_INVALID_PARAMETER
+    mov rcx, r9
+    shr rcx, 9
+    add rcx, r8
+    jc .err
+    mov rsi, [nb_media + 24]
+    inc rsi
+    cmp rcx, rsi
+    ja .err
+    mov rsi, r8
+    shl rsi, 9
+    add rsi, [nb_ram]
+    mov rcx, r9
+    clc
+    ret
+.err:
+    stc
+    ret
+
+; ---- models on the AsmOS Netboot app's Mac, for qwen.bin ----------------------------
+; API: RDI = model name -> RAX = its size in bytes, or -1
+api_net_size:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    mov rsi, rdi
+    lea rdi, [nb_path]
+    push rsi
+    lea rsi, [s_nb_msize]
+    call nb_strcpy
+    pop rsi
+    call nb_name_cpy
+    jc .no
+    lea rsi, [nb_path]
+    call nb_get
+    jc .no
+    push rax
+    push rdx
+    mov rsi, rax
+    call nb_num_dec
+    mov rbx, rax
+    pop rdx
+    pop rax
+    call nb_free
+    mov rax, rbx
+    jmp .r
+.no:
+    mov rax, -1
+.r:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; API: RDI = model name, RSI = offset, RDX = length, RCX = buffer -> RAX = 0, or
+; an error (-1: not started from the network). Fetched in pieces of 16 MB.
+NB_MCHUNK equ 16 << 20
+api_net_read:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi                ; name
+    mov r13, rsi                ; offset
+    mov r14, rdx                ; left
+    mov r15, rcx                ; buffer
+    call nb_pxe
+    mov rax, -1
+    jc .r
+.piece:
+    xor eax, eax
+    test r14, r14
+    jz .r
+    mov rcx, NB_MCHUNK
+    cmp rcx, r14
+    jbe .n
+    mov rcx, r14
+.n:
+    mov [nb_mlen], rcx
+    lea rdi, [nb_path]          ; asmos/m/<name>/<offset>/<length>
+    lea rsi, [s_nb_m]
+    call nb_strcpy
+    mov rsi, r12
+    call nb_name_cpy
+    mov rax, -1
+    jc .r
+    mov al, '/'
+    stosb
+    mov rax, r13
+    call nb_dec64
+    mov al, '/'
+    stosb
+    mov rax, [nb_mlen]
+    call nb_dec64
+    mov byte [rdi], 0
+    mov dword [nb_mtry], 3
+.try:
+    mov rax, [nb_mlen]
+    mov [nb_bufsz], rax
+    mov qword [nb_blk], NB_BLKSIZE
+    lea rax, [nb_bufsz]
+    mov [nb_a], rax
+    lea rax, [nb_blk]
+    mov [nb_a + 8], rax
+    lea rax, [nb_server]
+    mov [nb_a + 16], rax
+    lea rax, [nb_path]
+    mov [nb_a + 24], rax
+    mov qword [nb_a + 32], 0
+    mov qword [nb_a + 40], 0
+    mov rcx, rbx
+    mov edx, 2                  ; EFI_PXE_BASE_CODE_TFTP_READ_FILE
+    mov r8, r15
+    xor r9d, r9d
+    mov rax, [rbx + PXE_MTFTP]
+    call nb_call
+    test rax, rax
+    jnz .again
+    mov rax, [nb_bufsz]
+    cmp rax, [nb_mlen]
+    je .got
+    mov rax, 0x8000000000000007 ; EFI_DEVICE_ERROR: short
+.again:
+    dec dword [nb_mtry]
+    jnz .try
+    jmp .r
+.got:
+    add r13, rax
+    add r15, rax
+    sub r14, rax
+    jmp .piece
+.r:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; RSI = a model name -> appended at RDI (RDI ends on the zero); CF=1 if it is
+; empty, too long or has characters a name must not have
+nb_name_cpy:
+    push rcx
+    mov ecx, 120
+.l:
+    lodsb
+    test al, al
+    jz .end
+    cmp al, '/'
+    je .bad
+    cmp al, '\'
+    je .bad
+    cmp al, ' '
+    jbe .bad
+    cmp al, 127
+    jae .bad
+    stosb
+    loop .l
+.bad:
+    mov byte [rdi], 0
+    pop rcx
+    stc
+    ret
+.end:
+    mov byte [rdi], 0
+    cmp ecx, 120
+    je .bad
+    pop rcx
+    clc
+    ret
+
+nb_dec64:                       ; RAX -> decimal at RDI (RDI ends after it)
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    mov ebx, 10
+    xor ecx, ecx
+.d:
+    xor edx, edx
+    div rbx
+    push rdx
+    inc ecx
+    test rax, rax
+    jnz .d
+.o:
+    pop rax
+    add al, '0'
+    stosb
+    loop .o
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
 ; API: RDI = status line for the AsmOS Netboot app -> RAX = 0, or 1 if
 ; AsmOS was not started from the network
 api_net_report:
@@ -974,6 +1367,12 @@ s_nb_nolist   db 'Could not get the file list from the server: nothing copied.',
 s_nb_novol    db 'No AsmOS drive here (a FAT32 drive with \models or \programs): nothing copied.', 10, 0
 s_nb_r_nolist db 'boot no file list', 0
 s_nb_r_novol  db 'boot no AsmOS drive in this PC', 0
+s_nb_ram      db 'No AsmOS drive here: running from a drive in memory sent by the Mac.', 10, 0
+s_nb_r_ram    db 'boot running from memory (no AsmOS drive in this PC)', 0
+s_nb_ram_path db 'asmos/ram/', 0
+s_nb_img      db '.img', 0
+s_nb_msize    db 'asmos/msize/', 0
+s_nb_m        db 'asmos/m/', 0
 s_nb_damaged  db '  arrived damaged, not copied: ', 0
 s_nb_wfail    db '  could not write: ', 0
 s_nb_nofile   db '  could not get from the server: ', 0
@@ -988,7 +1387,29 @@ nb_sfs_guid:                    ; 964E5B22-6459-11D2-8E39-00A0C969723B
     dd 0x964E5B22
     dw 0x6459, 0x11D2
     db 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B
+nb_dp_guid:                     ; 09576E91-6D3F-11D2-8E39-00A0C969723B
+    dd 0x09576E91
+    dw 0x6D3F, 0x11D2
+    db 0x8E, 0x39, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B
+nb_dp:                          ; Vendor hardware node + end
+    db 1, 4, 20, 0
+    dd 0x41534D4F               ; (a GUID of our own: "ASMO" ...)
+    dw 0x5241, 0x4D44
+    db 0x8A, 0x21, 0x4E, 0x45, 0x54, 0x52, 0x41, 0x4D
+    db 0x7F, 0xFF, 4, 0
 align 8
+nb_bio        dq 0x00010000, 0, 0, 0, 0, 0   ; EFI_BLOCK_IO_PROTOCOL
+nb_media      dd 0              ; MediaId
+              db 0, 1, 0, 0, 0  ; removable, present, partition, read-only, caching
+              db 0, 0, 0
+              dd 512, 0         ; BlockSize, IoAlign
+              dd 0
+              dq 0              ; LastBlock (offset 24)
+nb_ram        dq 0
+nb_ram_pg     dq 0
+nb_ram_h      dq 0
+nb_mlen       dq 0
+nb_mtry       dd 0, 0
 nb_server     dd 0, 0, 0, 0     ; EFI_IP_ADDRESS (16 bytes)
 nb_ip         dd 0
 nb_on         db 0

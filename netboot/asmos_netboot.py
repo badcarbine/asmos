@@ -57,7 +57,7 @@ class State:
         self.live = {}          # mac -> {ip, seen, status, stage}
         self.boot_tries = {}    # mac -> {n, last, style, req}: the current network start
         self.errors = {}        # port -> message
-        self.cfg = {"root": "", "answer_new": True, "server_ip": "", "machines": {}}
+        self.cfg = {"root": "", "models": "", "answer_new": True, "server_ip": "", "machines": {}}
         try:
             with open(self.cfg_path) as f:
                 self.cfg.update(json.load(f))
@@ -67,7 +67,11 @@ class State:
             self.cfg["root"] = os.path.abspath(root_arg)
         if not self.cfg["root"]:
             self.cfg["root"] = default_root()
+        if not self.cfg["models"]:
+            self.cfg["models"] = os.path.join(home, "models")
         self.crc_cache = {}
+        self.ram_cache = {}     # mac -> (signature, image)
+        self.loading = {}       # (ip, model name) -> time of the last report
 
     def save(self):
         with self.lock:
@@ -210,13 +214,105 @@ class State:
         lines.append("END")
         return ("\r\n".join(lines) + "\r\n").encode()
 
-    def tftp_file(self, name):
+    # ---- models, loaded over the network by qwen.bin ----
+    def models(self):
+        """Model name -> [(path, size), ...] of its parts, from the models folder.
+        NAME.000, NAME.001, ... (as split-model.sh writes them) make one model;
+        a whole NAME.gguf is one too."""
+        folder = os.path.expanduser(self.cfg["models"])
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return {}
+        out = {}
+        for fn in names:
+            full = os.path.join(folder, fn)
+            if fn.startswith(".") or not os.path.isfile(full):
+                continue
+            base, dot, ext = fn.rpartition(".")
+            if dot and len(ext) == 3 and ext.isdigit():
+                out.setdefault(base, []).append((int(ext), full))
+            elif fn.lower().endswith(".gguf"):
+                out.setdefault(fn, []).append((0, full))
+        models = {}
+        for name, parts in out.items():
+            parts.sort()
+            if [n for n, _ in parts] != list(range(len(parts))):
+                continue                          # a part is missing
+            models[name] = [(f, os.path.getsize(f)) for _, f in parts]
+        return models
+
+    def model_bytes(self, name, offset, length):
+        parts = self.models().get(name)
+        if not parts or length > MODEL_CHUNK_MAX:
+            return None
+        out = bytearray()
+        pos = 0
+        for path, size in parts:
+            if offset < pos + size and len(out) < length:
+                with open(path, "rb") as f:
+                    f.seek(max(0, offset - pos))
+                    out += f.read(length - len(out))
+            pos += size
+        return bytes(out) if len(out) == length else None
+
+    def note_loading(self, ip, name, offset, length):
+        total = sum(sz for _, sz in self.models().get(name, []))
+        key = (ip, name)
+        now = time.time()
+        mac = next((m for m, d in self.live.items() if d.get("ip") == ip), None)
+        who = self.cfg["machines"].get(mac, {}).get("name", ip) if mac else ip
+        if offset == 0:
+            self.log(f"{who}: loading {name} ({total / 1e9:.1f} GB) over the network")
+            self.loading[("t0",) + key] = now
+        if total and (now - self.loading.get(key, 0) > 2 or offset + length >= total):
+            self.loading[key] = now
+            pct = 100 * (offset + length) // total
+            if mac:
+                self.touch(mac, status=f"loading {name}: {pct} %")
+            if offset + length >= total:
+                dt = max(now - self.loading.get(("t0",) + key, now), 1e-3)
+                self.log(f"{who}: {name} loaded ({dt:.0f} s, {total / dt / 1e6:.1f} MB/s)")
+
+    # ---- a drive in memory, for a PC with no AsmOS stick ----
+    def ram_image(self, mac):
+        files = dict(self.files())
+        sig = tuple(sorted((k, os.path.getsize(v), os.path.getmtime(v)) for k, v in files.items()))
+        auto = self.autorun_text(mac)
+        sig += (auto,)
+        with self.lock:
+            c = self.ram_cache.get(mac)
+            if c and c[0] == sig:
+                return c[1]
+        tree = {}
+        for spath, local in files.items():
+            with open(local, "rb") as f:
+                tree[spath] = f.read()
+        tree["/autorun.txt"] = auto
+        img = sparse(fat32_image(tree))
+        with self.lock:
+            self.ram_cache[mac] = (sig, img)
+        return img
+
+    def tftp_file(self, name, ip=""):
         """A TFTP file name -> its bytes, or None."""
         name = name.replace("\\", "/").lstrip("/")
         if name.lower() == BOOT_FILE.lower():
             k = self.kernel_path()
             return open(k, "rb").read() if k else None
         parts = name.split("/")
+        if len(parts) == 3 and parts[:2] == ["asmos", "msize"]:
+            m = self.models().get(parts[2])
+            return f"{sum(sz for _, sz in m)}\r\n".encode() if m else None
+        if len(parts) == 5 and parts[:2] == ["asmos", "m"] and parts[3].isdigit() and parts[4].isdigit():
+            off, n = int(parts[3]), int(parts[4])
+            data = self.model_bytes(parts[2], off, n)
+            if data is not None:
+                self.note_loading(ip, parts[2], off, n)
+            return data
+        if len(parts) == 3 and parts[:2] == ["asmos", "ram"] and parts[2].endswith(".img"):
+            mac = mac_from_hex(parts[2][:-4])
+            return self.ram_image(mac) if mac else None
         if len(parts) == 3 and parts[0] == "asmos" and parts[1] == "sync" and parts[2].endswith(".txt"):
             mac = mac_from_hex(parts[2][:-4])
             return self.manifest(mac) if mac else None
@@ -230,6 +326,184 @@ class State:
             local = {k.lower(): v for k, v in self.files().items()}.get(spath.lower())
             return open(local, "rb").read() if local else None
         return None
+
+
+MODEL_CHUNK_MAX = 32 << 20                    # largest piece of a model per request
+
+
+def fat32_image(files):
+    """{"/dir/name": bytes} -> a FAT32 disk image (no partition table, 512-byte
+    sectors and clusters), at least 65525 clusters as FAT32 must have."""
+    BPS = 512
+    tree = {}
+    for path, data in files.items():
+        node = tree
+        parts = [p for p in path.split("/") if p]
+        for d in parts[:-1]:
+            node = node.setdefault(d, {})
+        node[parts[-1]] = data
+
+    def short_names(names):
+        used, out = set(), {}
+        for n in names:
+            stem, dot, ext = n.rpartition(".")
+            if not dot:
+                stem, ext = n, ""
+            ok = (n == n.upper() and 1 <= len(stem) <= 8 and len(ext) <= 3 and n.count(".") <= 1
+                  and all(c.isalnum() or c in "_-~!#$%&'()@^`{}" for c in stem + ext))
+            if ok:
+                sn = stem.ljust(8) + ext.ljust(3)
+                lfn = False
+            else:
+                clean = lambda t: "".join(c for c in t.upper() if c.isalnum() or c == "_")
+                base, e = clean(stem)[:6] or "FILE", clean(ext)[:3]
+                i = 1
+                while True:
+                    tail = f"~{i}"
+                    sn = (base[:8 - len(tail)] + tail).ljust(8) + e.ljust(3)
+                    if sn not in used:
+                        break
+                    i += 1
+                lfn = True
+            used.add(sn)
+            out[n] = (sn.encode("ascii"), lfn)
+        return out
+
+    def nentries(node):
+        n = 0
+        for name, (sn, lfn) in short_names(node).items():
+            n += 1 + ((len(name) + 12) // 13 if lfn else 0)
+        return n
+
+    # cluster numbers: directories and files laid out one after another
+    clusters = []                                 # (first cluster, count, node or bytes)
+    nextc = [2]
+
+    def alloc(nbytes):
+        cnt = max(1, (nbytes + BPS - 1) // BPS)
+        first = nextc[0]
+        nextc[0] += cnt
+        return first, cnt
+
+    def plan(node, is_root):
+        size = (nentries(node) + (0 if is_root else 2)) * 32
+        first, cnt = alloc(size)
+        info = {"first": first, "count": cnt, "kids": {}}
+        clusters.append((first, cnt, None))
+        for name, val in sorted(node.items()):
+            if isinstance(val, dict):
+                info["kids"][name] = plan(val, False)
+            elif len(val):
+                f, c = alloc(len(val))
+                clusters.append((f, c, val))
+                info["kids"][name] = {"first": f, "count": c, "size": len(val)}
+            else:
+                info["kids"][name] = {"first": 0, "count": 0, "size": 0}
+        return info
+    root = plan(tree, True)
+    used = nextc[0] - 2
+    nclus = max(66000, used + 4096)
+    fatsz = ((nclus + 2) * 4 + BPS - 1) // BPS
+    res = 32
+    total = res + 2 * fatsz + nclus
+    img = bytearray(total * BPS)
+    # boot sector, FSInfo, backup
+    bs = bytearray(BPS)
+    bs[0:3] = b"\xEB\x58\x90"
+    bs[3:11] = b"ASMOSNET"
+    struct.pack_into("<HBHBHHBHHHII", bs, 11, BPS, 1, res, 2, 0, 0, 0xF8, 0, 32, 64, 0, total)
+    struct.pack_into("<IHHIHH", bs, 36, fatsz, 0, 0, 2, 1, 6)
+    struct.pack_into("<BBBI", bs, 64, 0x80, 0, 0x29, 0x41534D4E)
+    bs[71:82] = b"ASMOS NET  "
+    bs[82:90] = b"FAT32   "
+    bs[510:512] = b"\x55\xAA"
+    fsi = bytearray(BPS)
+    struct.pack_into("<I", fsi, 0, 0x41615252)
+    struct.pack_into("<III", fsi, 484, 0x61417272, nclus - used, nextc[0])
+    struct.pack_into("<I", fsi, 508, 0xAA550000)
+    for at in (0, 6):
+        img[at * BPS:(at + 1) * BPS] = bs
+        img[(at + 1) * BPS:(at + 2) * BPS] = fsi
+    # FATs
+    fat = bytearray((nclus + 2) * 4)
+    struct.pack_into("<II", fat, 0, 0x0FFFFFF8, 0x0FFFFFFF)
+    for first, cnt, _ in clusters:
+        for c in range(first, first + cnt - 1):
+            struct.pack_into("<I", fat, c * 4, c + 1)
+        struct.pack_into("<I", fat, (first + cnt - 1) * 4, 0x0FFFFFFF)
+    for k in range(2):
+        at = (res + k * fatsz) * BPS
+        img[at:at + len(fat)] = fat
+    data_at = (res + 2 * fatsz) * BPS
+    cl = lambda c: data_at + (c - 2) * BPS
+    t = time.localtime()
+    dtime = (t.tm_hour << 11) | (t.tm_min << 5) | (t.tm_sec // 2)
+    ddate = ((max(t.tm_year, 1980) - 1980) << 9) | (t.tm_mon << 5) | t.tm_mday
+
+    def entry(sn, attr, first, size):
+        return struct.pack("<11sBBBHHHHHHHI", sn, attr, 0, 0, dtime, ddate, ddate,
+                           first >> 16, dtime, ddate, first & 0xFFFF, size)
+
+    def lfn_entries(name, sn):
+        csum = 0
+        for b in sn:
+            csum = (((csum & 1) << 7) + (csum >> 1) + b) & 0xFF
+        u = name.encode("utf-16-le")
+        chars = [u[i:i + 2] for i in range(0, len(u), 2)]
+        n = (len(chars) + 12) // 13
+        chars += [b"\0\0"] + [b"\xff\xff"] * (n * 13 - len(chars) - 1) if len(chars) % 13 else []
+        out = []
+        for i in range(n, 0, -1):
+            c = chars[(i - 1) * 13:i * 13]
+            seq = i | (0x40 if i == n else 0)
+            out.append(bytes([seq]) + b"".join(c[0:5]) + bytes([0x0F, 0, csum]) + b"".join(c[5:11])
+                       + b"\0\0" + b"".join(c[11:13]))
+        return b"".join(out)
+
+    def write_dir(node, info, parent_first):
+        out = bytearray()
+        if parent_first is not None:
+            out += entry(b".          ", 0x10, info["first"], 0)
+            out += entry(b"..         ", 0x10, 0 if parent_first == 2 else parent_first, 0)
+        names = short_names(node)
+        for name, val in sorted(node.items()):
+            sn, lfn = names[name]
+            kid = info["kids"][name]
+            if lfn:
+                out += lfn_entries(name, sn)
+            if isinstance(val, dict):
+                out += entry(sn, 0x10, kid["first"], 0)
+                write_dir(val, kid, info["first"])
+            else:
+                out += entry(sn, 0x20, kid["first"], kid["size"])
+                if kid["size"]:
+                    img[cl(kid["first"]):cl(kid["first"]) + kid["size"]] = val
+        img[cl(info["first"]):cl(info["first"]) + len(out)] = out
+    write_dir(tree, root, None)
+    return img
+
+
+def sparse(img):
+    """A disk image -> "ASMOSRAM", size, runs of non-zero 4 KB pages
+    (offset, length, bytes): the zeros never cross the network."""
+    runs = []
+    page = 4096
+    zero = bytes(page)
+    i, n = 0, len(img)
+    while i < n:
+        if img[i:i + page] == zero[:min(page, n - i)]:
+            i += page
+            continue
+        j = i
+        while j < n and img[j:j + page] != zero[:min(page, n - j)]:
+            j += page
+        j = min(j, n)
+        runs.append((i, bytes(img[i:j])))
+        i = j
+    out = bytearray(b"ASMOSRAM" + struct.pack("<QII", n, len(runs), 0))
+    for off, data in runs:
+        out += struct.pack("<QQ", off, len(data)) + data
+    return bytes(out)
 
 
 def default_root():
@@ -477,15 +751,16 @@ def tftp_send(state, req, addr):
     s.bind(("", 0))
     try:
         try:
-            data = state.tftp_file(name)
+            data = state.tftp_file(name, addr[0])
         except OSError:
             data = None
         if data is None:
             s.sendto(struct.pack(">HH", 5, 1) + b"File not found\0", addr)
-            state.log(f"TFTP {addr[0]}: {name} not found")
-            why = state.root_problem()
-            if why:
-                state.log(why)
+            if not name.startswith("asmos/msize/"):  # (qwen asks for each model it knows)
+                state.log(f"TFTP {addr[0]}: {name} not found")
+                why = state.root_problem()
+                if why:
+                    state.log(why)
             return
         blk, win, tout = 512, 1, 1.0
         oack = []
@@ -535,7 +810,9 @@ def tftp_send(state, req, addr):
                 tries = 0
         dt = time.time() - t0
         short = name.split("/")[-1]
-        if len(data) > 100000:
+        if name.startswith(("asmos/m/", "asmos/msize/")):
+            pass                                 # model loading: note_loading tells
+        elif len(data) > 100000:
             state.log(f"TFTP {addr[0]}: sent {short} ({len(data) // 1024} KB, {len(data) / max(dt, 1e-3) / 1e6:.1f} MB/s)")
         else:
             state.log(f"TFTP {addr[0]}: sent {short}")
@@ -614,7 +891,9 @@ def snapshot(state):
         k = state.kernel_path()
         return {"ip": local_ip(state), "root": state.cfg["root"], "kernel": k,
                 "kernel_time": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(k))) if k else "",
-                "nfiles": len(files), "problem": state.root_problem(), "errors": list(state.errors.values()),
+                "nfiles": len(files), "problem": state.root_problem(),
+                "models_dir": state.cfg["models"],
+                "models": [[n, sum(sz for _, sz in p), len(p)] for n, p in sorted(state.models().items())], "errors": list(state.errors.values()),
                 "answer_new": state.cfg["answer_new"], "choices": AUTORUN_CHOICES,
                 "machines": machines, "log": list(state.log_lines)[-120:],
                 "root_user": hasattr(os, "geteuid") and os.geteuid() == 0}
@@ -684,10 +963,16 @@ class Page(BaseHTTPRequestHandler):
                     st.cfg["root"] = os.path.expanduser(body["root"].strip())
                 if isinstance(body.get("answer_new"), bool):
                     st.cfg["answer_new"] = body["answer_new"]
+                if isinstance(body.get("models"), str) and body["models"].strip():
+                    st.cfg["models"] = os.path.expanduser(body["models"].strip())
                 st.save()
-            st.log(f"AsmOS folder: {st.cfg['root']}")
-            why = st.root_problem()
-            st.log(why or f"Found AsmOS there: {len(st.files())} files to copy.")
+            if "root" in body:
+                st.log(f"AsmOS folder: {st.cfg['root']}")
+                why = st.root_problem()
+                st.log(why or f"Found AsmOS there: {len(st.files())} files to copy.")
+            if "models" in body:
+                n = len(st.models())
+                st.log(f"Models folder: {st.cfg['models']} ({n} model{'s' if n != 1 else ''} found)")
         elif self.path == "/api/admin":
             self.send(200, "{}")
             restart_as_admin(self.args)
@@ -749,6 +1034,9 @@ button.pri{background:var(--acc);border-color:var(--acc);color:#fff}button:hover
 <div class="card"><h2>AsmOS files</h2>
 <div class="row"><input type="text" id="root" style="flex:1;min-width:320px"><button onclick="post('/api/settings',{root:document.getElementById('root').value})">Use this folder</button></div>
 <p class="dim" id="files" style="margin:8px 0 0"></p></div>
+<div class="card"><h2>Models</h2>
+<div class="row"><input type="text" id="mdir" style="flex:1;min-width:320px"><button onclick="post('/api/settings',{models:document.getElementById('mdir').value})">Use this folder</button></div>
+<p class="dim" id="mlist" style="margin:8px 0 0"></p></div>
 <div class="card"><h2>Activity</h2><pre id="log" class="mono"></pre></div>
 </main>
 <script>
@@ -776,9 +1064,13 @@ async function refresh(){
   document.getElementById('pcs').innerHTML=s.machines.map(m=>row(m,s.choices)).join('');
   document.getElementById('nopc').style.display=s.machines.length?'none':'';
   if(document.activeElement.id!='root')document.getElementById('root').value=s.root;
+  if(document.activeElement.id!='mdir')document.getElementById('mdir').value=s.models_dir;
  }
  document.getElementById('anew').checked=s.answer_new;
- document.getElementById('files').textContent=s.problem?s.problem:s.kernel?`AsmOS built ${s.kernel_time}; ${s.nfiles} files are copied to each PC's stick when it starts (programs, themes, AsmOS itself) and only when they changed. Models stay on the sticks.`:(s.problem||'No BOOTX64.EFI in this folder: choose the uefi folder of the AsmOS repository.');
+ document.getElementById('files').textContent=s.problem?s.problem:s.kernel?`AsmOS built ${s.kernel_time}; ${s.nfiles} files are copied to each PC's AsmOS stick when it starts (programs, themes, AsmOS itself), only when they changed. A PC with no AsmOS stick gets them as a drive in memory.`:(s.problem||'No BOOTX64.EFI in this folder: choose the uefi folder of the AsmOS repository.');
+ document.getElementById('mlist').innerHTML=s.models.length?
+  s.models.map(m=>`<span class="mono">${esc(m[0])}</span> ${(m[1]/1e9).toFixed(1)} GB${m[2]>1?' in '+m[2]+' parts':''}`).join('<br>')+'<br>qwen.bin on a PC started from here offers the largest one that fits its memory, and asks before loading it.'
+  :'No models in this folder. Put them here as split-model.sh names them (qwen3coder-q3k.gguf.000, .001, ...), or as whole .gguf files with those names.';
  let lg=document.getElementById('log'), atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-4;
  lg.textContent=s.log.join('\n'); if(atEnd)lg.scrollTop=lg.scrollHeight;
 }

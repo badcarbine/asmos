@@ -3064,6 +3064,8 @@ net_status:
     push r12
     push r13
     push r14
+    push r15
+    mov r15, [q_api]
     call sb_reset
     SB 'qwen '
     mov eax, [u_state]
@@ -3112,6 +3114,7 @@ net_status:
     jz .sent
     mov byte [u_net_off], 1     ; not started from the network: stop asking
 .sent:
+    pop r15
     pop r14
     pop r13
     pop r12
@@ -4344,7 +4347,13 @@ panel_hud:
     SB 'x'
     mov eax, [u_sh]
     call sb_dec
+    cmp byte [q_net], 0
+    jne .ionet
     SB ' GOP, USB keyboard and stick'
+    jmp .iodone
+.ionet:
+    SB ' GOP, model from the Mac'
+.iodone:
     mov r8d, [u_col]
     call pline
 .done:

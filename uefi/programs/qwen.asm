@@ -148,8 +148,21 @@ start:
     ; ---- find and measure the model file(s) ----
     cmp byte [q_auto], 0
     je .named
-    call pick_model
-    jnc .found
+    call pick_model             ; the best one on the stick, if any
+    setnc byte [q_stick]
+    call net_offer              ; and the Mac's, if started from the network
+    cmp eax, 1
+    je .found                   ; load it from the Mac
+    cmp eax, 2
+    jne .nonet
+    cmp byte [q_stick], 0       ; "no": the stick's, or nothing
+    jne .found
+    COLOR C_INFO
+    PR {'Not loading a model.', 10}
+    jmp .fail
+.nonet:
+    cmp byte [q_stick], 0
+    jne .found
     COLOR C_ERR
     PR {'No model found on the USB stick. Put one in \models as', 10}
     PR {'  qwen3coder-q6k.gguf (32 GB of memory), qwen3coder-q4k.gguf,', 10}
@@ -175,6 +188,13 @@ start:
     call boot_begin
 .term:
     PR 'Model: '
+    cmp byte [q_net], 0
+    je .stickname
+    lea rsi, [q_nname]
+    call out_s
+    PR ' from the Mac'
+    jmp .one
+.stickname:
     lea rsi, [q_name]
     call out_w
     cmp dword [q_split], 0
@@ -210,7 +230,13 @@ start:
     PR {').', 10}
     jmp .fail
 .read:
+    cmp byte [q_net], 0
+    jne .readnet
     call read_model
+    jc .fail_model
+    jmp .open
+.readnet:
+    call read_model_net
     jc .fail_model
 
     ; ---- open the model: working memory for the chosen context ----
@@ -687,6 +713,7 @@ find_model:
     mov rcx, [q_root]
     mov rax, [rcx + F_CLOSE]
     call efi
+    mov qword [q_root], 0       ; (closed: not to be used or closed again)
 .next:
     inc r14
     jmp .h
@@ -1105,6 +1132,269 @@ read_model:
     call nl
     stc
 .r:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; ---- the model on the Mac (AsmOS Netboot), when started from the network -----------
+; Finds the best of q_models the Mac has that fits in memory (as pick_model does
+; on the stick), says what it is and asks before loading anything.
+; -> EAX = 0: none there (or not started from the network); 1: load it (q_net,
+; q_total, q_nname set; the stick's model, if any, closed); 2: the user said no.
+net_offer:
+    push rbx
+    push r12
+    push r13
+    push r15
+    mov r15, [q_api]
+    cmp qword [r15 + API_NET_SIZE], 0   ; an AsmOS without it
+    je .none
+    call mem_free
+    mov [q_free], rax
+    xor ebx, ebx
+    mov r12d, -1                ; smallest found: index
+    mov r13, -1                 ;   and size
+.l:
+    cmp ebx, N_MODELS
+    jae .nofit
+    call net_name
+    lea rdi, [q_nname]
+    api NET_SIZE
+    cmp rax, 0
+    jle .n
+    cmp rax, r13
+    jae .ns
+    mov r13, rax
+    mov r12d, ebx
+.ns:
+    mov rcx, rax
+    add rcx, FIT_RESERVE
+    cmp rcx, [q_free]
+    jbe .fit
+.n:
+    inc ebx
+    jmp .l
+.nofit:
+    cmp r12d, -1
+    je .none
+    mov ebx, r12d               ; none fits: the smallest, with a warning
+    mov rax, r13
+    call net_name
+    mov [q_nsize], rax
+    mov byte [q_nbig], 1
+    jmp .ask
+.fit:
+    mov [q_nsize], rax
+.ask:
+    call nl0
+    COLOR C_TITLE
+    PR 'The Mac (AsmOS Netboot) has '
+    lea rsi, [q_nname]
+    call out_s
+    PR ', '
+    mov rax, [q_nsize]
+    call out_size
+    COLOR C_INFO
+    cmp byte [q_nbig], 0
+    jne .big
+    PR ': the best fit for '
+    jmp .free
+.big:
+    COLOR C_ERR
+    PR ': it may not fit in '
+.free:
+    mov rax, [q_free]
+    call out_size
+    PR {' of free memory.', 10}
+    COLOR C_INFO
+    cmp byte [q_stick], 0
+    je .q
+    PR {'This PC',39,'s stick has '}
+    lea rsi, [q_name]
+    call out_w
+    PR ', '
+    mov rax, [q_total]
+    call out_size
+    PR {' (faster to load).', 10}
+.q:
+    COLOR C_TITLE
+    PR 'Load the model from the Mac over the network? Y = yes, N = no'
+    cmp byte [q_stick], 0
+    je .q2
+    PR {', use the stick',39,'s'}
+.q2:
+    PR ' '
+.key:
+    api GETKEY
+    cmp al, 'y'
+    je .yes
+    cmp al, 'Y'
+    je .yes
+    cmp al, 'n'
+    je .no
+    cmp al, 'N'
+    je .no
+    cmp al, 27
+    je .no
+    jmp .key
+.yes:
+    PR {'yes', 10}
+    COLOR C_INFO
+    cmp byte [q_stick], 0       ; the stick's model stays unread (its
+    je .y2                      ; volume stays open for the dashboard)
+    call close_parts
+.y2:
+    mov byte [q_net], 1
+    mov rax, [q_nsize]
+    mov [q_total], rax
+    mov eax, 1
+    jmp .r
+.no:
+    PR {'no', 10}
+    COLOR C_INFO
+    mov eax, 2
+    jmp .r
+.none:
+    xor eax, eax
+.r:
+    pop r15
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; EBX = candidate -> q_nname = its file name in ASCII (q_models less "\models\")
+net_name:
+    push rax
+    push rsi
+    push rdi
+    lea rsi, [q_models]
+    mov eax, ebx
+    imul eax, eax, M_NAME
+    add rsi, rax
+    add rsi, 16                 ; "\models\" = 8 characters
+    lea rdi, [q_nname]
+.c:
+    lodsw
+    stosb
+    test ax, ax
+    jnz .c
+    pop rdi
+    pop rsi
+    pop rax
+    ret
+
+; Reads the model from the Mac into q_model in pieces of NET_CHUNK, with the
+; same meter as read_model. CF=1 on failure.
+NET_CHUNK equ 16 * 1024 * 1024
+read_model_net:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r15, [q_api]
+    cmp byte [u_bootui], 0
+    jne .nobar
+    PR 'Loading ['
+    mov ecx, 40
+.sp:
+    mov al, ' '
+    call out_c
+    loop .sp
+    PR {']', 13, 'Loading ['}
+.nobar:
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov [q_t0], rax
+    mov r12, [q_model]
+    xor r13d, r13d              ; bytes read
+    mov dword [q_bar], 0
+.chunk:
+    mov r14, [q_total]
+    sub r14, r13
+    jz .done
+    cmp r14, NET_CHUNK
+    jbe .n
+    mov r14d, NET_CHUNK
+.n:
+    lea rdi, [q_nname]
+    mov rsi, r13
+    mov rdx, r14
+    mov rcx, r12
+    api NET_READ
+    test rax, rax
+    jnz .err
+    add r12, r14
+    add r13, r14
+    cmp byte [u_bootui], 0
+    je .hash
+    mov rax, r13
+    call boot_progress
+    jmp .chunk
+.hash:
+    mov rax, r13
+    imul rax, rax, 40
+    xor edx, edx
+    div qword [q_total]
+.bar:
+    cmp eax, [q_bar]
+    jbe .chunk
+    push rax
+    mov al, '#'
+    call out_c
+    pop rax
+    inc dword [q_bar]
+    jmp .bar
+.done:
+    mov dword [u_nfiles], 1
+    cmp byte [u_bootui], 0
+    jne .wl
+    PR '] '
+    jmp .wt
+.wl:
+    mov rax, [q_total]
+    call boot_progress
+    PR 'Loaded over the network in '
+.wt:
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, [q_t0]
+    imul rax, rax, 10
+    xor edx, edx
+    div qword [q_hz]
+    mov r12, rax
+    call out_dec1
+    PR ' s, '
+    mov rax, [q_total]
+    shr rax, 20
+    imul rax, rax, 10
+    mov rcx, r12
+    test rcx, rcx
+    jnz .div
+    inc rcx
+.div:
+    xor edx, edx
+    div rcx
+    mov [u_load_mbs], eax
+    call out_dec
+    PR {' MB/s', 10}
+    clc
+    jmp .r
+.err:
+    call nl
+    COLOR C_ERR
+    PR 'The Mac stopped sending the model at '
+    mov rax, r13
+    call out_size
+    PR {' (is AsmOS Netboot still running?).', 10}
+    stc
+.r:
+    pop r15
     pop r14
     pop r13
     pop r12
@@ -1830,6 +2120,12 @@ q_models:                       ; best first (see pick_model)
     MNAME '\models\qwen3coder-q3k.gguf'
     MNAME '\models\qwen3coder.gguf'
 q_auto      db 0
+q_stick     db 0                ; a model was found on the stick
+q_net       db 0                ; the model comes from the Mac
+q_nbig      db 0                ; the Mac's model may not fit
+q_nname     times 64 db 0       ; its name, e.g. qwen3coder-q3k.gguf
+align 8
+q_nsize     dq 0
 align 8
 q_free      dq 0
 q_dsize     dq 0

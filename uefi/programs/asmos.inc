@@ -87,6 +87,12 @@ API_NET_REPORT   equ 240        ; RDI = one line of status for the AsmOS
                                 ;   Netboot app -> RAX = 0, or 1 if AsmOS was
                                 ;   not started from the network
 
+API_NET_SIZE     equ 248        ; RDI = model name (e.g. "qwen3coder-q3k.gguf")
+                                ;   -> RAX = its size on the AsmOS Netboot
+                                ;   app's Mac, or -1
+API_NET_READ     equ 256        ; RDI = model name, RSI = offset, RDX = length,
+                                ;   RCX = buffer -> RAX = 0, or an error
+
 %macro api 1
     call [r15 + API_%1]
 %endmacro
