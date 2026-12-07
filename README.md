@@ -205,6 +205,7 @@ registers except `RAX`:
 | `THEME_LIST` | returns the schemes in `\programs\schemes` (`RAX` = entries of 320 bytes, path at 0, name at offset 264; `RDX` = count) |
 | `THEME_APPLY` | `RDI` = scheme path or 0 for AsmOS's look, `RSI` = scheme index (-1 = next); `RAX` = 0 and `RDX` = message, or `RAX` = error text |
 | `IMAGE_HANDLE` | `RAX` = AsmOS's UEFI image handle (the agent handle for `OpenProtocol`) |
+| `DESKTOP_NEXT` | when the program ends, open the desktop (file manager) instead of the terminal |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
@@ -328,10 +329,11 @@ The stick needs about 20 GB free, and `programs/qwen.bin` on it too.
 The chat opens in a dashboard modelled on the one of
 [llm.asm](https://github.com/alesha-pro/llm.asm), drawn with the
 Kaleidoscope schemes: windows, bars and colours come from whichever scheme is
-in use. On the first run it picks **Syzygy** (`uefi/programs/schemes/syzygy.sit`,
-copy it to `\programs\schemes` on the stick; without it, AsmOS's own look)
-and remembers it; a scheme chosen later is restored on the next run
-(`\qwen.cfg`).
+in use. qwen never changes the look by itself: it keeps whatever AsmOS is
+using when it starts (the built-in look, or a scheme set with the terminal's
+`theme` command), and only `/theme` changes it, for that run. **Syzygy**
+(`uefi/programs/schemes/syzygy.sit`) comes with it: copy it to
+`\programs\schemes` on the stick and pick it with `/theme syzygy`.
 
 **Starting by itself:** at boot AsmOS mounts the drive it was started from
 (not the first FAT32 drive it finds, which on a laptop is often the internal
@@ -374,7 +376,9 @@ chat the terminal's bar shows its closing `]` from the start.
   `system_status` itself (Qwen3-Coder's own tool-call format), so "switch to a
   dark theme" works. `/tools off` turns them off.
 
-Keys: type and press Enter to send; Esc stops an answer; Tab moves the focus between the chat and the
+Keys: type and press Enter to send; Esc stops an answer, and when nothing is
+running quits to the desktop's file manager (in the same look; `/exit` goes back
+to the terminal instead); Tab moves the focus between the chat and the
 panel; F1-F4 pick the panel; PgUp/PgDn and the arrows scroll the side that has
 the focus. The system prompt (it describes the tools, about 450 tokens) is
 processed in the background while the dashboard is already up; once done,

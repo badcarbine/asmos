@@ -81,6 +81,8 @@ API_THEME_APPLY  equ 216        ; RDI = scheme file path (0 = built-in look),
                                 ;   -> RAX = 0, RDX = its name; or RAX = error
 API_IMAGE_HANDLE equ 224        ; -> RAX = AsmOS's UEFI image handle (for
                                 ;   OpenProtocol's agent handle)
+API_DESKTOP_NEXT equ 232        ; when this program ends, open the desktop
+                                ;   (file manager) instead of the terminal
 
 %macro api 1
     call [r15 + API_%1]

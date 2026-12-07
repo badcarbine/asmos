@@ -1,7 +1,7 @@
 ; =============================================================================
 ;  qwen_ui.inc - qwen.bin's dashboard: a chat window and a panel, drawn in
-;  the desktop's look (AsmOS's own, or a Kaleidoscope scheme: Syzygy at
-;  first, /theme to change), with a status bar on top and the keys at the bottom.
+;  the desktop's look (whatever AsmOS has: it is never changed by itself,
+;  only by /theme), with a status bar on top and the keys at the bottom.
 ;
 ;    top bar   CPU temperature / clock / power, memory, tokens/s, context,
 ;              the panel tabs, which side has the keyboard, what it is doing
@@ -141,7 +141,7 @@ boot_begin:
     push r15
     mov r15, [q_api]
     call sensors_init
-    call ui_load_cfg            ; the look first (first run: Syzygy)
+    call ui_load_cfg            ; settings (the look is left as it is)
     call fan_init               ; and the fans, during the reading too
     mov byte [u_booted], 1
     mov byte [u_bootui], 1
@@ -507,7 +507,7 @@ ui_main:
     cmp byte [u_booted], 0
     jne .bt
     call sensors_init
-    call ui_load_cfg            ; the look chosen last time (first run: Syzygy)
+    call ui_load_cfg            ; settings (the look is left as it is)
     call fan_init               ; fan control, on laptops whose EC is known
 .bt:
     call meminfo
@@ -1628,7 +1628,7 @@ theme_by_name:
     ret
 
 ; EAX = theme number (-1 = AsmOS's look), ECX = scheme in the file
-; -> applied, saved; RSI = result text
+; -> applied (for this run); RSI = result text
 theme_apply:
     push rbx
     push r12
@@ -1656,7 +1656,6 @@ theme_apply:
     mov rsi, rdx                ; "Scheme: name (1 of 3)"
     call sb_s
 .done:
-    call ui_save_cfg
     call ui_layout
     mov byte [u_full], 1
     lea rsi, [u_sb]
@@ -1762,6 +1761,12 @@ themes_text:
 .e:
     lea rsi, [s_th_inuse]
     call strcpy
+    cmp dword [u_th_cur], -2
+    jne .n1
+    lea rsi, [s_th_asis]
+    call strcpy
+    jmp .z
+.n1:
     cmp dword [u_th_cur], -1
     jne .n
     lea rsi, [w_dflt]
@@ -1840,15 +1845,17 @@ status_text:
     mov byte [rdi], 0
     ret
 
-; ---- \qwen.cfg: "theme=PATH" and "scheme=N", or "theme=default" -----------------
+; ---- \qwen.cfg: "fan=..." -------------------------------------------------------
+; The look is never changed here: qwen keeps whatever look AsmOS has (the
+; terminal's "theme" command, or the built-in one). Only /theme changes it.
 ui_load_cfg:
     push rbx
-    mov dword [u_th_cur], -1
+    mov dword [u_th_cur], -2    ; AsmOS's current look, untouched
     call themes_scan
     lea r8, [w_cfg]
     mov qword [q_tmp2], 1       ; read
     call cfg_open
-    jc .first
+    jc .r
     mov rbx, [q_tmp]
     mov qword [q_tmp2], 1000
     mov rcx, rbx
@@ -1862,74 +1869,7 @@ ui_load_cfg:
     mov rax, [q_tmp2]
     lea rdi, [u_cfg]
     mov byte [rdi + rax], 0
-    lea rsi, [u_cfg]
-    lea rdi, [w_theme_eq]
-    call find_str
-    jc .first
-    lea rdi, [u_cfgpath]        ; the path, to the end of the line
-    xor ecx, ecx
-.p:
-    mov al, [rsi + rcx]
-    cmp al, 13
-    jbe .pe
-    cmp ecx, 250
-    jae .pe
-    mov [rdi + rcx], al
-    inc ecx
-    jmp .p
-.pe:
-    mov byte [rdi + rcx], 0
-    xor r8d, r8d                ; scheme number
-    lea rsi, [u_cfg]
-    lea rdi, [w_scheme_eq]
-    call find_str
-    jc .find
-    call get_num
-    mov r8d, eax
-.find:
-    push r8
     call cfg_fan                ; fan=curve | max | auto | NN
-    pop r8
-    lea rsi, [u_cfgpath]
-    lea rdi, [w_dflt]
-    call str_eq
-    je .r                       ; the built-in look, as now
-    xor ebx, ebx                ; which file of the list
-.f:
-    cmp ebx, [u_th_n]
-    jae .r                      ; gone from the stick: built-in look
-    imul rsi, rbx, 320
-    add rsi, [u_th_list]
-    lea rdi, [u_cfgpath]
-    call str_eq
-    je .apply
-    inc ebx
-    jmp .f
-.apply:
-    mov eax, ebx
-    mov ecx, r8d
-    call theme_apply
-    jmp .r
-.first:                         ; first run: Syzygy if it is on the stick,
-    xor ebx, ebx                ; else AsmOS's own look; remembered
-.fs:
-    cmp ebx, [u_th_n]
-    jae .fb
-    call th_name                ; -> RSI = file name
-    lea rdi, [w_syzygy]
-    call contains_ci
-    je .fa
-    inc ebx
-    jmp .fs
-.fa:
-    mov eax, ebx
-    xor ecx, ecx
-    call theme_apply
-    jnc .r
-.fb:
-    mov eax, -1
-    xor ecx, ecx
-    call theme_apply
 .r:
     pop rbx
     ret
@@ -1970,27 +1910,6 @@ ui_save_cfg:
     push rdi
     push rsi
     lea rdi, [u_cfg]
-    lea rsi, [w_theme_eq]
-    call strcpy
-    cmp dword [u_th_cur], -1
-    jne .file
-    lea rsi, [w_dflt]
-    call strcpy
-    jmp .nl
-.file:
-    mov esi, [u_th_cur]
-    imul rsi, rsi, 320
-    add rsi, [u_th_list]
-    call strcpy
-.nl:
-    mov al, 10
-    stosb
-    lea rsi, [w_scheme_eq]
-    call strcpy
-    mov eax, [u_th_sub]
-    call str_dec
-    mov al, 10
-    stosb
     lea rsi, [w_fan_eq]         ; fan=curve / max / auto / the fixed %
     call strcpy
     mov eax, [u_fan_mode]
@@ -2767,13 +2686,13 @@ ui_key:
 .enter:
     call send_input
     jmp .r
-.esc:
-    cmp dword [u_state], ST_GEN
+.esc:                           ; stops an answer; otherwise quits to
+    cmp dword [u_state], ST_GEN ; the desktop's file manager
     je .stop
     cmp dword [u_state], ST_PREFILL
     je .stop
-    mov byte [u_focus], 0
-    mov byte [u_full], 1
+    api DESKTOP_NEXT
+    mov byte [u_quit], 1
     jmp .r
 .stop:
     mov byte [u_stop], 1
@@ -5139,7 +5058,6 @@ u_toolarg   times 128 db 0
 u_toolres   times 1024 db 0
 u_capbuf    times CAP_MAX db 0
 u_cfg       times 1024 db 0
-u_cfgpath   times 256 db 0
 u_fname     times 64 dw 0
 
 ; K_* -> index into u_col
@@ -5171,7 +5089,7 @@ pt_th       db 'Hardware :: temperatures and fans', 0
 s_chat_title db 'Chat :: Qwen3-Coder-30B-A3B', 0
 s_focus_chat db 'FOCUS:CHAT', 0
 s_focus_panel db 'FOCUS:PANEL', 0
-s_keys      db 'Tab focus  F1-F4 panels  PgUp/PgDn scroll  Esc stop', 0
+s_keys      db 'Tab focus  F1-F4 panels  PgUp/PgDn scroll  Esc stop/quit', 0
 s_cmds      db '/reset /clear /tools /theme /fan /save /help /exit'
 s_cmds_len  equ $ - s_cmds
             db 0
@@ -5199,7 +5117,7 @@ s_tools_off db 'Tools are off.', 0
 s_effort    db 'Qwen3-Coder has no reasoning mode: it always answers directly.', 0
 s_saved_chat db 'Conversation saved to \chat.txt', 0
 s_save_fail db 'Could not write to the stick.', 0
-s_help      db '/reset forget all  /clear clear the screen  /tools on|off  /theme [NAME]  /fan curve|max|auto|20-100  /save  /exit.  F1-F4 panels (F4: fans), Tab moves the keys to the panel (arrows, Enter, Left/Right), PgUp/PgDn scroll, Esc stops an answer.', 0
+s_help      db '/reset forget all  /clear clear the screen  /tools on|off  /theme [NAME]  /fan curve|max|auto|20-100  /save  /exit.  F1-F4 panels (F4: fans), Tab moves the keys to the panel (arrows, Enter, Left/Right), PgUp/PgDn scroll, Esc stops an answer, or (when idle) quits to the file manager.', 0
 s_welcome1  db 'AsmOS + Qwen3-Coder-30B-A3B, running on the CPU in ring 0.', 0
 s_welcome2  db 'Type a message and press Enter. Code blocks collect in F2, fans are in F4, /theme lists the looks.', 0
 s_welcome3  db 'Tools are on: try "list the themes" or "switch to a dark theme". (/tools off to skip them.)', 0
@@ -5229,10 +5147,8 @@ w_greedy_u  db 'GREEDY', 0
 w_sample_u  db 'T0.7', 0
 w_dflt   db 'default', 0
 s_boot_title db 'AsmOS :: starting Qwen3-Coder', 0
-w_syzygy db 'syzygy', 0
+s_th_asis db "AsmOS's current look", 0
 w_asmos     db 'asmos', 0
-w_theme_eq  db 'theme=', 0
-w_scheme_eq db 'scheme=', 0
 w_mwait     db 'idle cores sleep (MWAIT)', 0
 w_spin      db 'idle cores spin', 0
 w_bsp       db 'boot CPU, runs the chat too', 0

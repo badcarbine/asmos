@@ -1136,6 +1136,7 @@ autorun:
     mov al, 10
     call con_putc
     call run_command
+    call after_run
     jmp .ret
 .cancel:
     lea rsi, [s_ar_cancel]
@@ -1223,6 +1224,7 @@ shell:
     call con_puts_color
     call read_line
     call run_command
+    call after_run
     jmp .prompt
 
 ; Read a line from the keyboard into line_buf (zero-terminated, trailing
@@ -3169,6 +3171,7 @@ run_crashed:                    ; CPU exception inside the program
     push qword [saved_flags]
     popfq
     RESTORE
+    mov byte [want_gui], 0      ; the crash report stays in the terminal
     mov byte [defer_flush], 0
     cmp byte [ui_used], 0       ; a themed program: terminal back first, so
     je .term                    ; the message stays on screen
@@ -3367,6 +3370,19 @@ api_system_table:               ; -> RAX = UEFI system table
 
 api_image_handle:               ; -> RAX = AsmOS's UEFI image handle
     mov rax, [image_handle]
+    ret
+
+api_desktop_next:               ; open the desktop when the program ends
+    mov byte [want_gui], 1
+    ret
+
+; After a program run from the terminal: the desktop if it asked for it
+after_run:
+    cmp byte [want_gui], 0
+    je .r
+    mov byte [want_gui], 0
+    call cmd_gui
+.r:
     ret
 
 api_text_size:                  ; -> RAX = terminal columns, RDX = rows
@@ -8877,6 +8893,7 @@ gui_exec:
     mov byte [gfx_used], 0
     lea rsi, [g_runbuf]
     call cmd_run
+    mov byte [want_gui], 0      ; back to the desktop anyway
     cmp byte [gfx_used], 0      ; programs that drew already waited for a key
     jne .back
     lea rsi, [s_g_return]
@@ -14943,7 +14960,7 @@ api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_load_file, api_alloc_dma, api_ui_desktop, api_ui_frame
     dd api_ui_bar, api_ui_text, api_ui_big, api_ui_flush
     dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply
-    dd api_image_handle, 0
+    dd api_image_handle, api_desktop_next, 0
 
 exc_vectors:
     dd 0, exc_stub_0
@@ -15136,6 +15153,7 @@ g_top        dd 0
 g_pcount     dd 0
 g_psel       dd 0
 g_ptop       dd 0
+want_gui     db 0               ; the program asked for the desktop next
 g_focus      db 0               ; 0 = file manager, 1 = programs
 g_view       db 0               ; 1 = viewer shown in the file manager
 g_quit       db 0
