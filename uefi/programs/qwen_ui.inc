@@ -1,7 +1,7 @@
 ; =============================================================================
 ;  qwen_ui.inc - qwen.bin's dashboard: a chat window and a panel, drawn in
-;  the desktop's look (AsmOS's own, or the Kaleidoscope scheme chosen in the
-;  Themes panel), with a status bar on top and the keys at the bottom.
+;  the desktop's look (AsmOS's own, or a Kaleidoscope scheme: Syzygy at
+;  first, /theme to change), with a status bar on top and the keys at the bottom.
 ;
 ;    top bar   CPU temperature / clock / power, memory, tokens/s, context,
 ;              the panel tabs, which side has the keyboard, what it is doing
@@ -12,8 +12,8 @@
 ;              F2 Code     the code blocks of the answers; Enter saves one
 ;                          to \code on the stick
 ;              F3 System   processors, memory, firmware, screen, the model
-;              F4 Themes   AsmOS's look or a Kaleidoscope scheme from the
-;                          stick; the choice is kept in \qwen.cfg
+;              F4 Hardware temperatures and the fans (qwen_hw.inc): a
+;                          curve, full, fixed or the firmware's own
 ;
 ;  The model can use three tools (Qwen3-Coder's function calling):
 ;  list_themes, set_theme and system_status. Their description is a system
@@ -54,11 +54,13 @@ ST_CLOSE    equ 3               ; reading tokens, then waiting
 P_HUD       equ 0
 P_CODE      equ 1
 P_SYS       equ 2
-P_THEMES    equ 3
+P_HW        equ 3
 
 ; UEFI scan codes
 SCN_UP      equ 1
 SCN_DOWN    equ 2
+SCN_RIGHT   equ 3
+SCN_LEFT    equ 4
 SCN_HOME    equ 5
 SCN_END     equ 6
 SCN_PGUP    equ 9
@@ -141,7 +143,8 @@ ui_main:
     jc .nomem
     call sensors_init
     call meminfo
-    call ui_load_cfg            ; the look chosen last time (first run: AsmOS's)
+    call ui_load_cfg            ; the look chosen last time (first run: Syzygy)
+    call fan_init               ; fan control, on laptops whose EC is known
     rdtsc
     shl rdx, 32
     or rax, rdx
@@ -169,6 +172,7 @@ ui_main:
     call ui_redraw
     jmp .loop
 .exit:
+    call fan_auto               ; the fans back to the firmware
     call ui_free
     pop r15
     pop r14
@@ -184,6 +188,11 @@ ui_main:
 ; Forget the conversation: KV cache empty, the system prompt (tools) queued
 conv_reset:
     mov dword [q_pos], 0
+    mov dword [u_sysq], 0
+    cmp byte [u_tools], 0       ; no system prompt: its cache entries get reused
+    jne .t
+    mov byte [u_sysok], 0
+.t:
     mov dword [u_npend], 0
     mov dword [u_ipend], 0
     mov dword [u_turns], 0
@@ -192,9 +201,270 @@ conv_reset:
     je .r
     lea rsi, [s_sys_tools]
     call queue_text
+    mov eax, [u_npend]          ; the system prompt ends at this position
+    mov [u_sysq], eax
+    call sys_restore            ; read before (this run, or saved on the stick)?
+    jnc .done
     mov dword [u_state], ST_CLOSE
     mov byte [u_warm], 1
 .r:
+    ret
+.done:
+    mov dword [u_npend], 0
+    mov dword [u_ipend], 0
+    mov dword [u_sysq], 0
+    mov byte [u_top_dirty], 1
+    ret
+
+; The system prompt is in the queue (u_npend tokens from position 0). Its
+; KV cache entries never change once computed, so they are reused: still in
+; memory after /reset, or loaded from \qwen.kv on the stick (written after
+; the first warm-up). -> CF=0 and q_pos past the prompt if so.
+sys_restore:
+    push rsi
+    push rdi
+    push rcx
+    mov ecx, [u_npend]
+    test ecx, ecx
+    jz .no
+    cmp byte [u_sysok], 0
+    je .file
+    cmp ecx, [u_sysn]
+    je .have
+.file:
+    mov byte [u_sysok], 0
+    call kv_load
+    jc .no
+    mov ecx, [u_npend]
+    mov [u_sysn], ecx
+    mov byte [u_sysok], 1
+.have:
+    mov rsi, [q_toks]           ; the tokens, for the repetition penalty
+    mov rdi, [g_p_hist]
+    rep movsd
+    mov eax, [u_sysn]
+    mov [q_pos], eax
+    pop rcx
+    pop rdi
+    pop rsi
+    clc
+    ret
+.no:
+    pop rcx
+    pop rdi
+    pop rsi
+    stc
+    ret
+
+; -> RAX = a key for the model: file size and shape
+kv_key:
+    mov rax, [q_total]
+    mov rdx, 0x100000001B3
+    mov ecx, [g_kvrow]
+    xor rax, rcx
+    imul rax, rdx
+    mov ecx, [g_hp + HP_NLAYER]
+    xor rax, rcx
+    imul rax, rdx
+    mov ecx, [g_nvocab]
+    xor rax, rcx
+    imul rax, rdx
+    mov ecx, [g_hp + HP_NEMBD]
+    xor rax, rcx
+    imul rax, rdx
+    ret
+
+; RBX = file, R8 = buffer, RDX = bytes: read exactly that much -> CF=1 if not
+f_read:
+    push rdx
+    mov [q_tmp2], rdx
+    mov rcx, rbx
+    lea rdx, [q_tmp2]
+    mov rax, [rcx + F_READ]
+    call efi
+    pop rdx
+    test rax, rax
+    jnz .bad
+    cmp [q_tmp2], rdx
+    jne .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; RBX = file, R8 = buffer, RDX = bytes -> CF=1 if not all written
+f_write:
+    push rdx
+    mov [q_tmp2], rdx
+    mov rcx, rbx
+    lea rdx, [q_tmp2]
+    mov rax, [rcx + F_WRITE]
+    call efi
+    pop rdx
+    test rax, rax
+    jnz .bad
+    cmp [q_tmp2], rdx
+    jne .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; \qwen.kv: 'QKV1', tokens (dd), model key (dq), the token ids, then for
+; each layer the K and V rows of those positions.
+; Load it if it matches the queued system prompt -> CF=0
+kv_load:
+    push rbx
+    push r12
+    push r13
+    lea r8, [w_kvfile]
+    mov qword [q_tmp2], 1       ; read
+    call cfg_open
+    jc .ret
+    mov rbx, [q_tmp]
+    lea r8, [u_kvhdr]
+    mov edx, 16
+    call f_read
+    jc .close
+    cmp dword [u_kvhdr], 'QKV1'
+    jne .bad
+    mov eax, [u_kvhdr + 4]
+    cmp eax, [u_npend]
+    jne .bad
+    call kv_key
+    cmp rax, [u_kvhdr + 8]
+    jne .bad
+    mov r12d, [u_npend]         ; the token ids, after the queue, compared
+    mov r8, [q_toks]
+    lea r8, [r8 + r12 * 4]
+    lea edx, [r12d * 4]
+    call f_read
+    jc .close
+    mov rsi, [q_toks]
+    lea rdi, [rsi + r12 * 4]
+    mov ecx, r12d
+    repe cmpsd
+    jne .bad
+    imul r12d, [g_kvrow]        ; R12 = bytes per layer half
+    xor r13d, r13d
+.l:
+    cmp r13d, [g_hp + HP_NLAYER]
+    jae .ok
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    mov rdx, r12
+    call f_read
+    jc .close
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    add r8, [g_kvhalf]
+    mov rdx, r12
+    call f_read
+    jc .close
+    inc r13d
+    jmp .l
+.ok:
+    mov rcx, rbx
+    mov rax, [rcx + F_CLOSE]
+    call efi
+    clc
+    jmp .ret
+.bad:
+    stc
+.close:
+    pushf
+    mov rcx, rbx
+    mov rax, [rcx + F_CLOSE]
+    call efi
+    popf
+    stc
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Write \qwen.kv for the system prompt (u_sysn positions)
+kv_save:
+    push rbx
+    push r12
+    push r13
+    lea rsi, [s_kv_saving]
+    call notify.hdr
+    call ui_redraw
+    lea r8, [w_kvfile]          ; an old one: delete it first
+    mov qword [q_tmp2], 3
+    call cfg_open
+    jc .create
+    mov rcx, [q_tmp]
+    mov rax, [rcx + 24]
+    call efi
+.create:
+    lea r8, [w_kvfile]
+    mov rax, 0x8000000000000003
+    mov [q_tmp2], rax
+    call cfg_open
+    jc .fail
+    mov rbx, [q_tmp]
+    mov dword [u_kvhdr], 'QKV1'
+    mov eax, [u_sysn]
+    mov [u_kvhdr + 4], eax
+    call kv_key
+    mov [u_kvhdr + 8], rax
+    lea r8, [u_kvhdr]
+    mov edx, 16
+    call f_write
+    jc .bad
+    mov r12d, [u_sysn]
+    mov r8, [g_p_hist]
+    lea edx, [r12d * 4]
+    call f_write
+    jc .bad
+    imul r12d, [g_kvrow]
+    xor r13d, r13d
+.l:
+    cmp r13d, [g_hp + HP_NLAYER]
+    jae .done
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    mov rdx, r12
+    call f_write
+    jc .bad
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    add r8, [g_kvhalf]
+    mov rdx, r12
+    call f_write
+    jc .bad
+    inc r13d
+    jmp .l
+.done:
+    mov rcx, rbx
+    mov rax, [rcx + F_FLUSH]
+    call efi
+    mov rcx, rbx
+    mov rax, [rcx + F_CLOSE]
+    call efi
+    lea rsi, [s_kv_saved]
+    call notify.hdr
+    jmp .ret
+.bad:                           ; half written: don't leave it
+    mov rcx, rbx
+    mov rax, [rcx + 24]
+    call efi
+.fail:
+    lea rsi, [s_kv_fail]
+    call notify.hdr
+.ret:
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; RSI = zero-terminated text: tokenize it onto the end of the queue
@@ -252,6 +522,13 @@ work_step:
     jb .feed
     cmp dword [u_state], ST_GEN
     je gen_step
+    cmp byte [u_kvsave], 0      ; the warm-up is done: keep it for next time
+    je .stall
+    cmp dword [u_state], ST_IDLE
+    jne .stall
+    mov byte [u_kvsave], 0
+    jmp kv_save
+.stall:
     mov ecx, 5000               ; nothing to do: 5 ms
     mov rax, [q_bs]
     mov rax, [rax + BS_STALL]
@@ -260,9 +537,23 @@ work_step:
 .feed:
     mov rdx, [q_toks]
     mov ecx, [rdx + rax * 4]
+    inc eax                     ; only the last queued token needs logits
+    cmp eax, [u_npend]
+    setb byte [ev_nologits]
     call eval_tok
+    mov byte [ev_nologits], 0
     jc .full
     inc dword [u_ipend]
+    mov eax, [u_sysq]           ; the end of the system prompt?
+    test eax, eax
+    jz .ns
+    cmp eax, [q_pos]
+    jne .ns
+    mov [u_sysn], eax
+    mov byte [u_sysok], 1
+    mov dword [u_sysq], 0
+    mov byte [u_kvsave], 1
+.ns:
     mov eax, [u_ipend]
     cmp eax, [u_npend]
     jb .r
@@ -569,6 +860,9 @@ command:
     lea rdi, [c_save]
     call prefix
     je .save
+    lea rdi, [c_fan]
+    call prefix
+    je .fan
     lea rdi, [c_effort]
     call prefix
     je .effort
@@ -632,9 +926,25 @@ command:
     call tr_line
     jmp .r
 .tlist:
-    mov dword [u_panel], P_THEMES
-    mov byte [u_focus], 1
-    mov byte [u_full], 1
+    call themes_text            ; -> u_toolres
+    lea rsi, [u_toolres]
+    mov ah, K_TOOL
+    call tr_line
+    jmp .r
+.fan:
+    cmp byte [rsi], ' '
+    jne .fanshow
+    inc rsi
+    call fan_command
+    jmp .fanout
+.fanshow:
+    lea rsi, [s_fan_none]
+    cmp byte [u_fan_ok], 0
+    je .fanout
+    call fan_state_text
+.fanout:
+    mov ah, K_TOOL
+    call tr_line
     jmp .r
 .save:
     call save_chat
@@ -1211,6 +1521,9 @@ ui_load_cfg:
     call get_num
     mov r8d, eax
 .find:
+    push r8
+    call cfg_fan                ; fan=curve | max | auto | NN
+    pop r8
     lea rsi, [u_cfgpath]
     lea rdi, [w_dflt]
     call str_eq
@@ -1231,13 +1544,60 @@ ui_load_cfg:
     mov ecx, r8d
     call theme_apply
     jmp .r
-.first:                         ; first run: AsmOS's own look, remembered
+.first:                         ; first run: Syzygy if it is on the stick,
+    xor ebx, ebx                ; else AsmOS's own look; remembered
+.fs:
+    cmp ebx, [u_th_n]
+    jae .fb
+    call th_name                ; -> RSI = file name
+    lea rdi, [w_syzygy]
+    call contains_ci
+    je .fa
+    inc ebx
+    jmp .fs
+.fa:
+    mov eax, ebx
+    xor ecx, ecx
+    call theme_apply
+    jnc .r
+.fb:
     mov eax, -1
     xor ecx, ecx
     call theme_apply
 .r:
     pop rbx
     ret
+
+; u_cfg holds \qwen.cfg: its fan= line -> u_fan_mode (and u_fan_fixed)
+cfg_fan:
+    lea rsi, [u_cfg]
+    lea rdi, [w_fan_eq]
+    call find_str
+    jc .r
+    movzx eax, byte [rsi]
+    sub eax, '0'
+    cmp eax, 9
+    jbe .num
+    lea rdi, [fc1]
+    call prefix
+    mov eax, FM_MAX
+    je .set
+    lea rdi, [fc3]
+    call prefix
+    mov eax, FM_FIRM
+    je .set
+    mov eax, FM_CURVE
+.set:
+    mov [u_fan_mode], eax
+    mov [u_hwsel], eax
+.r:
+    ret
+.num:
+    call get_num
+    call fan_clamp
+    mov [u_fan_fixed], eax
+    mov eax, FM_FIXED
+    jmp .set
 
 ui_save_cfg:
     push rbx
@@ -1263,6 +1623,22 @@ ui_save_cfg:
     call strcpy
     mov eax, [u_th_sub]
     call str_dec
+    mov al, 10
+    stosb
+    lea rsi, [w_fan_eq]         ; fan=curve / max / auto / the fixed %
+    call strcpy
+    mov eax, [u_fan_mode]
+    cmp eax, FM_FIXED
+    jne .fname
+    mov eax, [u_fan_fixed]
+    call str_dec
+    jmp .fnl
+.fname:
+    lea rsi, [fm_cfg_names]
+    mov eax, [rsi + rax * 4]
+    add rsi, rax
+    call strcpy
+.fnl:
     mov al, 10
     stosb
     mov rcx, rdi
@@ -1990,6 +2366,10 @@ ui_key:
     je .down
     cmp ebx, SCN_END
     je .end
+    cmp ebx, SCN_RIGHT
+    je .right
+    cmp ebx, SCN_LEFT
+    je .left
     cmp eax, 9
     je .tab
     cmp byte [u_focus], 0
@@ -2075,6 +2455,18 @@ ui_key:
     mov [u_scroll], eax
     mov byte [u_chat_dirty], 1
     jmp .r
+.right:
+    mov eax, 5
+    jmp .nudge
+.left:
+    mov eax, -5
+.nudge:
+    cmp byte [u_focus], 0
+    je .r
+    cmp dword [u_panel], P_HW
+    jne .r
+    call fan_nudge
+    jmp .r
 .lup:
     call list_ptr               ; -> RDI = selection, ECX = entries
     cmp dword [rdi], 0
@@ -2110,30 +2502,9 @@ ui_key:
     jne .r
     cmp dword [u_panel], P_CODE
     je .savecb
-    cmp dword [u_panel], P_THEMES
+    cmp dword [u_panel], P_HW
     jne .r
-    mov eax, [u_thsel]          ; entry 0 = AsmOS's look
-    dec eax
-    xor ecx, ecx
-    cmp eax, [u_th_cur]         ; the file in use: its next scheme
-    jne .ap
-    cmp eax, -1
-    je .ap
-    mov ecx, [u_th_sub]
-    inc ecx
-    push rax
-    call themes_scan
-    mov eax, [rsp]
-    call theme_apply            ; the next scheme in the file...
-    pop rax
-    jc .first
-    mov ah, K_TOOL
-    call notify
-    jmp .r
-.first:
-    xor ecx, ecx                ; ...or, past the last one, its first again
-.ap:
-    call theme_apply_quiet
+    call fan_enter
     jmp .r
 .savecb:
     mov eax, [u_cbsel]
@@ -2145,31 +2516,16 @@ ui_key:
     pop rbx
     ret
 
-; EAX = theme, ECX = scheme -> applied (message in the chat), CF=1 if not
-theme_apply_quiet:
-    push rax
-    push rcx
-    call themes_scan
-    pop rcx
-    pop rax
-    call theme_apply
-    mov ah, K_TOOL
-    jnc .ok
-    mov ah, K_ERR
-.ok:
-    pushf
-    call notify
-    popf
-    ret
-
 list_ptr:                       ; the panel's list -> RDI = selection, ECX = size
     lea rdi, [u_cbsel]
     mov ecx, [u_cbn]
-    cmp dword [u_panel], P_THEMES
+    cmp dword [u_panel], P_HW
     jne .r
-    lea rdi, [u_thsel]
-    mov ecx, [u_th_n]
-    inc ecx
+    lea rdi, [u_hwsel]
+    mov ecx, FM_N
+    cmp byte [u_fan_ok], 0
+    jne .r
+    mov ecx, 1
 .r:
     ret
 
@@ -2444,7 +2800,10 @@ ui_periodic:
     jb .nn
     mov byte [u_chat_dirty], 1
 .nn:
+    call fan_update
     cmp dword [u_panel], P_HUD
+    je .p
+    cmp dword [u_panel], P_HW
     je .p
     cmp dword [u_panel], P_SYS
     jne .r
@@ -3276,7 +3635,7 @@ draw_panel_noflush:
     je .code
     cmp eax, P_SYS
     je .sys
-    cmp eax, P_THEMES
+    cmp eax, P_HW
     je .th
     call panel_hud
     jmp .r
@@ -3287,7 +3646,7 @@ draw_panel_noflush:
     call panel_sys
     jmp .r
 .th:
-    call panel_themes
+    call panel_hw
 .r:
     pop rbx
     ret
@@ -4018,95 +4377,6 @@ panel_sys:
     pop rbx
     ret
 
-; ---- F4: themes ---------------------------------------------------------------------
-panel_themes:
-    push rbx
-    push r12
-    call sb_reset
-    SB 'Tab here, arrows, Enter applies (again:'
-    mov r8d, [u_col + 8]
-    call pline
-    call sb_reset
-    SB 'the next scheme in the same file).'
-    call pline
-    lea rdx, [s_h_themes]
-    call phead
-    mov eax, [u_thsel]          ; a window of entries around the selection
-    mov ecx, [u_pbot]
-    sub ecx, [u_py]
-    shr ecx, 4
-    mov r12d, ecx               ; rows that fit
-    shr ecx, 1
-    sub eax, ecx
-    jns .f
-    xor eax, eax
-.f:
-    mov ebx, eax
-    add r12d, ebx
-.e:
-    cmp ebx, r12d
-    jae .r
-    mov eax, [u_th_n]
-    cmp ebx, eax
-    ja .r
-    call sb_reset
-    mov eax, ebx                ; the one in use is marked
-    dec eax
-    cmp eax, [u_th_cur]
-    jne .nm
-    SB '> '
-    jmp .nmd
-.nm:
-    SB '  '
-.nmd:
-    test ebx, ebx
-    jnz .file
-    SB "AsmOS's own look (default)"
-    jmp .ln
-.file:
-    push rbx
-    dec ebx
-    call th_name
-    pop rbx
-    call sb_s
-    lea eax, [ebx - 1]
-    cmp eax, [u_th_cur]
-    jne .ln
-    cmp ebx, 0
-    je .ln
-    SB '  (scheme '
-    mov eax, [u_th_sub]
-    inc eax
-    call sb_dec
-    SB ')'
-.ln:
-    mov r8d, [u_col]
-    cmp ebx, [u_thsel]
-    jne .ns
-    mov ecx, 16
-    call room
-    jc .r
-    push r8
-    mov edi, [u_px]
-    mov esi, [u_py]
-    mov edx, [u_pw]
-    mov r8d, [u_col + 24]
-    cmp byte [u_focus], 0
-    jne .sel
-    mov r8d, [u_col + 28]
-.sel:
-    call rect
-    pop r8
-    mov r8d, [u_col + 32]
-.ns:
-    call pline
-    inc ebx
-    jmp .e
-.r:
-    pop r12
-    pop rbx
-    ret
-
 ; =============================================================================
 ;  Text building
 ; =============================================================================
@@ -4413,7 +4683,6 @@ u_focus     dd 0
 u_th_n      dd 0
 u_th_cur    dd -1
 u_th_sub    dd 0
-u_thsel     dd 0
 u_cbn       dd 0
 u_cbsel     dd 0
 u_caplen    dd 0
@@ -4458,6 +4727,12 @@ u_th dd 0
 u_panel_dirty db 0
 u_tools     db 1
 u_warm      db 0
+u_sysok     db 0
+u_kvsave    db 0
+align 4
+u_sysq      dd 0
+u_sysn      dd 0
+u_kvhdr     times 16 db 0
 u_stop      db 0
 u_stopped   db 0
 u_cap       db 0
@@ -4504,7 +4779,7 @@ tab_names:
 t_hud       db 'F1:HUD', 0
 t_code      db 'F2:CODE', 0
 t_sys       db 'F3:SYSMON', 0
-t_th        db 'F4:THEMES', 0
+t_th        db 'F4:HARDWARE', 0
 
 panel_titles:
     dd pt_hud - panel_titles, pt_code - panel_titles
@@ -4512,13 +4787,13 @@ panel_titles:
 pt_hud      db 'HUD :: CPU, memory, speed', 0
 pt_code     db 'Code blocks', 0
 pt_sys      db 'System monitor', 0
-pt_th       db 'Themes (Kaleidoscope)', 0
+pt_th       db 'Hardware :: temperatures and fans', 0
 
 s_chat_title db 'Chat :: Qwen3-Coder-30B-A3B', 0
 s_focus_chat db 'FOCUS:CHAT', 0
 s_focus_panel db 'FOCUS:PANEL', 0
 s_keys      db 'Tab focus  F1-F4 panels  PgUp/PgDn scroll  Esc stop', 0
-s_cmds      db '/reset /clear /tools /theme /save /help /exit'
+s_cmds      db '/reset /clear /tools /theme /fan /save /help /exit'
 s_cmds_len  equ $ - s_cmds
             db 0
 s_toks      db 'tok/s', 0
@@ -4533,7 +4808,6 @@ s_h_procs   db 'PROCESSORS', 0
 s_h_memory  db 'MEMORY', 0
 s_h_fw      db 'FIRMWARE AND DEVICES', 0
 s_h_sens    db 'SENSORS', 0
-s_h_themes  db 'LOOKS', 0
 s_you       db 'You> ', 0
 s_qwen      db 'Qwen> ', 0
 s_stopped   db '(stopped) ', 0
@@ -4546,9 +4820,9 @@ s_tools_off db 'Tools are off.', 0
 s_effort    db 'Qwen3-Coder has no reasoning mode: it always answers directly.', 0
 s_saved_chat db 'Conversation saved to \chat.txt', 0
 s_save_fail db 'Could not write to the stick.', 0
-s_help      db '/reset forget all  /clear clear the screen  /tools on|off  /theme NAME  /save  /exit.  F1-F4 panels, Tab moves the keys to the panel (arrows, Enter), PgUp/PgDn scroll, Esc stops an answer.', 0
+s_help      db '/reset forget all  /clear clear the screen  /tools on|off  /theme [NAME]  /fan curve|max|auto|20-100  /save  /exit.  F1-F4 panels (F4: fans), Tab moves the keys to the panel (arrows, Enter, Left/Right), PgUp/PgDn scroll, Esc stops an answer.', 0
 s_welcome1  db 'AsmOS + Qwen3-Coder-30B-A3B, running on the CPU in ring 0.', 0
-s_welcome2  db 'Type a message and press Enter. Code blocks collect in F2, themes are in F4.', 0
+s_welcome2  db 'Type a message and press Enter. Code blocks collect in F2, fans are in F4, /theme lists the looks.', 0
 s_welcome3  db 'Tools are on: try "list the themes" or "switch to a dark theme". (/tools off to skip them.)', 0
 s_tool_unknown db 'Error: unknown function', 0
 s_th_list   db 'Themes: default (AsmOS)', 0
@@ -4566,6 +4840,7 @@ c_clear     db '/clear', 0
 c_tools     db '/tools', 0
 c_theme     db '/theme', 0
 c_save      db '/save', 0
+c_fan       db '/fan', 0
 c_effort    db '/effort', 0
 w_on        db 'on', 0
 w_off       db 'off', 0
@@ -4574,6 +4849,7 @@ w_off_u     db 'OFF', 0
 w_greedy_u  db 'GREEDY', 0
 w_sample_u  db 'T0.7', 0
 w_dflt   db 'default', 0
+w_syzygy db 'syzygy', 0
 w_asmos     db 'asmos', 0
 w_theme_eq  db 'theme=', 0
 w_scheme_eq db 'scheme=', 0
@@ -4585,6 +4861,10 @@ w_yes       db 'yes', 0
 w_no        db 'no', 0
 w_txt       db 'txt', 0
 w_cfg       dw __utf16__('\qwen.cfg'), 0
+w_kvfile    dw __utf16__('\qwen.kv'), 0
+s_kv_saving db 'Saving the warm-up to \qwen.kv, so the next start is quick...', 0
+s_kv_saved  db 'Warm-up saved to \qwen.kv: next time it loads in a moment.', 0
+s_kv_fail   db 'Could not save \qwen.kv (stick full or read-only?).', 0
 w_chatfile  dw __utf16__('\chat.txt'), 0
 w_codedir   dw __utf16__('\code'), 0
 w_codeblk   dw __utf16__('\code\block'), 0

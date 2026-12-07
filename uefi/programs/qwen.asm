@@ -826,7 +826,13 @@ read_model:
     push r12
     push r13
     push r14
-    PR 'Loading ['
+    PR 'Loading ['              ; the empty bar with its end, then back over it
+    mov ecx, 40
+.sp:
+    mov al, ' '
+    call out_c
+    loop .sp
+    PR {']', 13, 'Loading ['}
     rdtsc
     shl rdx, 32
     or rax, rdx
@@ -1098,7 +1104,11 @@ chat:
     mov rax, [q_toks]
     mov ecx, [rax + rbx * 4]
     mov edx, [q_pos]
+    lea eax, [ebx + 1]          ; only the last prompt token needs logits
+    cmp eax, r13d
+    setb byte [ev_nologits]
     LLM llm_eval
+    mov byte [ev_nologits], 0
     test rax, rax
     jz .full
     mov [q_logits], rax
@@ -1436,6 +1446,8 @@ out_c:                          ; AL
     api PUTC
     cmp al, 10
     je .nl
+    cmp al, 13
+    je .nl
     inc dword [q_col]
     mov eax, [q_col]
     cmp eax, [q_cols]
@@ -1685,5 +1697,6 @@ guid_sfs:   GUID 0x964e5b22, 0x6459, 0x11d2, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69,
 guid_mp:    GUID 0x3fdda605, 0xa76e, 0x4f46, 0xad, 0x29, 0x12, 0xf4, 0x53, 0x1b, 0x3d, 0x08
 
 %include "qwen_ui.inc"
+%include "qwen_hw.inc"
             align 64
 %include "llm.inc"

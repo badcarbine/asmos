@@ -316,8 +316,17 @@ The stick needs about 20 GB free, and `programs/qwen.bin` on it too.
 The chat opens in a dashboard modelled on the one of
 [llm.asm](https://github.com/alesha-pro/llm.asm), drawn with the
 Kaleidoscope schemes: windows, bars and colours come from whichever scheme is
-in use. On the first run it picks AsmOS's own look (the default) and remembers
-it; a scheme chosen later is restored on the next run (`\qwen.cfg`).
+in use. On the first run it picks **Syzygy** (`uefi/programs/schemes/syzygy.sit`,
+copy it to `\programs\schemes` on the stick; without it, AsmOS's own look)
+and remembers it; a scheme chosen later is restored on the next run
+(`\qwen.cfg`).
+
+**Starting by itself:** at boot AsmOS runs `/programs/qwen.bin` if it is on
+the stick, after a 3-second pause in which any key keeps you in the terminal.
+A file `\autorun.txt` replaces that command with its first line (for example
+`run /programs/qwen.bin classic`); an empty `\autorun.txt` turns autorun
+off. While the model loads, the bar shows its closing `]` from the start, so
+you can see how much is left.
 
 - **Top bar:** cores, RAM in use, speed, context used, clock; tabs for the
   four panels, which side has the focus, and the engine's state (warming
@@ -332,18 +341,33 @@ it; a scheme chosen later is restored on the next run (`\qwen.cfg`).
 - **F2 CODE:** every code block from the answers. Enter saves the selected one
   to `\code\blockNN.c` (the extension follows the block's language).
 - **F3 SYSMON:** processors (from MP Services), memory, firmware, sensors.
-- **F4 THEMES:** the schemes in `\programs\schemes`; Enter applies one.
+- **F4 HARDWARE:** the computer's name (SMBIOS), temperatures and **fan
+  control**. Modes: *temperature curve* (the default: 25 % at 45 C rising to
+  100 % at 84 C, faster at once, slower by 3 % a second), *full speed*,
+  *fixed speed* (Left/Right in 5 % steps, 20-100 %; it gives way to 100 % at
+  90 C) and *firmware* (the laptop decides, as before). Tab to the panel,
+  Up/Down and Enter pick a mode; it is kept in `\qwen.cfg` and the fans go
+  back to the firmware when qwen exits. This drives the embedded controller
+  of the Acer Nitro AN515-46/-54/-56/-57/-58 and AN517-55 (register map from
+  [Acer-Nitro-Perfect-Fan](https://github.com/Kaspral1/Acer-Nitro-Perfect-Fan),
+  tested there on the AN515-54); on any other computer it only shows the
+  temperatures and writes nothing.
 - **Tool calls:** the model can call `list_themes`, `set_theme` and
   `system_status` itself (Qwen3-Coder's own tool-call format), so "switch to a
   dark theme" works. `/tools off` turns them off.
 
 Keys: type and press Enter to send; Esc stops an answer; Tab moves the focus between the chat and the
 panel; F1-F4 pick the panel; PgUp/PgDn and the arrows scroll the side that has
-the focus. The system prompt is processed in the background while the
-dashboard is already up, so the first answer starts sooner.
+the focus. The system prompt (it describes the tools, about 450 tokens) is
+processed in the background while the dashboard is already up; once done,
+its KV cache is saved to `\qwen.kv` (about 45 MB) and loaded in a moment on
+later runs and after `/reset`, so only the first run waits for it. Delete the
+file to make it start over. Prompt tokens skip the output layer, except the
+last one.
 
 Commands: `/reset` forgets the conversation, `/clear` clears the screen,
-`/tools on|off`, `/theme NAME` (or `default`), `/save` writes the transcript to
+`/tools on|off`, `/theme` lists the looks and `/theme NAME` (or `default`)
+applies one, `/fan curve|max|auto|20-100` sets the fans, `/save` writes the transcript to
 `\chat.txt`, `/help`, `/exit`.
 
 Not carried over from llm.asm: the GPU figures (there is no NVIDIA driver),
