@@ -323,8 +323,9 @@ and remembers it; a scheme chosen later is restored on the next run
 
 **Starting by itself:** at boot AsmOS mounts the drive it was started from
 (not the first FAT32 drive it finds, which on a laptop is often the internal
-disk's EFI partition) and runs `/programs/qwen.bin` if it is there, or on
-any other FAT32 drive, after a 3-second pause in which any key keeps you in the terminal.
+disk's EFI partition) and runs `qwen.bin` from the first of `/programs`, `/EFI/BOOT/programs`,
+`/EFI/BOOT` and `/` that has it, on that drive or any other FAT32 drive (if
+there is none, a line says so), after a 3-second pause in which any key keeps you in the terminal.
 A file `\autorun.txt` replaces that command with its first line (for example
 `run /programs/qwen.bin classic`); an empty `\autorun.txt` turns autorun
 off. While the model loads, the bar shows its closing `]` from the start, so

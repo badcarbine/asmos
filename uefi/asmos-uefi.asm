@@ -1098,9 +1098,14 @@ autorun:
     jmp .ask
 .default:
     call ar_find                ; on this drive, or another one
-    jc .ret
-    lea rsi, [s_ar_cmd]
-    lea rdi, [line_buf]
+    jnc .found
+    lea rsi, [s_ar_none]        ; say so, so it is clear why
+    call con_puts
+    jmp .ret
+.found:
+    lea rdi, [line_buf]         ; "run " + where it was found
+    mov dword [rdi], 'run '
+    add rdi, 4
 .dc:
     lodsb
     stosb
@@ -1168,17 +1173,35 @@ ar_find:
     stc
     ret
 .ok:
+    mov [ar_path], rsi
     RESTORE
+    mov rsi, [ar_path]
     clc
     ret
 
-ar_have:                        ; -> CF=0 if /programs/qwen.bin is there
+; -> CF=0 and RSI = path if qwen.bin is in one of the program folders
+ar_have:
     cmp byte [mounted], 0
     je .no
-    lea rsi, [s_ar_qwen]
+    lea rsi, [s_ar_paths]
+.l:
+    cmp byte [rsi], 0
+    je .no
+    push rsi
     call make_path
     lea rsi, [path_buf]
     call resolve_path
+    pop rsi
+    jc .next
+    test dword [res_attr], 0x10 ; (not a folder of that name)
+    jz .yes
+.next:
+    lodsb                       ; the next path
+    test al, al
+    jnz .next
+    jmp .l
+.yes:
+    clc
     ret
 .no:
     stc
@@ -14750,12 +14773,15 @@ s_prompt   db 'asmos', 0
 s_prompt_end db '> ', 0
 s_unknown  db 'Unknown command: ', 0
 s_ar_file   db '/autorun.txt', 0
-s_ar_qwen   db '/programs/qwen.bin', 0
-s_ar_cmd    db 'run /programs/qwen.bin', 0
+s_ar_paths  db '/programs/qwen.bin', 0, '/EFI/BOOT/programs/qwen.bin', 0
+            db '/EFI/BOOT/qwen.bin', 0, '/qwen.bin', 0, 0
+s_ar_none   db 'Autorun: no qwen.bin in /programs, /EFI/BOOT/programs, /EFI/BOOT or / on any FAT32 drive.', 10, 10, 0
+align 8
+ar_path     dq 0
 s_ar_start  db 'Starting: ', 0
 s_ar_hint   db '   (press a key within 3 s to stay in the terminal)', 0
 s_ar_cancel db 10, 'Autorun skipped.', 10, 0
-s_banner1  db 'AsmOS 1.0 for UEFI - 64-bit long mode, 100% x86 assembly', 10, 0
+s_banner1  db 'AsmOS 1.0 for UEFI - 64-bit long mode, 100% x86 assembly (built ', __DATE__, ' ', __TIME__, ')', 10, 0
 s_banner2  db 'Type "help" for a list of commands, "gui" for the desktop.', 10, 10, 0
 s_help     db 'Commands:', 10
            db '  help      this list', 10
