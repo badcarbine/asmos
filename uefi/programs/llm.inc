@@ -3,8 +3,8 @@
 ;
 ;  Runs Qwen-family models stored as GGUF files (llama.cpp's format):
 ;  qwen3moe (Qwen3-Coder-30B-A3B, Qwen3-30B-A3B), and the dense qwen3 and
-;  qwen2 (Qwen2.5-Coder) architectures. Weights may be Q4_K, Q6_K or F32
-;  (norms and the expert router); the token embedding may also be F16.
+;  qwen2 (Qwen2.5-Coder) architectures. Weights may be Q3_K, Q4_K, Q6_K or
+;  F32 (norms and the expert router); the token embedding may also be F16.
 ;  Needs AVX2, FMA and F16C.
 ;
 ;  It is shared by the AsmOS program qwen.asm and by the Linux test harness
@@ -83,6 +83,7 @@ LG_HEADS    equ 8
 LG_KVHEADS  equ 9
 LG_CTXTRAIN equ 10
 LG_WORKERS  equ 11
+LG_WTYPE    equ 12          ; the token embedding's GGUF type (11 Q3_K, 12 Q4_K, ...)
 
 ; ---- sampling parameters (llm_sample's third argument) ----------------------------
 SP_TEMP     equ 0           ; float, 0 = always the most likely token
@@ -139,6 +140,7 @@ TASK        equ 64
 
 GT_F32      equ 0
 GT_F16      equ 1
+GT_Q3_K     equ 11
 GT_Q4_K     equ 12
 GT_Q6_K     equ 14
 
@@ -737,7 +739,14 @@ row_bytes:
     je .q4k
     cmp eax, GT_Q6_K
     je .q6k
+    cmp eax, GT_Q3_K
+    je .q3k
     xor eax, eax
+    ret
+.q3k:
+    mov eax, ecx
+    shr eax, 8
+    imul eax, eax, 110
     ret
 .f32:
     lea rax, [rcx * 4]
@@ -909,11 +918,13 @@ check_model:
 .out:
     mov eax, [g_gslots + 20]    ; vocabulary = embedding rows
     mov [g_nvocab], eax
-    mov rax, E_TYPE             ; embedding: Q4_K, Q6_K, F32 or F16
+    mov rax, E_TYPE             ; embedding: Q3_K, Q4_K, Q6_K, F32 or F16
     mov ecx, [g_gslots + 24]
     cmp ecx, GT_F32
     je .et
     cmp ecx, GT_F16
+    je .et
+    cmp ecx, GT_Q3_K
     je .et
     cmp ecx, GT_Q4_K
     je .et
@@ -1040,6 +1051,8 @@ check_matrix:                   ; RBX = slot
     mov ecx, [rbx + 24]
     cmp ecx, GT_F32
     je .f32
+    cmp ecx, GT_Q3_K
+    je .k
     cmp ecx, GT_Q4_K
     je .k
     cmp ecx, GT_Q6_K
@@ -2169,7 +2182,7 @@ llm_is_eog:                     ; ECX id -> RAX 1 / 0
 EXPORT llm_get
 llm_get:                        ; ECX = LG_* -> RAX
     xor eax, eax
-    cmp ecx, LG_WORKERS
+    cmp ecx, LG_WTYPE
     ja .r
     lea rax, [lg_table]
     movzx ecx, word [rax + rcx * 2]
@@ -2385,7 +2398,12 @@ mv_add:
     mov [rdi + T_ACT], r8
     cmp eax, GT_Q6_K
     je .q6
+    cmp eax, GT_Q3_K
+    je .q3
     lea rax, [k_q4k]
+    jmp .k
+.q3:
+    lea rax, [k_q3k]
     jmp .k
 .q6:
     lea rax, [k_q6k]
@@ -2625,6 +2643,117 @@ k_q6k:
     HSUM 7
     ret
 
+; Q3_K: blocks of 256 = 32 bytes of high bits (hmask), 64 bytes of low
+; 2 bits, 12 bytes of 16 packed 6-bit scales (minus 32), one half-float
+; scale. A value is its 2 low bits, minus 4 when its high bit is clear:
+; computed as (low | high << 2) - 4. The scales are laid out as Q6_K's (two
+; per 32 values), so c_shuf6 spreads them the same way.
+k_q3k:
+    mov r8d, ecx
+    shr r8d, 8                  ; blocks
+    lea r9, [rdi + rcx]         ; activation scales
+    lea r10, [r9 + r8 * 4]      ; activation sums of 16
+    vmovdqu ymm15, [c_03]
+    vmovdqu ymm14, [c_04]
+    vxorps ymm7, ymm7, ymm7
+.b:
+    movzx eax, word [rsi + 108]
+    vmovd xmm0, eax
+    vcvtph2ps xmm0, xmm0
+    vmulss xmm0, xmm0, [r9]
+    vbroadcastss ymm9, xmm0
+    call q3k_sc                 ; XMM8 = the 16 scales (signed bytes)
+    vpmovsxbw ymm8, xmm8
+    vpmaddwd ymm6, ymm8, [r10]  ; minus 4 x sum of each 16, scaled
+    vpslld ymm6, ymm6, 2
+    vpxor xmm11, xmm11, xmm11
+    vmovdqu ymm5, [rsi]         ; high bits
+%assign n 0
+%rep 2
+%if n = 0
+    vpermq ymm10, ymm8, 0x44
+%else
+    vpermq ymm10, ymm8, 0xEE
+%endif
+    vmovdqu ymm12, [rsi + 32 + 32 * n]
+%assign j 0
+%rep 4
+%if j = 0
+    vpand ymm0, ymm12, ymm15
+%else
+    vpsrlw ymm0, ymm12, 2 * j
+    vpand ymm0, ymm0, ymm15
+%endif
+%assign sh 4 * n + j            ; this group's high bit, moved to bit 2
+%if sh < 2
+    vpsllw ymm1, ymm5, 2 - sh
+    vpand ymm1, ymm1, ymm14
+%elif sh = 2
+    vpand ymm1, ymm5, ymm14
+%else
+    vpsrlw ymm1, ymm5, sh - 2
+    vpand ymm1, ymm1, ymm14
+%endif
+    vpor ymm0, ymm0, ymm1
+    vpmaddubsw ymm0, ymm0, [rdi + 128 * n + 32 * j]
+    vpshufb ymm1, ymm10, [c_shuf6 + 32 * j]
+    vpmaddwd ymm0, ymm0, ymm1
+    vpaddd ymm11, ymm11, ymm0
+%assign j j + 1
+%endrep
+%assign n n + 1
+%endrep
+    vpsubd ymm11, ymm11, ymm6
+    vcvtdq2ps ymm11, ymm11
+    vfmadd231ps ymm7, ymm11, ymm9
+    add rsi, 110
+    add rdi, 256
+    add r9, 4
+    add r10, 32
+    dec r8d
+    jnz .b
+    HSUM 7
+    ret
+
+; RSI = Q3_K block -> XMM8 = its 16 scales as signed bytes (6-bit, minus 32),
+; unpacked as llama.cpp does. Changes RAX, RBX, RCX, RDX, R11.
+q3k_sc:
+    mov eax, [rsi + 96]
+    mov edx, [rsi + 100]
+    mov r11d, [rsi + 104]
+    mov ebx, eax                ; scales 0-3
+    and ebx, 0x0F0F0F0F
+    mov ecx, r11d
+    and ecx, 0x03030303
+    shl ecx, 4
+    or ebx, ecx
+    vmovd xmm8, ebx
+    mov ebx, edx                ; 4-7
+    and ebx, 0x0F0F0F0F
+    mov ecx, r11d
+    shr ecx, 2
+    and ecx, 0x03030303
+    shl ecx, 4
+    or ebx, ecx
+    vpinsrd xmm8, xmm8, ebx, 1
+    shr eax, 4                  ; 8-11
+    and eax, 0x0F0F0F0F
+    mov ecx, r11d
+    shr ecx, 4
+    and ecx, 0x03030303
+    shl ecx, 4
+    or eax, ecx
+    vpinsrd xmm8, xmm8, eax, 2
+    shr edx, 4                  ; 12-15
+    and edx, 0x0F0F0F0F
+    shr r11d, 6
+    and r11d, 0x03030303
+    shl r11d, 4
+    or edx, r11d
+    vpinsrd xmm8, xmm8, edx, 3
+    vpsubb xmm8, xmm8, [c_04 + 32]      ; minus 32
+    ret
+
 ; F32 rows (the expert router): RDI = float activations
 k_f32:
     vxorps ymm2, ymm2, ymm2
@@ -2830,6 +2959,8 @@ dequant_row:
     je .f16
     cmp r8d, GT_Q6_K
     je .q6
+    cmp r8d, GT_Q3_K
+    je .q3
     ; Q4_K
     mov r12d, r9d
     shr r12d, 8
@@ -2969,6 +3100,61 @@ dequant_row:
     add rsi, 210
     dec r12d
     jnz .q6b
+    jmp .r
+.q3:
+    mov r12d, r9d
+    shr r12d, 8
+    sub rsp, 16
+.q3b:
+    movzx eax, word [rsi + 108]
+    vmovd xmm0, eax
+    vcvtph2ps xmm4, xmm0        ; d
+    call q3k_sc
+    vmovdqu [rsp], xmm8
+    xor r13d, r13d              ; group 0-7: n = r13 / 4, j = r13 % 4
+.q3g:
+    mov ecx, r13d
+    and ecx, 3
+    add ecx, ecx                ; shift of the low bits: 2j
+    mov r10d, r13d
+    shr r10d, 2
+    shl r10d, 5
+    lea r8, [rsi + 32 + r10]    ; low bits of this half
+    xor r9d, r9d                ; l
+.q3l:
+    movzx eax, byte [r8 + r9]
+    shr eax, cl
+    and eax, 3
+    movzx edx, byte [rsi + r9]  ; high bit r13 of hmask[l]
+    push rcx
+    mov ecx, r13d
+    shr edx, cl
+    pop rcx
+    test edx, 1
+    jnz .q3h
+    sub eax, 4
+.q3h:
+    mov edx, r13d               ; scale: 2 x group + l / 16
+    add edx, edx
+    mov r10d, r9d
+    shr r10d, 4
+    add edx, r10d
+    movsx edx, byte [rsp + rdx]
+    imul eax, edx
+    vcvtsi2ss xmm0, xmm0, eax
+    vmulss xmm0, xmm0, xmm4
+    vmovss [rdi + r9 * 4], xmm0
+    inc r9d
+    cmp r9d, 32
+    jb .q3l
+    add rdi, 128
+    inc r13d
+    cmp r13d, 8
+    jb .q3g
+    add rsi, 110
+    dec r12d
+    jnz .q3b
+    add rsp, 16
     jmp .r
 .f16:
     xor eax, eax
@@ -3859,6 +4045,9 @@ DATA
 align 64
 c_0f        times 32 db 0x0F
 c_30        times 32 db 0x30
+c_03        times 32 db 0x03
+c_04        times 32 db 0x04
+            times 16 db 32      ; (c_04 + 32: Q3_K's scale offset)
 c_shuf4:                        ; broadcast 16-bit lane k
 %assign k 0
 %rep 8
@@ -3993,7 +4182,7 @@ slot_names:
 lg_table:
     dw g_nvocab - g_hp, HP_NLAYER, g_nctx - g_hp, HP_NEMBD, g_eos - g_hp
     dw g_arch - g_hp, HP_NEXP, HP_NEXPUSED, HP_NHEAD, HP_NHEADKV
-    dw HP_CTXTRAIN, g_nworkers - g_hp
+    dw HP_CTXTRAIN, g_nworkers - g_hp, g_gslots + 24 - g_hp
 
 err_msgs:
     db 'unknown error', 0
@@ -4001,7 +4190,7 @@ err_msgs:
     db 'unsupported GGUF version', 0
     db 'unsupported model architecture (qwen3moe, qwen3 and qwen2 work)', 0
     db 'a tensor or value the model needs is missing', 0
-    db 'unsupported tensor type (Q4_K, Q6_K and F32 work: use a Q4_K_M file)', 0
+    db 'unsupported tensor type (Q3_K, Q4_K, Q6_K and F32 work: use a Q4_K_M or Q3_K_S file)', 0
     db 'the file is damaged or incomplete', 0
     db 'unsupported attention head size (128 works)', 0
     db 'too many layers', 0

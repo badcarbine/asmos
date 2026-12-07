@@ -10,6 +10,14 @@
 ;  (tools/split-model.sh makes them). A model small enough for one file can
 ;  be used as it is: run qwen.bin \models\small.gguf
 ;
+;  With no model named, qwen picks by memory: of these, the first that is on
+;  the stick and fits (the file plus room for an 8K context):
+;      \models\qwen3coder-q6k.gguf   Q6_K    (24.5 GB: for 32 GB machines)
+;      \models\qwen3coder-q4k.gguf   Q4_K_M  (18.6 GB)
+;      \models\qwen3coder-q3k.gguf   Q3_K_S  (13.3 GB: for 16 GB machines)
+;      \models\qwen3coder.gguf       any
+;  If none fits, the smallest found is tried (and the error says why).
+;
 ;  The whole file is read into memory once, then every processor core runs
 ;  the engine in llm.inc (AVX2): the boot processor here, the others started
 ;  through the firmware's MP Services protocol. The GTX 1050 can't help:
@@ -138,6 +146,17 @@ start:
     jc .fail
 
     ; ---- find and measure the model file(s) ----
+    cmp byte [q_auto], 0
+    je .named
+    call pick_model
+    jnc .found
+    COLOR C_ERR
+    PR {'No model found on the USB stick. Put one in \models as', 10}
+    PR {'  qwen3coder-q6k.gguf (32 GB of memory), qwen3coder-q4k.gguf,', 10}
+    PR {'  qwen3coder-q3k.gguf (16 GB) or qwen3coder.gguf, whole or in parts', 10}
+    PR {'  (.000, .001, ...): see tools/split-model.sh in the AsmOS repository.', 10}
+    jmp .fail
+.named:
     call find_model
     jnc .found
     COLOR C_ERR
@@ -168,6 +187,13 @@ start:
     PR ', '
     mov rax, [q_total]
     call out_size
+    cmp byte [q_auto], 0
+    je .pnl
+    PR ' (picked for '
+    mov rax, [q_free]
+    call out_size
+    PR ' of free memory)'
+.pnl:
     call nl
 
     ; ---- memory for the whole file, then read it ----
@@ -422,6 +448,7 @@ avx_on:
 
 ; ---- arguments: [model path] [ctx=N] [threads=N] [greedy] -------------------------------
 parse_args:
+    mov byte [q_auto], 1        ; no model named: chosen by memory
     lea rsi, [w_default]        ; default name
     lea rdi, [q_name]
 .cp:
@@ -470,6 +497,7 @@ parse_args:
 .w5:
     cmp byte [rsi], '-'
     je .bad
+    mov byte [q_auto], 0
     lea rdi, [q_name]           ; the model's path, '/' or '\'
     xor ecx, ecx
     mov al, [rsi]
@@ -681,6 +709,129 @@ free_hbuf:
     mov rax, [q_bs]
     mov rax, [rax + BS_FREE_POOL]
     jmp efi
+
+; ---- no model named: the best one on the stick that fits in memory ---------------
+; Tries q_models in order (largest first) and keeps the first whose file
+; plus FIT_RESERVE fits in the free memory; if none fits, the smallest one
+; found. -> CF=0 with the model's parts open (as find_model), CF=1 if none.
+FIT_RESERVE equ 1536 * 1024 * 1024  ; KV cache for 8K tokens and work memory
+pick_model:
+    push rbx
+    push r12
+    call mem_free
+    mov [q_free], rax
+    xor ebx, ebx                ; candidate
+.l:
+    cmp ebx, N_MODELS
+    jae .none
+    call model_name
+    call find_model
+    jc .n
+    mov rax, [q_total]
+    add rax, FIT_RESERVE
+    cmp rax, [q_free]
+    jbe .ok
+    call close_parts            ; too big for this machine
+    call close_root
+.n:
+    inc ebx
+    jmp .l
+.none:                          ; none fits: the smallest one found
+    mov ebx, N_MODELS
+.s:
+    test ebx, ebx
+    jz .no
+    dec ebx
+    call model_name
+    call find_model
+    jnc .ok
+    jmp .s
+.no:
+    stc
+    jmp .r
+.ok:
+    clc
+.r:
+    pop r12
+    pop rbx
+    ret
+
+; EBX = candidate -> q_name = its path
+model_name:
+    push rsi
+    push rdi
+    lea rsi, [q_models]
+    mov eax, ebx
+    imul eax, eax, M_NAME
+    add rsi, rax
+    lea rdi, [q_name]
+.c:
+    lodsw
+    stosw
+    test ax, ax
+    jnz .c
+    pop rdi
+    pop rsi
+    ret
+
+; -> RAX = free memory in bytes (conventional memory in the UEFI map)
+mem_free:
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    mov rcx, 65536
+    call alloc_pages
+    mov r12, rax
+    xor ebx, ebx
+    test rax, rax
+    jz .r
+    mov qword [q_tmp], 65536
+    lea rcx, [q_tmp]
+    mov rdx, r12
+    lea r8, [q_tmp2]
+    lea r9, [q_dsize]
+    lea r10, [q_dver]
+    mov rax, [q_bs]
+    mov rax, [rax + 56]         ; GetMemoryMap
+    call efi
+    test rax, rax
+    jnz .f
+    mov rsi, r12
+    mov rcx, [q_tmp]
+    add rcx, rsi
+.l:
+    cmp rsi, rcx
+    jae .f
+    cmp dword [rsi], 7          ; conventional
+    jne .n
+    mov rax, [rsi + 24]
+    shl rax, 12
+    add rbx, rax
+.n:
+    add rsi, [q_dsize]
+    jmp .l
+.f:
+    mov rax, r12
+    mov rcx, 65536
+    call free_pages
+.r:
+    mov rax, rbx
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
 
 ; on q_root: the file itself, or its numbered parts -> CF=0 if found
 open_parts:
@@ -1667,6 +1818,22 @@ q_name      times 260 dw 0
 q_part      times 270 dw 0
 
 w_default   dw __utf16__('\models\qwen3coder.gguf'), 0
+M_NAME      equ 64              ; bytes per name below
+N_MODELS    equ 4
+q_models:                       ; best first (see pick_model)
+%macro MNAME 1
+%%s: dw __utf16__(%1), 0
+    times M_NAME - ($ - %%s) db 0
+%endmacro
+    MNAME '\models\qwen3coder-q6k.gguf'
+    MNAME '\models\qwen3coder-q4k.gguf'
+    MNAME '\models\qwen3coder-q3k.gguf'
+    MNAME '\models\qwen3coder.gguf'
+q_auto      db 0
+align 8
+q_free      dq 0
+q_dsize     dq 0
+q_dver      dq 0
 s_imend     db '<|im_end|>', 0
 s_nl        db 10, 0
 s_user      db '<|im_start|>user', 10, 0

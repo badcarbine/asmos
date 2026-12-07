@@ -283,7 +283,7 @@ switched off, and skips that if the GPU drives the firmware's screen.
 ### A local coding assistant: Qwen3-Coder on the CPU (`qwen`)
 
 `run /programs/qwen.bin` chats with **Qwen3-Coder-30B-A3B-Instruct**
-(Q4_K_M, an 18.6 GB GGUF file) with no operating system underneath: the
+(a GGUF file: Q6_K, Q4_K_M or Q3_K_S, 25 / 18.6 / 13.3 GB) with no operating system underneath: the
 inference engine, `uefi/programs/llm.inc`, is about 4000 lines of x86-64
 assembly using AVX2, FMA and F16C. It is a mixture-of-experts model: each
 token uses 8 of 128 experts per layer, about 3.3 billion of its 30.5 billion
@@ -300,25 +300,48 @@ How it works:
   started with the firmware's MP Services protocol; idle cores wait with
   MONITOR/MWAIT;
 - matrix rows are dotted with the activations quantised to 8 bits (llama.cpp's
-  Q4_K / Q6_K / Q8_K layouts, VPMADDUBSW); the KV cache is fp16;
+  Q3_K / Q4_K / Q6_K / Q8_K layouts, VPMADDUBSW); the KV cache is fp16;
 - the tokenizer (byte-level BPE with Qwen2's pre-tokenizer, 151,936 tokens)
   is built from the GGUF file itself;
 - sampling uses Qwen's recommended settings: temperature 0.7, top-p 0.8,
   top-k 20, repetition penalty 1.05.
 
-Getting the model onto the stick: FAT32 can't store a file of 4 GB or more,
+**Which model:** with no model named, qwen picks by the machine's free
+memory: the first of these on the stick whose file, plus room for an 8K
+context, fits:
+
+| File in `\models` (or its parts `.000`, `.001`, ...) | Quantisation | Size | For |
+|---|---|---|---|
+| `qwen3coder-q6k.gguf` | Q6_K | 25.1 GB | 32 GB machines (best quality, ~8 tok/s on the Nitro) |
+| `qwen3coder-q4k.gguf` | Q4_K_M | 18.6 GB | 24 GB or more (~11 tok/s on the Nitro) |
+| `qwen3coder-q3k.gguf` | Q3_K_S | 13.3 GB | 16 GB machines such as the ThinkPad T560 |
+| `qwen3coder.gguf` | any | | the old name, still found |
+
+If none fits, the smallest found is tried. The loading screen says which one
+was picked (`Model: ... (picked for 15.6 GB of free memory)`), and the HUD
+shows the weight type. The context is halved until its KV cache fits, so a
+16 GB machine runs Q3_K_S with an 8K context. `run qwen.bin \models\other.gguf`
+still uses that file and nothing else.
+
+Getting a model onto the stick: FAT32 can't store a file of 4 GB or more,
 so `uefi/tools/split-model.sh` (macOS or Linux) copies it in 4000 MB parts to
-`\models\qwen3coder.gguf.000`, `.001`, ... on the stick:
+`\models\NAME.000`, `.001`, ... on the stick:
 
 ```bash
-sh uefi/tools/split-model.sh Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf /Volumes/STICK
+curl -L -C - -O https://huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF/resolve/main/Qwen3-Coder-30B-A3B-Instruct-Q3_K_S.gguf
 ```
 
-The file is at
+```bash
+sh uefi/tools/split-model.sh Qwen3-Coder-30B-A3B-Instruct-Q3_K_S.gguf /Volumes/STICK qwen3coder-q3k.gguf
+```
+
+(`Q6_K` / `qwen3coder-q6k.gguf` and `Q4_K_M` / `qwen3coder-q4k.gguf` the same
+way.) The files are at
 huggingface.co/unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF. A copy pulled with
-Ollama (`ollama pull qwen3-coder:30b`) is the largest file in
+Ollama (`ollama pull qwen3-coder:30b`, Q4_K_M) is the largest file in
 `~/.ollama/models/blobs`; copy it rather than moving it, or Ollama will lose it.
-The stick needs about 20 GB free, and `programs/qwen.bin` on it too.
+A 32 GB stick holds one model; a 64 GB one holds Q6_K and Q3_K_S together, for
+both kinds of machine. `programs/qwen.bin` goes on it too.
 
 #### The dashboard
 

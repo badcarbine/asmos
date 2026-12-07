@@ -4,11 +4,13 @@
 # Copies a GGUF model onto an AsmOS USB stick for qwen.bin. FAT32 can't hold
 # a file of 4 GB or more, so the model is written in parts of 4000 MB:
 #     USB_STICK_FOLDER/models/NAME.000, NAME.001, ...
-# NAME defaults to qwen3coder.gguf, the name qwen.bin looks for. Works on
+# NAME defaults to qwen3coder.gguf. qwen.bin picks by memory among
+# qwen3coder-q6k.gguf, qwen3coder-q4k.gguf, qwen3coder-q3k.gguf and
+# qwen3coder.gguf, so name each quantisation that way. Works on
 # macOS and Linux (plain sh and dd). PART_MB=N changes the part size.
 #
 # Example (macOS, stick named ASMOS):
-#     sh split-model.sh ~/Downloads/Qwen3-Coder-30B-A3B-Instruct-Q4_K_M.gguf /Volumes/ASMOS
+#     sh split-model.sh ~/Downloads/Qwen3-Coder-30B-A3B-Instruct-Q3_K_S.gguf /Volumes/ASMOS qwen3coder-q3k.gguf
 set -e
 if [ $# -lt 2 ]; then
     echo "usage: $0 MODEL.gguf USB_STICK_FOLDER [NAME]" >&2

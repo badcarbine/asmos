@@ -4238,7 +4238,16 @@ panel_hud:
     mov ecx, LG_EXPERTS
     LLM llm_get
     call sb_dec
-    SB ' experts, Q4_K/Q6_K weights'
+    SB ' experts, '
+    mov ecx, LG_WTYPE
+    LLM llm_get
+    lea rsi, [s_wq4]
+    cmp eax, 11
+    jne .wq
+    lea rsi, [s_wq3]
+.wq:
+    call sb_s
+    SB ' weights'
     mov r8d, [u_col]
     call pline
     call sb_reset
@@ -5147,6 +5156,8 @@ w_greedy_u  db 'GREEDY', 0
 w_sample_u  db 'T0.7', 0
 w_dflt   db 'default', 0
 s_boot_title db 'AsmOS :: starting Qwen3-Coder', 0
+s_wq3 db 'Q3_K', 0
+s_wq4 db 'Q4_K/Q6_K', 0
 s_th_asis db "AsmOS's current look", 0
 w_asmos     db 'asmos', 0
 w_mwait     db 'idle cores sleep (MWAIT)', 0
