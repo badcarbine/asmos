@@ -55,6 +55,7 @@ class State:
         self.lock = threading.RLock()
         self.log_lines = collections.deque(maxlen=400)
         self.live = {}          # mac -> {ip, seen, status, stage}
+        self.boot_tries = {}    # mac -> {n, last, style, req}: the current network start
         self.errors = {}        # port -> message
         self.cfg = {"root": "", "answer_new": True, "server_ip": "", "machines": {}}
         try:
@@ -93,6 +94,42 @@ class State:
                 self.save()
                 self.log(f"new PC {mac}: added as \"{m['name']}\"")
             return m
+
+    def offer_style(self, mac):
+        """-> (form of boot offer to send this time, try number)."""
+        with self.lock:
+            now = time.time()
+            t = self.boot_tries.get(mac)
+            if not t or now - t["last"] > 90:    # a new start of that PC
+                t = self.boot_tries[mac] = {"n": 0, "last": now, "style": "", "req": False}
+            t["n"] += 1
+            t["last"] = now
+            known = self.cfg["machines"].get(mac, {}).get("offer")
+            if known in OFFER_STYLES:
+                # what worked last time, but switch after two refusals in a row
+                i = OFFER_STYLES.index(known) + (t["n"] - 1) // 2
+            else:
+                i = t["n"] - 1
+            t["style"] = OFFER_STYLES[i % len(OFFER_STYLES)]
+            return t["style"], t["n"]
+
+    def note_request(self, mac):
+        """A PC asked the router for its address: True the first time this start."""
+        with self.lock:
+            t = self.boot_tries.get(mac)
+            if not t or t["req"]:
+                return False
+            t["req"] = True
+            return True
+
+    def boot_worked(self, mac):
+        """AsmOS reported in: keep the form of offer that got it started."""
+        with self.lock:
+            t = self.boot_tries.pop(mac, None)
+            m = self.cfg["machines"].get(mac)
+            if t and t.get("style") and m is not None and m.get("offer") != t["style"]:
+                m["offer"] = t["style"]
+                self.save()
 
     def touch(self, mac, **kw):
         with self.lock:
@@ -278,7 +315,16 @@ def parse_dhcp(data):
     return p
 
 
-def dhcp_reply(req, msgtype, my_ip):
+# PC firmware differs in which form of boot offer it accepts. "file" says: the
+# file to load is right here (most PCs, and what QEMU/OVMF and the Acer take).
+# "server" leaves the PXE options out, so the PC asks again on port 4011 and
+# gets the file from that answer (the form Windows deployment servers use,
+# which ThinkPads and other business PCs are built for). A PC that keeps
+# asking is offered the other form each time; the one that worked is kept.
+OFFER_STYLES = ("file", "server")
+
+
+def dhcp_reply(req, msgtype, my_ip, style="file"):
     ip = socket.inet_aton(my_ip)
     pkt = bytearray(236)
     pkt[0], pkt[1], pkt[2] = 2, req["htype"], req["hlen"]
@@ -298,7 +344,8 @@ def dhcp_reply(req, msgtype, my_ip):
     opt(60, b"PXEClient")
     if 97 in req["opts"]:
         opt(97, req["opts"][97])
-    opt(43, bytes([6, 1, 8, 255]))               # PXE: no boot server discovery, use the file
+    if style == "file":
+        opt(43, bytes([6, 1, 8, 255]))           # PXE: no boot server discovery, use the file
     opt(66, my_ip.encode())
     opt(67, BOOT_FILE.encode())
     opts.append(255)
@@ -368,12 +415,30 @@ def dhcp_loop(state, sock):
             continue
         req, mac, m = r
         mtype = req["opts"].get(53, b"\0")[0]
-        if mtype != 1:                           # DISCOVER only; REQUESTs go to the router
+        if mtype == 3:                           # REQUESTs go to the router: just note it
+            if state.note_request(mac):
+                state.log(f"{m['name']}: took its address from the router")
+            continue
+        if mtype != 1:
             continue
         my_ip = state.cfg.get("server_ip") or here or local_ip(state)
-        send_if(sock, dhcp_reply(req, 2, my_ip), ("255.255.255.255", 68), ifindex, my_ip)
+        style, tries = state.offer_style(mac)
+        pkt = dhcp_reply(req, 2, my_ip, style)
+        dest = ("255.255.255.255", 68)
+        send_if(sock, pkt, dest, ifindex, my_ip)
+        # once more a moment later: some firmware only takes an offer that
+        # arrives after the router's
+        threading.Timer(0.8, lambda: send_quiet(sock, pkt, dest, ifindex, my_ip)).start()
         state.touch(mac, stage="booting", status="asked to boot from the network")
-        state.log(f"{m['name']} ({mac}) asks to boot from the network: offered AsmOS from {my_ip}")
+        how = " (try %d, %s form)" % (tries, style) if tries > 1 or m.get("offer") else ""
+        state.log(f"{m['name']} ({mac}) asks to boot from the network: offered AsmOS from {my_ip}{how}")
+
+
+def send_quiet(sock, pkt, dest, ifindex, my_ip):
+    try:
+        send_if(sock, pkt, dest, ifindex, my_ip)
+    except OSError:
+        pass
 
 
 def binl_loop(state, sock):
@@ -385,7 +450,8 @@ def binl_loop(state, sock):
         req, mac, m = r
         if req["opts"].get(53, b"\0")[0] != 3:
             continue
-        sock.sendto(dhcp_reply(req, 5, state.cfg.get("server_ip") or here or local_ip(state)), addr)
+        style = state.boot_tries.get(mac, {}).get("style", "file")
+        sock.sendto(dhcp_reply(req, 5, state.cfg.get("server_ip") or here or local_ip(state), style), addr)
         state.log(f"{m['name']} ({mac}) boot request on port 4011: answered")
 
 
@@ -510,6 +576,7 @@ def report_loop(state, sock):
         text = p[2] if len(p) > 2 else ""
         m = state.machine(mac)
         if text.startswith("boot"):
+            state.boot_worked(mac)
             state.touch(mac, ip=addr[0], stage="running", status="AsmOS started (" + text[5:] + ")")
             state.log(f"{m['name']}: AsmOS started, {text[5:]}")
         else:

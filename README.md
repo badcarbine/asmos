@@ -513,7 +513,10 @@ go over the network, because they stay on the sticks.
 
 How it works: the router still hands out addresses. The Mac answers only
 PXE requests from UEFI x64 PCs (proxy DHCP on ports 67 and 4011) and sends
-`BOOTX64.EFI` by TFTP (port 69). Once started, AsmOS finds the server from
+`BOOTX64.EFI` by TFTP (port 69). Firmware differs in which form of boot offer it
+takes: some PCs take the file named in the offer, while others (ThinkPads)
+ask again on port 4011 first. A PC that keeps asking gets the other form on
+each retry, and the form that worked is remembered for that PC. Once started, AsmOS finds the server from
 the PXE information and fetches `asmos/sync/<mac>.txt`, a list of files
 with their sizes and CRC32s. It downloads the files that differ to the
 FAT32 drive that has `\models` (or else `\programs`), and sends
