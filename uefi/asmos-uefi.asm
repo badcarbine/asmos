@@ -1097,10 +1097,7 @@ autorun:
     jz .ret                     ; empty: autorun off
     jmp .ask
 .default:
-    lea rsi, [s_ar_qwen]
-    call make_path
-    lea rsi, [path_buf]
-    call resolve_path
+    call ar_find                ; on this drive, or another one
     jc .ret
     lea rsi, [s_ar_cmd]
     lea rdi, [line_buf]
@@ -1140,6 +1137,51 @@ autorun:
     call con_puts
 .ret:
     RESTORE
+    ret
+
+; Is /programs/qwen.bin on the mounted volume? If not, try the others
+; and stay on the first that has it (else back to the first one).
+; -> CF=1 if none has it
+ar_find:
+    SAVE
+    call ar_have
+    jnc .ok
+    mov r12d, [m_index]
+    xor ebx, ebx
+.v:
+    cmp ebx, [vol_count]
+    jae .none
+    cmp ebx, r12d
+    je .n
+    mov eax, ebx
+    call fs_mount
+    jc .n
+    call ar_have
+    jnc .ok
+.n:
+    inc ebx
+    jmp .v
+.none:
+    mov eax, r12d
+    call fs_mount
+    RESTORE
+    stc
+    ret
+.ok:
+    RESTORE
+    clc
+    ret
+
+ar_have:                        ; -> CF=0 if /programs/qwen.bin is there
+    cmp byte [mounted], 0
+    je .no
+    lea rsi, [s_ar_qwen]
+    call make_path
+    lea rsi, [path_buf]
+    call resolve_path
+    ret
+.no:
+    stc
     ret
 
 shell:
@@ -1562,10 +1604,43 @@ fs_init:
     call scan_volumes
     cmp dword [vol_count], 0
     je .done
-    xor eax, eax
+    call boot_volume            ; the drive AsmOS was started from, if FAT32
+    call fs_mount
+    jnc .done
+    xor eax, eax                ; else the first one
     call fs_mount
 .done:
     RESTORE
+    ret
+
+; -> EAX = index of the volume AsmOS booted from (the loaded image's
+; device), or 0 if it is not one of them
+boot_volume:
+    SAVE
+    mov dword [tmp_vol], 0
+    mov rcx, [image_handle]
+    lea rdx, [loaded_image_guid]
+    lea r8, [tmp_ptr]
+    mov rax, [bs]
+    EFI [rax + BS_HANDLE_PROT]
+    test rax, rax
+    jnz .r
+    mov rax, [tmp_ptr]
+    mov rax, [rax + 24]         ; DeviceHandle
+    xor ecx, ecx
+    lea rdx, [vol_handle]
+.l:
+    cmp ecx, [vol_count]
+    jae .r
+    cmp [rdx + rcx * 8], rax
+    je .f
+    inc ecx
+    jmp .l
+.f:
+    mov [tmp_vol], ecx
+.r:
+    RESTORE
+    mov eax, [tmp_vol]
     ret
 
 ; R9 = where to store the address of one new 4 KB page. CF=1 on failure.
@@ -1661,6 +1736,10 @@ scan_volumes:
     mov eax, [vol_count]
     lea rdx, [vol_blkio]
     mov [rdx + rax * 8], rbx
+    mov rcx, [handles_buf]
+    mov rcx, [rcx + r12 * 8]
+    lea rdx, [vol_handle]
+    mov [rdx + rax * 8], rcx
     inc dword [vol_count]
 .next:
     inc r12
@@ -14571,6 +14650,12 @@ blkio_guid:                     ; EFI_BLOCK_IO_PROTOCOL
 ; ---- FAT32 driver state ----
 vol_count    dd 0
 vol_blkio    times MAX_VOLS dq 0
+vol_handle   times MAX_VOLS dq 0
+tmp_vol      dd 0
+loaded_image_guid:              ; 5B1B31A1-9562-11D2-8E3F-00A0C969723B
+    dd 0x5B1B31A1
+    dw 0x9562, 0x11D2
+    db 0x8E, 0x3F, 0x00, 0xA0, 0xC9, 0x69, 0x72, 0x3B
 handles_buf  dq 0
 handle_count dq 0
 sector_buf   dq 0               ; 4 KB page: boot sectors
