@@ -228,6 +228,7 @@ entry:
     call draw_desktop
     call con_clear
     call print_banner
+    call autorun
     jmp shell
 
 .no_gop:
@@ -783,6 +784,8 @@ con_putc:
     je .newline
     cmp dl, 8
     je .backspace
+    cmp dl, 13
+    je .cr
     mov cl, dl
     call con_draw_cell
     inc dword [cur_col]
@@ -804,6 +807,9 @@ con_putc:
     cmp dword [cur_col], 0
     je .done
     dec dword [cur_col]
+    jmp .done
+.cr:                            ; back to the start of the line, text kept
+    mov dword [cur_col], 0
 .done:
     mov cl, '_'
     call con_draw_cell
@@ -1053,6 +1059,88 @@ print_banner:
 .no_fs:
     lea rsi, [s_no_fs_banner]
     jmp con_puts
+
+; At boot: run the first line of \autorun.txt (an empty file turns this
+; off), or else /programs/qwen.bin if it is there - unless a key is pressed
+; within 3 seconds.
+autorun:
+    SAVE
+    cmp byte [mounted], 0
+    je .ret
+    lea rdi, [s_ar_file]
+    call api_load_file
+    test rax, rax
+    jz .default
+    mov rsi, rax                ; first line into line_buf
+    lea rdi, [line_buf]
+    xor ecx, ecx
+.cp:
+    mov al, [rsi + rcx]
+    cmp al, 13
+    jbe .cpd
+    cmp ecx, LINE_MAX
+    jae .cpd
+    mov [rdi + rcx], al
+    inc ecx
+    jmp .cp
+.cpd:
+    test ecx, ecx               ; drop trailing spaces
+    jz .cpt
+    cmp byte [rdi + rcx - 1], ' '
+    ja .cpt
+    dec ecx
+    jmp .cpd
+.cpt:
+    mov byte [rdi + rcx], 0
+    call free_loaded_files
+    test ecx, ecx
+    jz .ret                     ; empty: autorun off
+    jmp .ask
+.default:
+    lea rsi, [s_ar_qwen]
+    call make_path
+    lea rsi, [path_buf]
+    call resolve_path
+    jc .ret
+    lea rsi, [s_ar_cmd]
+    lea rdi, [line_buf]
+.dc:
+    lodsb
+    stosb
+    test al, al
+    jnz .dc
+.ask:
+.flush:                         ; keys typed before now don't count
+    call gui_readkey
+    test eax, eax
+    jnz .flush
+    lea rsi, [s_ar_start]
+    mov eax, 0x7FDBFF
+    call con_puts_color
+    lea rsi, [line_buf]
+    call con_puts
+    lea rsi, [s_ar_hint]
+    call con_puts
+    mov ebx, 30                 ; 3 s in steps of 0.1 s
+.wait:
+    call gui_readkey
+    test eax, eax
+    jnz .cancel
+    mov ecx, 100000
+    mov rax, [bs]
+    EFI [rax + BS_STALL]
+    dec ebx
+    jnz .wait
+    mov al, 10
+    call con_putc
+    call run_command
+    jmp .ret
+.cancel:
+    lea rsi, [s_ar_cancel]
+    call con_puts
+.ret:
+    RESTORE
+    ret
 
 shell:
 .prompt:
@@ -14576,6 +14664,12 @@ s_gop_tag  db ' UEFI GOP', 0
 s_prompt   db 'asmos', 0
 s_prompt_end db '> ', 0
 s_unknown  db 'Unknown command: ', 0
+s_ar_file   db '/autorun.txt', 0
+s_ar_qwen   db '/programs/qwen.bin', 0
+s_ar_cmd    db 'run /programs/qwen.bin', 0
+s_ar_start  db 'Starting: ', 0
+s_ar_hint   db '   (press a key within 3 s to stay in the terminal)', 0
+s_ar_cancel db 10, 'Autorun skipped.', 10, 0
 s_banner1  db 'AsmOS 1.0 for UEFI - 64-bit long mode, 100% x86 assembly', 10, 0
 s_banner2  db 'Type "help" for a list of commands, "gui" for the desktop.', 10, 10, 0
 s_help     db 'Commands:', 10
