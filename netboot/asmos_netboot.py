@@ -108,6 +108,31 @@ class State:
                 return os.path.join(root, p)
         return None
 
+    def root_problem(self):
+        """Why the AsmOS folder can't be served, or None if it can."""
+        root = self.cfg["root"]
+        try:
+            names = os.listdir(root)
+        except FileNotFoundError:
+            return f"The AsmOS folder {root} does not exist."
+        except PermissionError:
+            return (f"macOS is not letting AsmOS Netboot read {root}. Downloads, Desktop and "
+                    "Documents are protected: move the AsmOS folder somewhere else (for example "
+                    "your home folder) and choose its uefi folder here, or allow access in System "
+                    "Settings > Privacy & Security > Files and Folders (or Full Disk Access).")
+        except OSError as e:
+            return f"Can't read {root}: {e.strerror}."
+        if self.kernel_path():
+            try:
+                open(self.kernel_path(), "rb").close()
+            except PermissionError:
+                return f"macOS is not letting AsmOS Netboot read BOOTX64.EFI in {root}."
+            return None
+        if "uefi" in names:
+            return f"{root} is the repository folder: choose the uefi folder inside it."
+        return (f"No BOOTX64.EFI in {root}: choose the uefi folder of the AsmOS repository "
+                "(build it with nasm -f bin uefi/asmos-uefi.asm -o uefi/BOOTX64.EFI).")
+
     def files(self):
         """Stick path -> local file, for every file that is copied to the sticks."""
         out = {}
@@ -325,7 +350,14 @@ def send_if(sock, pkt, dest, ifindex, my_ip):
             return
         except OSError:
             pass
-    sock.sendto(pkt, dest)
+    try:
+        sock.sendto(pkt, dest)
+    except OSError:
+        # macOS can refuse 255.255.255.255 ("No route to host") until it has
+        # a route for it: send to this network's own broadcast address instead
+        if dest[0] != "255.255.255.255" or not my_ip:
+            raise
+        sock.sendto(pkt, (my_ip.rsplit(".", 1)[0] + ".255", dest[1]))
 
 
 def dhcp_loop(state, sock):
@@ -382,6 +414,9 @@ def tftp_send(state, req, addr):
         if data is None:
             s.sendto(struct.pack(">HH", 5, 1) + b"File not found\0", addr)
             state.log(f"TFTP {addr[0]}: {name} not found")
+            why = state.root_problem()
+            if why:
+                state.log(why)
             return
         blk, win, tout = 512, 1, 1.0
         oack = []
@@ -509,7 +544,7 @@ def snapshot(state):
         k = state.kernel_path()
         return {"ip": local_ip(state), "root": state.cfg["root"], "kernel": k,
                 "kernel_time": time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(k))) if k else "",
-                "nfiles": len(files), "errors": list(state.errors.values()),
+                "nfiles": len(files), "problem": state.root_problem(), "errors": list(state.errors.values()),
                 "answer_new": state.cfg["answer_new"], "choices": AUTORUN_CHOICES,
                 "machines": machines, "log": list(state.log_lines)[-120:],
                 "root_user": hasattr(os, "geteuid") and os.geteuid() == 0}
@@ -581,6 +616,8 @@ class Page(BaseHTTPRequestHandler):
                     st.cfg["answer_new"] = body["answer_new"]
                 st.save()
             st.log(f"AsmOS folder: {st.cfg['root']}")
+            why = st.root_problem()
+            st.log(why or f"Found AsmOS there: {len(st.files())} files to copy.")
         elif self.path == "/api/admin":
             self.send(200, "{}")
             restart_as_admin(self.args)
@@ -671,7 +708,7 @@ async function refresh(){
   if(document.activeElement.id!='root')document.getElementById('root').value=s.root;
  }
  document.getElementById('anew').checked=s.answer_new;
- document.getElementById('files').textContent=s.kernel?`AsmOS built ${s.kernel_time}; ${s.nfiles} files are copied to each PC's stick when it starts (programs, themes, AsmOS itself) and only when they changed. Models stay on the sticks.`:'No BOOTX64.EFI in this folder: choose the uefi folder of the AsmOS repository.';
+ document.getElementById('files').textContent=s.problem?s.problem:s.kernel?`AsmOS built ${s.kernel_time}; ${s.nfiles} files are copied to each PC's stick when it starts (programs, themes, AsmOS itself) and only when they changed. Models stay on the sticks.`:(s.problem||'No BOOTX64.EFI in this folder: choose the uefi folder of the AsmOS repository.');
  let lg=document.getElementById('log'), atEnd=lg.scrollTop+lg.clientHeight>=lg.scrollHeight-4;
  lg.textContent=s.log.join('\n'); if(atEnd)lg.scrollTop=lg.scrollHeight;
 }
@@ -691,6 +728,9 @@ def main():
     home = args.home or os.path.expanduser("~")
     state = State(home, args.root)
     state.log(f"AsmOS Netboot on {local_ip(state)}, files from {state.cfg['root']}")
+    why = state.root_problem()
+    if why:
+        state.log(why)
 
     Page.state, Page.args = state, args
     httpd = None
