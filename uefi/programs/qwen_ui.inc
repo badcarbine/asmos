@@ -3042,6 +3042,92 @@ meminfo:
     pop rbx
     ret
 
+; Every 5 s, when AsmOS was started from the network, tell the AsmOS Netboot
+; app how this PC is doing: "qwen READY | Q3_K | 12.3 tok/s | ctx 87/32768 | 54 C"
+net_status:
+    cmp byte [u_net_off], 0
+    jne .ret
+    inc dword [u_net_n]
+    cmp dword [u_net_n], 5
+    jb .ret
+    mov dword [u_net_n], 0
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    call sb_reset
+    SB 'qwen '
+    mov eax, [u_state]
+    lea rcx, [state_names]
+    mov eax, [rcx + rax * 4]
+    lea rsi, [rcx + rax]
+    call sb_s
+    SB ' | '
+    mov ecx, LG_WTYPE
+    LLM llm_get
+    lea rsi, [s_wq4]
+    cmp eax, 11
+    jne .wq
+    lea rsi, [s_wq3]
+.wq:
+    call sb_s
+    SB ' | '
+    mov eax, [u_last_rate]
+    cmp dword [u_state], ST_GEN
+    jne .rt
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov rcx, rax
+    sub rcx, [q_t1]
+    mov eax, [u_gen]
+    call rate10
+.rt:
+    call sb_dec1
+    SB ' tok/s | ctx '
+    mov eax, [q_pos]
+    call sb_dec
+    SB '/'
+    mov eax, [q_ctx]
+    call sb_dec
+    cmp dword [u_temp], 0
+    je .nt
+    SB ' | '
+    mov eax, [u_temp]
+    call sb_dec
+    SB ' C'
+.nt:
+    lea rdi, [u_sb]
+    api NET_REPORT
+    test eax, eax
+    jz .sent
+    mov byte [u_net_off], 1     ; not started from the network: stop asking
+.sent:
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+.ret:
+    ret
+
 ; Every SAMPLE_MS: sensors, the compute-use graph, top bar and panel
 ui_periodic:
     rdtsc
@@ -3072,6 +3158,7 @@ ui_periodic:
     lea rdi, [u_hutil]
     call hist_push
     call sensors_read
+    call net_status
     mov byte [u_top_dirty], 1
     cmp byte [u_notice], 0      ; a header notice goes after 6 s
     je .nn
@@ -4972,6 +5059,8 @@ u_promptn   dd 0
 u_turns     dd 0
 u_last_rate dd 0
 u_peak      dd 0
+u_net_n     dd 0
+u_net_off   db 0
 u_panel     dd 0
 u_focus     dd 0
 u_th_n      dd 0

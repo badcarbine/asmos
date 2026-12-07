@@ -206,6 +206,7 @@ registers except `RAX`:
 | `THEME_APPLY` | `RDI` = scheme path or 0 for AsmOS's look, `RSI` = scheme index (-1 = next); `RAX` = 0 and `RDX` = message, or `RAX` = error text |
 | `IMAGE_HANDLE` | `RAX` = AsmOS's UEFI image handle (the agent handle for `OpenProtocol`) |
 | `DESKTOP_NEXT` | when the program ends, open the desktop (file manager) instead of the terminal |
+| `NET_REPORT` | `RDI` = one line of status for the AsmOS Netboot app; `RAX` = 1 if AsmOS was not started from the network |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
@@ -469,6 +470,57 @@ python3 uefi/mkfat32-test.py BOOTX64.EFI boot.img data.img
 python3 uefi/test-uefi.py - out --disk=boot.img --disk=data.img "ls
 " "@shot"
 ```
+
+### Starting AsmOS from the network (AsmOS Netboot for the Mac)
+
+Instead of carrying the USB stick to the Mac after every build, the PCs can
+start AsmOS over the network (PXE) from a Mac on the same router. Each PC
+keeps its own AsmOS stick, which holds the models. On every network start,
+AsmOS copies whatever changed onto that stick: AsmOS itself, the programs,
+the schemes and that PC's `autorun.txt`. It then runs from the stick as
+usual. Any number of PCs work. A new one appears on the page the first time
+it starts from the network.
+
+Make the app on the Mac (from this repository's folder):
+
+```bash
+sh netboot/make-app.sh
+```
+
+That puts **AsmOS Netboot.app** in /Applications. Open it, and its page opens in
+the browser (http://127.0.0.1:8640/). macOS asks once whether python3 may
+accept incoming network connections. Answer **Allow**. Without the app,
+`python3 netboot/asmos_netboot.py --open` does the same.
+
+On each PC, once:
+
+1. In the firmware setup, turn on **network boot / PXE boot** (on some
+   Acer models it is under Main or Boot, as "Network Boot"; on ThinkPads it is
+   under Startup > Network Boot and "UEFI IPv4 Network Stack" in
+   Config > Network). Keep Secure Boot off.
+2. Put network boot (UEFI IPv4) **first** in the boot order, and the AsmOS
+   stick second, so the PC still starts from the stick when the Mac is off.
+3. Use the Ethernet cable on the same router as the Mac.
+
+The page lists each PC with its network card (MAC), a name you can change, and
+what it starts: Qwen, the desktop, the terminal or `hwpoll net`. It also shows
+a "boots from here" switch. The status column shows the last report. Qwen sends
+one every 5 s: its state, weight type, tok/s, context and CPU temperature.
+**Wake** sends a Wake-on-LAN packet. The *AsmOS files* folder is the
+`uefi/` folder of this repository. After `nasm` rebuilds `BOOTX64.EFI` or
+a program there, the next network start of each PC picks it up. Models never
+go over the network, because they stay on the sticks.
+
+How it works: the router still hands out addresses. The Mac answers only
+PXE requests from UEFI x64 PCs (proxy DHCP on ports 67 and 4011) and sends
+`BOOTX64.EFI` by TFTP (port 69). Once started, AsmOS finds the server from
+the PXE information and fetches `asmos/sync/<mac>.txt`, a list of files
+with their sizes and CRC32s. It downloads the files that differ to the
+FAT32 drive that has `\models` (or else `\programs`), and sends
+"boot updated N of M files" back on UDP port 41230. Programs can send their
+own status lines with `NET_REPORT`. When started from the network, AsmOS also
+connects every controller first, because the firmware sets up only the network card on
+that path and the USB stick would otherwise be missing.
 
 ### Wireless: AR9462 network scanner
 

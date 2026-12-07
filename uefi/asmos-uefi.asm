@@ -44,6 +44,7 @@ BS_WAIT_EVENT   equ 96
 BS_HANDLE_PROT  equ 152
 BS_STALL        equ 248
 BS_WATCHDOG     equ 256
+BS_CONNECT      equ 264
 BS_LOCATE_HBUF  equ 312
 BS_LOCATE_PROT  equ 320
 BLKIO_MEDIA     equ 8
@@ -223,11 +224,14 @@ entry:
     call gfx_init
     jc .bad_format
     call mem_init
+    call nb_connect             ; started from the network: wake the drives
     call fs_init
     call exec_init
     call draw_desktop
     call con_clear
     call print_banner
+    call netboot_sync           ; started from the network: update the drive
+    call netboot_mount
     call autorun
     jmp shell
 
@@ -3375,6 +3379,8 @@ api_image_handle:               ; -> RAX = AsmOS's UEFI image handle
 api_desktop_next:               ; open the desktop when the program ends
     mov byte [want_gui], 1
     ret
+
+%include "netboot.inc"
 
 ; After a program run from the terminal: the desktop if it asked for it
 after_run:
@@ -14960,7 +14966,7 @@ api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_load_file, api_alloc_dma, api_ui_desktop, api_ui_frame
     dd api_ui_bar, api_ui_text, api_ui_big, api_ui_flush
     dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply
-    dd api_image_handle, api_desktop_next, 0
+    dd api_image_handle, api_desktop_next, api_net_report, 0
 
 exc_vectors:
     dd 0, exc_stub_0

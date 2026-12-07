@@ -83,6 +83,9 @@ API_IMAGE_HANDLE equ 224        ; -> RAX = AsmOS's UEFI image handle (for
                                 ;   OpenProtocol's agent handle)
 API_DESKTOP_NEXT equ 232        ; when this program ends, open the desktop
                                 ;   (file manager) instead of the terminal
+API_NET_REPORT   equ 240        ; RDI = one line of status for the AsmOS
+                                ;   Netboot app -> RAX = 0, or 1 if AsmOS was
+                                ;   not started from the network
 
 %macro api 1
     call [r15 + API_%1]
