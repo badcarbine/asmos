@@ -30,6 +30,10 @@ import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 DHCP_PORT, BINL_PORT, TFTP_PORT, REPORT_PORT, HTTP_PORT = 67, 4011, 69, 41230, 8640
+BULK_PORT = 41231                            # models, faster than TFTP (see bulk_loop)
+BULK_PAYLOAD = 1440                          # bytes of model per packet
+BULK_WINDOW = 32                             # packets sent before waiting for the PC (at first:
+BULK_WINDOW_MAX = 256                        # it grows while none are lost, halves when some are)
 BOOT_FILE = "asmos/BOOTX64.EFI"
 SYNC_EXT = (".bin", ".sit", ".ids")          # what goes onto the sticks from programs/
 UEFI_X64 = (7, 9)                            # PXE client architectures we serve
@@ -256,7 +260,7 @@ class State:
             pos += size
         return bytes(out) if len(out) == length else None
 
-    def note_loading(self, ip, name, offset, length):
+    def note_loading(self, ip, name, offset, length, how="TFTP"):
         total = sum(sz for _, sz in self.models().get(name, []))
         key = (ip, name)
         now = time.time()
@@ -272,7 +276,8 @@ class State:
                 self.touch(mac, status=f"loading {name}: {pct} %")
             if offset + length >= total:
                 dt = max(now - self.loading.get(("t0",) + key, now), 1e-3)
-                self.log(f"{who}: {name} loaded ({dt:.0f} s, {total / dt / 1e6:.1f} MB/s)")
+                self.log(f"{who}: {name} loaded ({dt:.0f} s, {total / dt / 1e6:.1f} MB/s; "
+                         f"the PC chose {how} as the faster way)")
 
     # ---- a drive in memory, for a PC with no AsmOS stick ----
     def ram_image(self, mac):
@@ -863,6 +868,84 @@ def report_loop(state, sock):
             state.touch(mac, ip=addr[0], stage="running", status=text)
 
 
+# ---- models, fast ---------------------------------------------------------------------
+# TFTP waits for an answer after every 1.4 KB block, so it runs at a fraction
+# of gigabit speed. Here the PC asks for a piece of a model (up to 16 MB) and
+# the Mac sends BULK_WINDOW packets at once; the PC answers when it sees the
+# last one of a window with the first packet it still lacks, and the Mac goes
+# on from there (lost packets are simply sent again). If an answer goes
+# missing, the Mac repeats the window's last packet after a moment.
+#   PC -> Mac  "ASR1" u32 request, u64 offset, u32 length, u32 needed, name
+#   Mac -> PC  "ASD1" u32 request, u32 index, u16 flags (1 = last of window),
+#              u16 length, the bytes
+def bulk_loop(state, sock):
+    transfers = {}
+    sock.settimeout(0.01)
+
+    window = {}                                  # per PC: what its network card keeps up with
+
+    def send_window(addr, req, t, start):
+        w = window.get(addr[0], BULK_WINDOW)
+        if t["last"] and start <= t["last"]:     # some of the last window went missing
+            w = max(8, w // 2)
+        elif t["last"]:
+            w = min(BULK_WINDOW_MAX, w + 8)
+        window[addr[0]] = w
+        end = min(start + w, t["count"])
+        for i in range(start, end):
+            part = t["data"][i * BULK_PAYLOAD:(i + 1) * BULK_PAYLOAD]
+            sock.sendto(struct.pack("<4sIIHH", b"ASD1", req, i, 1 if i == end - 1 else 0, len(part))
+                        + part, addr)
+        t["last"] = end - 1
+        t["sent"] = time.time()
+
+    while True:
+        try:
+            data, addr = sock.recvfrom(2048)
+        except socket.timeout:
+            data = None
+        now = time.time()
+        if data and len(data) > 24 and data[:4] == b"ASR1":
+            req, off, length, need = struct.unpack_from("<IQII", data, 4)
+            name = data[24:].split(b"\0")[0].decode("latin-1")
+            key = (addr, req)
+            t = transfers.get(key)
+            if t is None:
+                if need:
+                    continue                     # the end of one already finished
+                chunk = state.model_bytes(name, off, length)
+                if chunk is None:
+                    continue
+                for k in [k for k in transfers if k[0] == addr]:
+                    del transfers[k]             # that PC has moved on
+                state.note_loading(addr[0], name, off, length, "windows")
+                t = transfers[key] = {"data": chunk, "count": (length + BULK_PAYLOAD - 1) // BULK_PAYLOAD,
+                                      "acked": -1, "sent": 0, "last": 0, "idle": 0, "t0": now}
+            if need >= t["count"]:
+                if os.environ.get("ASMOS_DEBUG"):
+                    print(f"bulk {req}: {t['count']} packets, {t.get('wins', 0)} windows "
+                          f"(now {window.get(addr[0])}), "
+                          f"{t.get('resent', 0)} repeats, {time.time() - t['t0']:.2f} s", flush=True)
+                del transfers[key]               # all there
+                continue
+            if need > t["acked"] or now - t["sent"] > 0.02:
+                t["acked"] = need
+                t["idle"] = 0
+                t["wins"] = t.get("wins", 0) + 1
+                send_window(addr, req, t, need)
+        for key, t in list(transfers.items()):   # an answer went missing
+            if now - t["sent"] > 0.02 + 0.0004 * window.get(key[0][0], BULK_WINDOW):
+                t["idle"] += 1
+                if t["idle"] > 300:
+                    del transfers[key]
+                    continue
+                t["resent"] = t.get("resent", 0) + 1
+                i = t["last"]
+                part = t["data"][i * BULK_PAYLOAD:(i + 1) * BULK_PAYLOAD]
+                sock.sendto(struct.pack("<4sIIHH", b"ASD1", key[1], i, 1, len(part)) + part, key[0])
+                t["sent"] = now
+
+
 # ---- Wake-on-LAN ---------------------------------------------------------------------
 def wake(mac):
     raw = bytes.fromhex(mac.replace(":", ""))
@@ -1107,7 +1190,8 @@ def main():
         sys.exit(1)
 
     for port, loop, bc in ((DHCP_PORT, dhcp_loop, True), (BINL_PORT, binl_loop, True),
-                           (TFTP_PORT, tftp_loop, False), (REPORT_PORT, report_loop, False)):
+                           (TFTP_PORT, tftp_loop, False), (REPORT_PORT, report_loop, False),
+                           (BULK_PORT, bulk_loop, False)):
         s = udp_socket(port, state, bc)
         if s:
             threading.Thread(target=loop_guard, args=(state, loop, s), daemon=True).start()

@@ -24,6 +24,7 @@
 
 PXE_MTFTP       equ 40
 PXE_UDPWRITE    equ 48
+PXE_UDPREAD     equ 56
 PXE_MODE        equ 104
 NB_PORT         equ 41230
 NB_BLKSIZE      equ 1468            ; TFTP block: fills an Ethernet frame
@@ -1025,6 +1026,37 @@ api_net_read:
     mov rcx, r14
 .n:
     mov [nb_mlen], rcx
+    ; Which way is faster depends on the PC's firmware and network card, so
+    ; the first full piece goes by windows (nb_bulk), the second by TFTP, and
+    ; the rest the way that took less time.
+    call nb_ticks
+    mov [nb_t0], rax
+    cmp byte [nb_bslow], 0
+    jne .tftp
+    cmp byte [nb_bfast], 0
+    jne .bulk
+    cmp qword [nb_tb], 0        ; windows timed: now TFTP
+    jne .tftp
+.bulk:
+    mov [nb_bname], r12
+    mov [nb_boff], r13
+    mov [nb_bbuf], r15
+    call nb_bulk
+    jc .bfail
+    cmp byte [nb_bfast], 0
+    jne .bok
+    cmp qword [nb_mlen], NB_MCHUNK  ; only a full piece is a fair test
+    jne .bok
+    call nb_ticks
+    sub rax, [nb_t0]
+    or rax, 1
+    mov [nb_tb], rax
+.bok:
+    mov rax, [nb_mlen]
+    jmp .got
+.bfail:
+    mov byte [nb_bslow], 1      ; not answered: TFTP from now on
+.tftp:
     lea rdi, [nb_path]          ; asmos/m/<name>/<offset>/<length>
     lea rsi, [s_nb_m]
     call nb_strcpy
@@ -1066,12 +1098,28 @@ api_net_read:
     jnz .again
     mov rax, [nb_bufsz]
     cmp rax, [nb_mlen]
-    je .got
+    je .tgot
     mov rax, 0x8000000000000007 ; EFI_DEVICE_ERROR: short
 .again:
     dec dword [nb_mtry]
     jnz .try
     jmp .r
+.tgot:
+    cmp byte [nb_bslow], 0      ; the TFTP test piece: decide
+    jne .got
+    cmp byte [nb_bfast], 0
+    jne .got
+    cmp qword [nb_mlen], NB_MCHUNK
+    jne .got
+    call nb_ticks
+    sub rax, [nb_t0]
+    cmp rax, [nb_tb]
+    mov byte [nb_bfast], 1
+    jae .tdone
+    mov byte [nb_bfast], 0
+    mov byte [nb_bslow], 1
+.tdone:
+    mov rax, [nb_mlen]
 .got:
     add r13, rax
     add r15, rax
@@ -1091,6 +1139,180 @@ api_net_read:
     pop rdx
     pop rcx
     pop rbx
+    ret
+
+; ---- models, fast: windows of UDP packets instead of TFTP's one block per answer -------
+; (the server's bulk_loop describes the packets). [nb_bname] = model name,
+; [nb_boff] = offset, [nb_mlen] = length (16 MB at most), [nb_bbuf] = where.
+; CF=1 if the server did not answer.
+NB_BSRV  equ 41231
+NB_BME   equ 41232
+NB_BPAY  equ 1440
+nb_bulk:
+    SAVE
+    call nb_pxe                 ; -> RBX
+    jc .fail
+    inc dword [nb_breq]
+    mov rax, [nb_mlen]
+    add rax, NB_BPAY - 1
+    xor edx, edx
+    mov ecx, NB_BPAY
+    div rcx
+    mov [nb_bcount], eax
+    lea rdi, [nb_bmap]
+    mov ecx, 2048 / 8
+    xor eax, eax
+    cld
+    rep stosq
+    mov dword [nb_bneed], 0
+    mov dword [nb_bgot], 0
+    mov dword [nb_btries], 0
+.ask:
+    call nb_bulk_ask
+.recv:
+    call nb_bulk_recv
+    jc .quiet
+    cmp dword [nb_bhdr], 'ASD1'
+    jne .recv
+    mov eax, [nb_bhdr + 4]
+    cmp eax, [nb_breq]
+    jne .recv
+    mov dword [nb_btries], 0
+    mov eax, [nb_bhdr + 8]      ; packet index
+    cmp eax, [nb_bcount]
+    jae .recv
+    movzx ecx, word [nb_bhdr + 14]
+    cmp ecx, NB_BPAY
+    ja .recv
+    mov edi, eax                ; it must end inside the piece
+    imul rdi, rdi, NB_BPAY
+    lea rdx, [rdi + rcx]
+    cmp rdx, [nb_mlen]
+    ja .recv
+    bts dword [nb_bmap], eax
+    jc .flag                    ; had it already
+    add rdi, [nb_bbuf]
+    lea rsi, [nb_bpay]
+    rep movsb
+    inc dword [nb_bgot]
+    mov eax, [nb_bgot]
+    cmp eax, [nb_bcount]
+    je .done
+.flag:
+    test byte [nb_bhdr + 12], 1 ; the last of a window: say where to go on
+    jz .recv
+    call nb_bulk_need
+    jmp .ask
+.quiet:
+    inc dword [nb_btries]
+    cmp dword [nb_btries], 3
+    ja .fail
+    call nb_bulk_need
+    jmp .ask
+.done:
+    mov eax, [nb_bcount]        ; "all here"
+    mov [nb_bneed], eax
+    call nb_bulk_ask
+    RESTORE
+    clc
+    ret
+.fail:
+    RESTORE
+    stc
+    ret
+
+nb_ticks:                       ; -> RAX = time-stamp counter
+    push rdx
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    pop rdx
+    ret
+
+nb_bulk_need:                   ; nb_bneed = the first packet still missing
+    mov eax, [nb_bneed]
+.l:
+    cmp eax, [nb_bcount]
+    jae .r
+    bt dword [nb_bmap], eax
+    jnc .r
+    inc eax
+    jmp .l
+.r:
+    mov [nb_bneed], eax
+    ret
+
+nb_bulk_ask:                    ; RBX = PXE: "ASR1" request offset length needed name
+    SAVE
+    lea rdi, [nb_pkt]
+    mov eax, 'ASR1'
+    stosd
+    mov eax, [nb_breq]
+    stosd
+    mov rax, [nb_boff]
+    stosq
+    mov eax, [nb_mlen]
+    stosd
+    mov eax, [nb_bneed]
+    stosd
+    mov rsi, [nb_bname]
+    call nb_name_cpy
+    inc rdi
+    lea rax, [nb_pkt]
+    sub rdi, rax
+    mov [nb_pktlen], rdi
+    mov word [nb_dport], NB_BSRV
+    mov word [nb_sport], NB_BME
+    mov qword [nb_a], 0         ; gateway
+    mov qword [nb_a + 8], 0     ; source address: this PC's
+    lea rax, [nb_sport]
+    mov [nb_a + 16], rax
+    mov qword [nb_a + 24], 0
+    mov qword [nb_a + 32], 0
+    lea rax, [nb_pktlen]
+    mov [nb_a + 40], rax
+    lea rax, [nb_pkt]
+    mov [nb_a + 48], rax
+    mov rcx, rbx
+    xor edx, edx                ; from port NB_BME, where the answers come
+    lea r8, [nb_server]
+    lea r9, [nb_dport]
+    mov rax, [rbx + PXE_UDPWRITE]
+    call nb_call
+    RESTORE
+    ret
+
+nb_bulk_recv:                   ; RBX = PXE -> nb_bhdr, nb_bpay; CF=1 if none came
+    SAVE
+    mov qword [nb_bhsz], 16
+    mov qword [nb_bbsz], NB_BPAY
+    mov word [nb_bport], NB_BME
+    lea rax, [nb_bsip]          ; from any address and port, to port NB_BME
+    mov [nb_a], rax
+    lea rax, [nb_bsport]
+    mov [nb_a + 8], rax
+    lea rax, [nb_bhsz]
+    mov [nb_a + 16], rax
+    lea rax, [nb_bhdr]
+    mov [nb_a + 24], rax
+    lea rax, [nb_bbsz]
+    mov [nb_a + 32], rax
+    lea rax, [nb_bpay]
+    mov [nb_a + 40], rax
+    mov rcx, rbx
+    mov edx, 0x0007             ; any source address and port, any destination address
+    lea r8, [nb_bdip]
+    lea r9, [nb_bport]
+    mov rax, [rbx + PXE_UDPREAD]
+    call nb_call
+    test rax, rax
+    jnz .no
+    RESTORE
+    clc
+    ret
+.no:
+    RESTORE
+    stc
     ret
 
 ; RSI = a model name -> appended at RDI (RDI ends on the zero); CF=1 if it is
@@ -1409,6 +1631,30 @@ nb_ram        dq 0
 nb_ram_pg     dq 0
 nb_ram_h      dq 0
 nb_mlen       dq 0
+nb_bname      dq 0
+nb_boff       dq 0
+nb_bbuf       dq 0
+nb_bhsz       dq 0
+nb_bbsz       dq 0
+nb_breq       dd 0
+nb_bcount     dd 0
+nb_bneed      dd 0
+nb_bgot       dd 0
+nb_btries     dd 0
+nb_bport      dw 0
+nb_bsport     dw 0
+nb_bslow      db 0              ; TFTP for models (windows did not answer, or were slower)
+nb_bfast      db 0              ; windows for models (they were faster)
+align 8
+nb_t0         dq 0
+nb_tb         dq 0              ; time of the piece sent by windows
+align 8
+nb_bsip       times 16 db 0
+nb_bdip       times 16 db 0
+nb_bhdr       times 16 db 0
+nb_bpay       times NB_BPAY db 0
+align 8
+nb_bmap       times 2048 db 0
 nb_mtry       dd 0, 0
 nb_server     dd 0, 0, 0, 0     ; EFI_IP_ADDRESS (16 bytes)
 nb_ip         dd 0

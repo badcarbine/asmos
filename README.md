@@ -526,9 +526,13 @@ it finds the largest of `qwen3coder-q6k`, `-q4k`, `-q3k` and
 `qwen3coder.gguf` the Mac has that fits that PC's memory. It shows the name
 and size, plus the stick's model if there is one, and **asks before loading**:
 Y loads it from the Mac, N uses the stick's model (or loads nothing). The
-model comes over in 16 MB pieces by TFTP. In QEMU that took 82 s for 0.9 GB
-(11 MB/s), and a real network should be at least that fast. A stick is
-faster, so keep using a stick model where you have one.
+model comes over in 16 MB pieces, in one of two ways. TFTP waits for an answer
+after every 1.4 KB block, so it is far below gigabit speed. Windows (UDP port
+41231) send up to 256 packets before waiting, and the window grows while
+nothing is lost and halves when packets go missing. Which is faster depends on
+the PC's firmware and network card. AsmOS sends the first piece by windows and
+the second by TFTP, then uses the faster way for the rest. The Mac's log says
+which one won and the overall MB/s. A stick is still the fastest.
 
 How it works: the router still hands out addresses. The Mac answers only
 PXE requests from UEFI x64 PCs (proxy DHCP on ports 67 and 4011) and sends
@@ -543,8 +547,8 @@ FAT32 drive that has `\models` (or else `\programs`), and sends
 fetches `asmos/ram/<mac>.img` instead: runs of the drive image's non-zero 4 KB
 pages, put into memory and given a Block I/O protocol of AsmOS's own.
 `qwen.bin` asks for a model's size with `asmos/msize/<name>` and reads it as
-`asmos/m/<name>/<offset>/<length>`, through the `NET_SIZE` and `NET_READ`
-calls. Programs can send their
+`asmos/m/<name>/<offset>/<length>` (TFTP) or by windows (see `bulk_loop` in
+the server), through the `NET_SIZE` and `NET_READ` calls. Programs can send their
 own status lines with `NET_REPORT`. When started from the network, AsmOS also
 connects every controller first, because the firmware sets up only the network card on
 that path and the USB stick would otherwise be missing.
