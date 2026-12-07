@@ -32,7 +32,7 @@ HIST_N      equ 48              ; samples in the HUD graphs
 TOP_H       equ 40
 BOT_H       equ 26
 UI_M        equ 10              ; margin and gap between windows
-SAMPLE_MS   equ 500
+SAMPLE_MS   equ 1000
 
 ; colour numbers kept with each character (mapped to the look when drawn)
 K_TEXT      equ 0
@@ -313,7 +313,6 @@ eval_tok:
     or rax, rdx
     sub rax, rbx
     add [u_busy], rax
-    mov byte [u_top_dirty], 1
     pop rbx
     clc
     ret
@@ -1622,7 +1621,7 @@ tr_put:
     mov [rdi + rcx * 2], ax
     inc ecx
     mov [u_trlen], ecx
-    mov byte [u_chat_dirty], 1
+    mov byte [u_chat_part], 1   ; only the lines from the last one down
     call tr_wrap
     pop r8
     pop rdi
@@ -2433,6 +2432,18 @@ ui_periodic:
     call hist_push
     call sensors_read
     mov byte [u_top_dirty], 1
+    cmp byte [u_notice], 0      ; a header notice goes after 6 s
+    je .nn
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, [u_notice_t]
+    mov rcx, [q_hz]
+    imul rcx, rcx, 6
+    cmp rax, rcx
+    jb .nn
+    mov byte [u_chat_dirty], 1
+.nn:
     cmp dword [u_panel], P_HUD
     je .p
     cmp dword [u_panel], P_SYS
@@ -2502,9 +2513,16 @@ ui_redraw:
     mov byte [u_top_dirty], 0
 .c:
     cmp byte [u_chat_dirty], 0
-    je .p
+    je .part
     call draw_chat
     mov byte [u_chat_dirty], 0
+    mov byte [u_chat_part], 0
+    jmp .p
+.part:
+    cmp byte [u_chat_part], 0
+    je .p
+    call draw_chat_tail
+    mov byte [u_chat_part], 0
 .p:
     cmp byte [u_panel_dirty], 0
     je .r
@@ -2584,6 +2602,7 @@ ui_draw_all:
     api UI_FLUSH
     mov byte [u_top_dirty], 0
     mov byte [u_chat_dirty], 0
+    mov byte [u_chat_part], 0
     mov byte [u_panel_dirty], 0
     pop rbx
     ret
@@ -2976,7 +2995,6 @@ draw_chat_noflush:
     call kcolor
     mov r8d, eax
     call text
-    mov byte [u_chat_dirty], 1  ; (so it goes away on time)
 .nonote:
     call g_len_sb               ; right-aligned
     shl eax, 3
@@ -3004,6 +3022,9 @@ draw_chat_noflush:
     jns .top
     xor ebx, ebx
 .top:
+    mov [u_dtop], ebx           ; for draw_chat_tail
+    mov eax, [u_lnn]
+    mov [u_dlnn], eax
     mov r12d, [u_chat + 32]     ; y
     add r12d, 24
     xor r13d, r13d              ; rows drawn
@@ -3072,6 +3093,80 @@ draw_chat_noflush:
     pop r12
     pop rbx
     ret
+
+; Text was added at the end: draw only the last line shown before and the
+; new ones, and copy just those rows to the screen. Anything else (the view
+; moved, lines went away) redraws the whole window.
+draw_chat_tail:
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov ebx, [u_lnn]            ; first line in view, as in draw_chat_noflush
+    sub ebx, [u_scroll]
+    sub ebx, [u_rows]
+    jns .t
+    xor ebx, ebx
+.t:
+    cmp ebx, [u_dtop]
+    jne .all
+    mov eax, [u_lnn]
+    cmp eax, [u_dlnn]
+    jb .all
+    mov r14d, ebx               ; R14D = end: min(lines, top + rows)
+    add r14d, [u_rows]
+    cmp r14d, eax
+    jbe .e
+    mov r14d, eax
+.e:
+    mov r13d, [u_dlnn]          ; R13D = first line to draw: the old last one
+    mov [u_dlnn], eax
+    dec r13d
+    cmp r13d, ebx
+    jge .s
+    mov r13d, ebx
+.s:
+    cmp r13d, r14d
+    jge .done
+    mov r12d, r13d              ; R12D = its y
+    sub r12d, ebx
+    shl r12d, 4
+    add r12d, [u_chat + 32]
+    add r12d, 24
+    mov [u_ty], r12d
+    mov edi, [u_chat + 28]      ; clear those rows
+    mov esi, r12d
+    mov edx, [u_chat + 36]
+    mov ecx, r14d
+    sub ecx, r13d
+    shl ecx, 4
+    mov [u_th], ecx
+    mov r8d, [u_col + 20]
+    call rect
+    mov ebx, r13d
+.l:
+    call draw_line              ; line EBX at R12D
+    inc ebx
+    add r12d, 16
+    cmp ebx, r14d
+    jb .l
+    mov edi, [u_chat + 28]
+    mov esi, [u_ty]
+    mov edx, [u_chat + 36]
+    mov ecx, [u_th]
+    api UI_FLUSH
+.done:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+.all:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    jmp draw_chat
 
 ; Line EBX of the conversation at y = R12D, a run of characters per colour
 draw_line:
@@ -4354,6 +4449,12 @@ u_quit      db 0
 u_full      db 0
 u_top_dirty db 0
 u_chat_dirty db 0
+u_chat_part db 0
+align 4
+u_dtop dd 0
+u_dlnn dd 0
+u_ty dd 0
+u_th dd 0
 u_panel_dirty db 0
 u_tools     db 1
 u_warm      db 0

@@ -410,8 +410,13 @@ flush_rect:
 .row:
     push rsi
     push rdi
-    mov ecx, r8d
-    rep movsd
+    mov ecx, r8d                ; 8 bytes a time: half the bus writes
+    shr ecx, 1
+    rep movsq
+    test r8d, 1
+    jz .even
+    movsd
+.even:
     pop rdi
     pop rsi
     add rsi, [fb_pitch]
@@ -3418,6 +3423,7 @@ api_ui_flush:
     mov ecx, edx
     mov edx, r8d
     call end_draw
+    mov byte [defer_flush], 1   ; RECT and the rest keep drawing off screen
     RESTORE
     ret
 
