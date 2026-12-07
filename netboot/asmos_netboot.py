@@ -346,8 +346,8 @@ def dhcp_reply(req, msgtype, my_ip, style="file"):
         opt(97, req["opts"][97])
     if style == "file":
         opt(43, bytes([6, 1, 8, 255]))           # PXE: no boot server discovery, use the file
-    opt(66, my_ip.encode())
-    opt(67, BOOT_FILE.encode())
+    opt(66, my_ip.encode() + b"\0")             # zero-terminated: some firmware
+    opt(67, BOOT_FILE.encode() + b"\0")         # reads these as C strings
     opts.append(255)
     out = bytes(pkt) + bytes(opts)
     return out + bytes(max(0, 300 - len(out)))
@@ -466,7 +466,10 @@ def tftp_loop(state, sock):
 
 def tftp_send(state, req, addr):
     fields = req[2:].split(b"\0")
+    # some firmware (ThinkPads) reads the boot file option one byte too far
+    # and asks for "asmos/BOOTX64.EFI\xff": keep only the printable part
     name = fields[0].decode("latin-1", "replace")
+    name = name[:next((i for i, c in enumerate(name) if not " " <= c <= "~"), len(name))]
     opts = {}
     for i in range(2, len(fields) - 1, 2):
         opts[fields[i].decode("latin-1").lower()] = fields[i + 1].decode("latin-1")
