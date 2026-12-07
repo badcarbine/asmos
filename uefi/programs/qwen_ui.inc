@@ -184,6 +184,11 @@ ui_main:
 ; Forget the conversation: KV cache empty, the system prompt (tools) queued
 conv_reset:
     mov dword [q_pos], 0
+    mov dword [u_sysq], 0
+    cmp byte [u_tools], 0       ; no system prompt: its cache entries get reused
+    jne .t
+    mov byte [u_sysok], 0
+.t:
     mov dword [u_npend], 0
     mov dword [u_ipend], 0
     mov dword [u_turns], 0
@@ -192,9 +197,270 @@ conv_reset:
     je .r
     lea rsi, [s_sys_tools]
     call queue_text
+    mov eax, [u_npend]          ; the system prompt ends at this position
+    mov [u_sysq], eax
+    call sys_restore            ; read before (this run, or saved on the stick)?
+    jnc .done
     mov dword [u_state], ST_CLOSE
     mov byte [u_warm], 1
 .r:
+    ret
+.done:
+    mov dword [u_npend], 0
+    mov dword [u_ipend], 0
+    mov dword [u_sysq], 0
+    mov byte [u_top_dirty], 1
+    ret
+
+; The system prompt is in the queue (u_npend tokens from position 0). Its
+; KV cache entries never change once computed, so they are reused: still in
+; memory after /reset, or loaded from \qwen.kv on the stick (written after
+; the first warm-up). -> CF=0 and q_pos past the prompt if so.
+sys_restore:
+    push rsi
+    push rdi
+    push rcx
+    mov ecx, [u_npend]
+    test ecx, ecx
+    jz .no
+    cmp byte [u_sysok], 0
+    je .file
+    cmp ecx, [u_sysn]
+    je .have
+.file:
+    mov byte [u_sysok], 0
+    call kv_load
+    jc .no
+    mov ecx, [u_npend]
+    mov [u_sysn], ecx
+    mov byte [u_sysok], 1
+.have:
+    mov rsi, [q_toks]           ; the tokens, for the repetition penalty
+    mov rdi, [g_p_hist]
+    rep movsd
+    mov eax, [u_sysn]
+    mov [q_pos], eax
+    pop rcx
+    pop rdi
+    pop rsi
+    clc
+    ret
+.no:
+    pop rcx
+    pop rdi
+    pop rsi
+    stc
+    ret
+
+; -> RAX = a key for the model: file size and shape
+kv_key:
+    mov rax, [q_total]
+    mov rdx, 0x100000001B3
+    mov ecx, [g_kvrow]
+    xor rax, rcx
+    imul rax, rdx
+    mov ecx, [g_hp + HP_NLAYER]
+    xor rax, rcx
+    imul rax, rdx
+    mov ecx, [g_nvocab]
+    xor rax, rcx
+    imul rax, rdx
+    mov ecx, [g_hp + HP_NEMBD]
+    xor rax, rcx
+    imul rax, rdx
+    ret
+
+; RBX = file, R8 = buffer, RDX = bytes: read exactly that much -> CF=1 if not
+f_read:
+    push rdx
+    mov [q_tmp2], rdx
+    mov rcx, rbx
+    lea rdx, [q_tmp2]
+    mov rax, [rcx + F_READ]
+    call efi
+    pop rdx
+    test rax, rax
+    jnz .bad
+    cmp [q_tmp2], rdx
+    jne .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; RBX = file, R8 = buffer, RDX = bytes -> CF=1 if not all written
+f_write:
+    push rdx
+    mov [q_tmp2], rdx
+    mov rcx, rbx
+    lea rdx, [q_tmp2]
+    mov rax, [rcx + F_WRITE]
+    call efi
+    pop rdx
+    test rax, rax
+    jnz .bad
+    cmp [q_tmp2], rdx
+    jne .bad
+    clc
+    ret
+.bad:
+    stc
+    ret
+
+; \qwen.kv: 'QKV1', tokens (dd), model key (dq), the token ids, then for
+; each layer the K and V rows of those positions.
+; Load it if it matches the queued system prompt -> CF=0
+kv_load:
+    push rbx
+    push r12
+    push r13
+    lea r8, [w_kvfile]
+    mov qword [q_tmp2], 1       ; read
+    call cfg_open
+    jc .ret
+    mov rbx, [q_tmp]
+    lea r8, [u_kvhdr]
+    mov edx, 16
+    call f_read
+    jc .close
+    cmp dword [u_kvhdr], 'QKV1'
+    jne .bad
+    mov eax, [u_kvhdr + 4]
+    cmp eax, [u_npend]
+    jne .bad
+    call kv_key
+    cmp rax, [u_kvhdr + 8]
+    jne .bad
+    mov r12d, [u_npend]         ; the token ids, after the queue, compared
+    mov r8, [q_toks]
+    lea r8, [r8 + r12 * 4]
+    lea edx, [r12d * 4]
+    call f_read
+    jc .close
+    mov rsi, [q_toks]
+    lea rdi, [rsi + r12 * 4]
+    mov ecx, r12d
+    repe cmpsd
+    jne .bad
+    imul r12d, [g_kvrow]        ; R12 = bytes per layer half
+    xor r13d, r13d
+.l:
+    cmp r13d, [g_hp + HP_NLAYER]
+    jae .ok
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    mov rdx, r12
+    call f_read
+    jc .close
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    add r8, [g_kvhalf]
+    mov rdx, r12
+    call f_read
+    jc .close
+    inc r13d
+    jmp .l
+.ok:
+    mov rcx, rbx
+    mov rax, [rcx + F_CLOSE]
+    call efi
+    clc
+    jmp .ret
+.bad:
+    stc
+.close:
+    pushf
+    mov rcx, rbx
+    mov rax, [rcx + F_CLOSE]
+    call efi
+    popf
+    stc
+.ret:
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; Write \qwen.kv for the system prompt (u_sysn positions)
+kv_save:
+    push rbx
+    push r12
+    push r13
+    lea rsi, [s_kv_saving]
+    call notify.hdr
+    call ui_redraw
+    lea r8, [w_kvfile]          ; an old one: delete it first
+    mov qword [q_tmp2], 3
+    call cfg_open
+    jc .create
+    mov rcx, [q_tmp]
+    mov rax, [rcx + 24]
+    call efi
+.create:
+    lea r8, [w_kvfile]
+    mov rax, 0x8000000000000003
+    mov [q_tmp2], rax
+    call cfg_open
+    jc .fail
+    mov rbx, [q_tmp]
+    mov dword [u_kvhdr], 'QKV1'
+    mov eax, [u_sysn]
+    mov [u_kvhdr + 4], eax
+    call kv_key
+    mov [u_kvhdr + 8], rax
+    lea r8, [u_kvhdr]
+    mov edx, 16
+    call f_write
+    jc .bad
+    mov r12d, [u_sysn]
+    mov r8, [g_p_hist]
+    lea edx, [r12d * 4]
+    call f_write
+    jc .bad
+    imul r12d, [g_kvrow]
+    xor r13d, r13d
+.l:
+    cmp r13d, [g_hp + HP_NLAYER]
+    jae .done
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    mov rdx, r12
+    call f_write
+    jc .bad
+    mov r8, [g_kvlayer]
+    imul r8, r13
+    add r8, [g_p_kv]
+    add r8, [g_kvhalf]
+    mov rdx, r12
+    call f_write
+    jc .bad
+    inc r13d
+    jmp .l
+.done:
+    mov rcx, rbx
+    mov rax, [rcx + F_FLUSH]
+    call efi
+    mov rcx, rbx
+    mov rax, [rcx + F_CLOSE]
+    call efi
+    lea rsi, [s_kv_saved]
+    call notify.hdr
+    jmp .ret
+.bad:                           ; half written: don't leave it
+    mov rcx, rbx
+    mov rax, [rcx + 24]
+    call efi
+.fail:
+    lea rsi, [s_kv_fail]
+    call notify.hdr
+.ret:
+    pop r13
+    pop r12
+    pop rbx
     ret
 
 ; RSI = zero-terminated text: tokenize it onto the end of the queue
@@ -252,6 +518,13 @@ work_step:
     jb .feed
     cmp dword [u_state], ST_GEN
     je gen_step
+    cmp byte [u_kvsave], 0      ; the warm-up is done: keep it for next time
+    je .stall
+    cmp dword [u_state], ST_IDLE
+    jne .stall
+    mov byte [u_kvsave], 0
+    jmp kv_save
+.stall:
     mov ecx, 5000               ; nothing to do: 5 ms
     mov rax, [q_bs]
     mov rax, [rax + BS_STALL]
@@ -260,9 +533,23 @@ work_step:
 .feed:
     mov rdx, [q_toks]
     mov ecx, [rdx + rax * 4]
+    inc eax                     ; only the last queued token needs logits
+    cmp eax, [u_npend]
+    setb byte [ev_nologits]
     call eval_tok
+    mov byte [ev_nologits], 0
     jc .full
     inc dword [u_ipend]
+    mov eax, [u_sysq]           ; the end of the system prompt?
+    test eax, eax
+    jz .ns
+    cmp eax, [q_pos]
+    jne .ns
+    mov [u_sysn], eax
+    mov byte [u_sysok], 1
+    mov dword [u_sysq], 0
+    mov byte [u_kvsave], 1
+.ns:
     mov eax, [u_ipend]
     cmp eax, [u_npend]
     jb .r
@@ -4458,6 +4745,12 @@ u_th dd 0
 u_panel_dirty db 0
 u_tools     db 1
 u_warm      db 0
+u_sysok     db 0
+u_kvsave    db 0
+align 4
+u_sysq      dd 0
+u_sysn      dd 0
+u_kvhdr     times 16 db 0
 u_stop      db 0
 u_stopped   db 0
 u_cap       db 0
@@ -4585,6 +4878,10 @@ w_yes       db 'yes', 0
 w_no        db 'no', 0
 w_txt       db 'txt', 0
 w_cfg       dw __utf16__('\qwen.cfg'), 0
+w_kvfile    dw __utf16__('\qwen.kv'), 0
+s_kv_saving db 'Saving the warm-up to \qwen.kv, so the next start is quick...', 0
+s_kv_saved  db 'Warm-up saved to \qwen.kv: next time it loads in a moment.', 0
+s_kv_fail   db 'Could not save \qwen.kv (stick full or read-only?).', 0
 w_chatfile  dw __utf16__('\chat.txt'), 0
 w_codedir   dw __utf16__('\code'), 0
 w_codeblk   dw __utf16__('\code\block'), 0

@@ -3447,6 +3447,9 @@ llm_eval:                       ; ECX token, EDX position -> RAX logits
     inc r12d
     jmp .layer
 .final:
+    mov rax, [g_p_logits]
+    cmp byte [ev_nologits], 0   ; a prompt token whose logits nobody reads
+    jne .ret
     mov rcx, [g_p_xn]
     mov rdx, [g_p_x]
     mov r8, [g_gslots + SLOT]
@@ -4029,6 +4032,7 @@ g_wtotal    dq 0
 g_vmask     dq 0
 g_mmask     dq 0
 g_kvlayer   dq 0
+ev_nologits dq 0                ; (byte) 1: llm_eval skips the output layer
 g_kvhalf    dq 0
 g_hstride   dq 0
 g_dbg       dq 0

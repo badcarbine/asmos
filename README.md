@@ -339,8 +339,12 @@ it; a scheme chosen later is restored on the next run (`\qwen.cfg`).
 
 Keys: type and press Enter to send; Esc stops an answer; Tab moves the focus between the chat and the
 panel; F1-F4 pick the panel; PgUp/PgDn and the arrows scroll the side that has
-the focus. The system prompt is processed in the background while the
-dashboard is already up, so the first answer starts sooner.
+the focus. The system prompt (it describes the tools, about 450 tokens) is
+processed in the background while the dashboard is already up; once done,
+its KV cache is saved to `\qwen.kv` (about 45 MB) and loaded in a moment on
+later runs and after `/reset`, so only the first run waits for it. Delete the
+file to make it start over. Prompt tokens skip the output layer, except the
+last one.
 
 Commands: `/reset` forgets the conversation, `/clear` clears the screen,
 `/tools on|off`, `/theme NAME` (or `default`), `/save` writes the transcript to

@@ -1098,7 +1098,11 @@ chat:
     mov rax, [q_toks]
     mov ecx, [rax + rbx * 4]
     mov edx, [q_pos]
+    lea eax, [ebx + 1]          ; only the last prompt token needs logits
+    cmp eax, r13d
+    setb byte [ev_nologits]
     LLM llm_eval
+    mov byte [ev_nologits], 0
     test rax, rax
     jz .full
     mov [q_logits], rax
