@@ -204,6 +204,7 @@ registers except `RAX`:
 | `KEY_FULL` | like `KEY`, but returns scan code << 16 | character, so F1-F12, arrows and PgUp/PgDn can be told apart |
 | `THEME_LIST` | returns the schemes in `\programs\schemes` (`RAX` = entries of 320 bytes, path at 0, name at offset 264; `RDX` = count) |
 | `THEME_APPLY` | `RDI` = scheme path or 0 for AsmOS's look, `RSI` = scheme index (-1 = next); `RAX` = 0 and `RDX` = message, or `RAX` = error text |
+| `IMAGE_HANDLE` | `RAX` = AsmOS's UEFI image handle (the agent handle for `OpenProtocol`) |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
@@ -245,7 +246,8 @@ attached behind USB or storage controllers, which would need those drivers.
 ### Hardware survey for running a language model (`hwpoll`)
 
 `run /programs/hwpoll.bin` (or `run /programs/hwpoll.bin nobench` to skip
-the speed tests) collects what a program that runs a large language model on
+the speed tests, or `run /programs/hwpoll.bin net` for only the network part,
+which takes a few seconds) collects what a program that runs a large language model on
 the machine needs to know, and saves the full report to `\HWPOLL.TXT` at the
 root of the stick through the firmware's FAT driver. The report is saved again
 after every section, so it survives a hang. A short summary is shown on
@@ -257,14 +259,24 @@ screen:
 - the UEFI memory map, and how much memory a program can really allocate;
 - ACPI tables, PCI devices with their capabilities (power state, PCIe link,
   MSI). An NVIDIA GPU gets more detail: chip ID and BAR sizes;
+- network: the Ethernet and Wi-Fi chips on the PCI bus with their IDs, which
+  UEFI network protocols the firmware offers, and a live test of every
+  Ethernet port. hwpoll takes the port over from the firmware's own network
+  stack, starts it, sends a DHCP DISCOVER (asks the router for an address
+  offer, leases nothing), counts what it hears for 4 seconds, and hands the
+  port back. The verdict says whether AsmOS can use the port through the
+  firmware as it is, whether the BIOS network stack ("Network Stack", "PXE
+  Boot") needs turning on, or whether AsmOS needs its own driver for the
+  chip;
 - screen modes, disks (with a 64 MB read-speed test);
 - memory bandwidth and AVX2/FMA/int8 throughput, on one core and on all cores
   at once (through the firmware's MP Services);
 - a table of how Qwen3-Coder-30B-A3B fits: GGUF quantisations, KV cache for
   8K and 32K context, and an estimate of the best possible tokens per second.
 
-It turns AVX on (CR4.OSXSAVE and XCR0) when the CPU has it. It writes to a
-device in only one place: it sizes the NVIDIA GPU's BARs, with decoding
+It turns AVX on (CR4.OSXSAVE and XCR0) when the CPU has it. The network test
+sends two DHCP DISCOVER frames on each Ethernet port. It writes to a
+device in only one other place: it sizes the NVIDIA GPU's BARs, with decoding
 switched off, and skips that if the GPU drives the firmware's screen.
 
 ### A local coding assistant: Qwen3-Coder on the CPU (`qwen`)

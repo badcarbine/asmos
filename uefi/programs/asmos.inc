@@ -79,6 +79,8 @@ API_THEME_LIST   equ 208        ; -> RAX = scheme files found, RDX = count;
 API_THEME_APPLY  equ 216        ; RDI = scheme file path (0 = built-in look),
                                 ;   RSI = scheme number in it (-1 = next)
                                 ;   -> RAX = 0, RDX = its name; or RAX = error
+API_IMAGE_HANDLE equ 224        ; -> RAX = AsmOS's UEFI image handle (for
+                                ;   OpenProtocol's agent handle)
 
 %macro api 1
     call [r15 + API_%1]

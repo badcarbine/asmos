@@ -3365,6 +3365,10 @@ api_system_table:               ; -> RAX = UEFI system table
     mov rax, [systab]
     ret
 
+api_image_handle:               ; -> RAX = AsmOS's UEFI image handle
+    mov rax, [image_handle]
+    ret
+
 api_text_size:                  ; -> RAX = terminal columns, RDX = rows
     mov eax, [con_cols]
     mov edx, [con_rows]
@@ -14938,7 +14942,8 @@ api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_exit, api_clear_text, api_system_table, api_text_size
     dd api_load_file, api_alloc_dma, api_ui_desktop, api_ui_frame
     dd api_ui_bar, api_ui_text, api_ui_big, api_ui_flush
-    dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply, 0
+    dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply
+    dd api_image_handle, 0
 
 exc_vectors:
     dd 0, exc_stub_0

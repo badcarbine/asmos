@@ -3,6 +3,7 @@
 ;
 ;      run hwpoll.bin            everything (takes a minute or two)
 ;      run hwpoll.bin nobench    skip the speed tests
+;      run hwpoll.bin net        only the system name and the network (quick)
 ;
 ;  Collects what an AsmOS inference program needs to know about the machine
 ;  and saves it all to HWPOLL.TXT at the root of the USB stick (the report
@@ -14,6 +15,8 @@
 ;    * memory: the UEFI memory map and how much can really be allocated
 ;    * ACPI tables, PCI devices with their capabilities (the NVIDIA GPU in
 ;      more detail: power state, PCIe link, chip ID, BAR sizes)
+;    * network: Ethernet/Wi-Fi chips, the firmware's network protocols, and
+;      a live test on each Ethernet port (a DHCP DISCOVER to the router)
 ;    * screen modes, disks (with a read speed test)
 ;    * speed tests: memory bandwidth and AVX2/FMA throughput on one core and
 ;      on all cores at once (through the firmware's MP Services)
@@ -116,6 +119,12 @@ start:
     jne .a
     mov byte [do_bench], 0
 .a:
+    mov byte [net_only], 0
+    lea rdi, [w_net]
+    call arg_is
+    jne .a2
+    mov byte [net_only], 1
+.a2:
     mov rcx, REP_SIZE           ; report buffer
     call alloc_pages
     test rax, rax
@@ -137,6 +146,18 @@ start:
     call emits
     call emit
 
+    cmp byte [net_only], 0
+    je .full
+    lea rsi, [s_p_smbios]
+    call progress
+    call sec_smbios
+    call save
+    lea rsi, [s_p_net]
+    call progress
+    call sec_net
+    call save
+    jmp .report
+.full:
     lea rsi, [s_p_firmware]
     call progress
     call sec_firmware
@@ -162,6 +183,10 @@ start:
     lea rsi, [s_p_pci]
     call progress
     call sec_pci
+    call save
+    lea rsi, [s_p_net]
+    call progress
+    call sec_net
     call save
     lea rsi, [s_p_gop]
     call progress
@@ -189,6 +214,7 @@ start:
     call sec_model
     call save
 
+.report:
     mov dword [line_color], 0xFFD166
     call emits
     cmp byte [saved_ok], 0
@@ -3023,6 +3049,12 @@ out_devpath:
     je .cd
     cmp eax, 0x0110
     je .ctrl
+    cmp eax, 0x030B
+    je .macn
+    cmp eax, 0x030C
+    je .ip4n
+    cmp eax, 0x030D
+    je .ip6n
     shr eax, 8
     mov ecx, 2
     call out_hex
@@ -3056,6 +3088,15 @@ out_devpath:
     jmp .adv
 .usbc:
     OUT 'USBClass'
+    jmp .adv
+.macn:
+    OUT 'MAC'
+    jmp .adv
+.ip4n:
+    OUT 'IPv4'
+    jmp .adv
+.ip6n:
+    OUT 'IPv6'
     jmp .adv
 .nvme:
     OUT 'NVMe('
@@ -4186,6 +4227,7 @@ guid_acpi10:  GUID 0xeb9d2d30, 0x2d88, 0x11d3, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3
 w_bootfile   dw __utf16__('\EFI\BOOT\BOOTX64.EFI'), 0
 w_report     dw __utf16__('\HWPOLL.TXT'), 0
 w_nobench    db 'nobench', 0
+net_only     db 0
 hexd         db '0123456789ABCDEF'
 
 s_banner     db 'hwpoll: surveying this PC (the report goes to \HWPOLL.TXT)...', 10, 0
@@ -4345,3 +4387,5 @@ brand        times 52 db 0
 line         times LINE_MAX + 4 db 0
 align 16
 chunks       times MAX_CHUNKS * 2 dq 0
+
+%include "hwpoll_net.inc"
