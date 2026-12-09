@@ -15694,7 +15694,7 @@ s_gd_cam     db 'USB webcam viewer with live filters', 0
 s_gp_wifi    db 'wifi.bin', 0
 s_gd_wifi    db 'AR9462 Wi-Fi scanner, join, DHCP, ping', 0
 s_gp_hwinfo  db 'hwinfo.bin', 0
-s_gd_hwinfo  db 'CPU, SMBIOS, PCI and ACPI details', 0
+s_gd_hwinfo  db 'Hardware, drives and file systems report', 0
 s_gp_hello   db 'hello.bin', 0
 s_gd_hello   db 'Text and arguments example', 0
 s_gp_primes  db 'primes.bin', 0

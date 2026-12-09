@@ -1,100 +1,433 @@
 ; =============================================================================
-;  hwinfo.asm - show the computer's hardware: CPU, system details (SMBIOS),
-;  PCI devices and ACPI tables
-;
-;      run hwinfo.bin            everything
-;      run hwinfo.bin pci        only one section (cpu, smbios, pci or acpi)
-;
-;  Device names come from pci.ids, the PCI ID database (https://pci-ids.ucw.cz),
-;  read from the current folder, the root of the drive or /programs. Without
-;  it the numeric IDs are shown.
-;
-;  Everything here only reads hardware: PCI configuration space through the
-;  standard ports 0xCF8/0xCFC, the CPUID instruction, and the ACPI and SMBIOS
-;  tables the firmware left in memory.
+;  hwinfo.asm - everything about the PC's hardware, in one program
+;      run hwinfo.bin            everything (a minute or two, with speed tests)
+;      run hwinfo.bin nobench    everything but the speed tests
+;      run hwinfo.bin cpu        one readable section: cpu, smbios, pci, acpi
+;      run hwinfo.bin drives     disks, partitions and file systems only
+;      run hwinfo.bin survey     the detailed survey (the old hwpoll) only
+;  Whatever it shows is also saved to \HWINFO.TXT at the root of the USB stick
+;  AsmOS booted from, through the firmware's FAT driver (saved again after
+;  every section, so a hang still leaves a report). On screen:
+;    * CPU, system details (SMBIOS: model, BIOS, memory slots), PCI devices
+;      with names from pci.ids, ACPI tables (hwinfo_show.inc)
+;    * drives: every disk, its partition table (GPT or MBR), the file system
+;      in each partition, recognised from its data (FAT, exFAT, NTFS,
+;      BitLocker, ext2/3/4, XFS, Btrfs, LUKS, APFS, HFS+, ISO 9660, swap,
+;      LVM...), labels, drive models, and what AsmOS or the firmware can read
+;  In the report only (a summary on screen), the survey for running a large
+;  language model:
+;    * firmware, every SMBIOS structure, every CPUID leaf, caches, topology,
+;      frequencies, control registers, power/turbo MSRs (Intel)
+;    * the UEFI memory map and how much can really be allocated
+;    * ACPI tables, PCI capabilities (the NVIDIA GPU in more detail), screen
+;      modes, disk read speed
+;    * speed tests: memory bandwidth and AVX2/FMA throughput on one core and
+;      on all cores at once (through the firmware's MP Services)
+;    * how the target model, Qwen3-Coder-30B-A3B, fits in this machine
+;  It reads hardware and measures; the only things it changes are turning on
+;  AVX in the CPU (CR4.OSXSAVE / XCR0) when the CPU has it, and the report
+;  file. Disks are only read.
 ; =============================================================================
 %include "asmos.inc"
 
-LINE_MAX equ 400
+LINE_MAX     equ 600
+REP_SIZE     equ 4 * 1024 * 1024        ; report buffer
+BENCH_SIZE   equ 1024 * 1024 * 1024     ; memory used by the speed tests
+BENCH_SMALL  equ 256 * 1024 * 1024      ; ...if 1 GB can't be had
+MAX_CPUS     equ 256
+MAX_CHUNKS   equ 512
 
+; UEFI boot services
+BS_ALLOC_PAGES  equ 40
+BS_FREE_PAGES   equ 48
+BS_GET_MEMMAP   equ 56
+BS_ALLOC_POOL   equ 64
+BS_FREE_POOL    equ 72
+BS_HANDLE_PROT  equ 152
+BS_STALL        equ 248
+BS_LOCATE_HBUF  equ 312
+BS_LOCATE_PROT  equ 320
+
+M_CPU        equ 1                ; what to show (mode)
+M_PCI        equ 2
+M_ACPI       equ 4
+M_SMBIOS     equ 8
+M_SURVEY     equ 16
+M_DRIVES     equ 32
+
+%macro GUID 11
+    dd %1
+    dw %2, %3
+    db %4, %5, %6, %7, %8, %9, %10, %11
+%endmacro
+
+%macro PUSHALL 0
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    push rbp
+    push r8
+    push r9
+    push r10
+    push r11
+    push r12
+    push r13
+    push r14
+    push r15
+%endmacro
+%macro POPALL 0
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rbp
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+%endmacro
+
+; text of a line: OUT 'literal'
+%macro OUT 1
+    jmp %%skip
+%%s db %1, 0
+%%skip:
+    push rsi
+    lea rsi, [%%s]
+    call out_s
+    pop rsi
+%endmacro
+
+; ---- entry -------------------------------------------------------------------
+start:
+    mov [api_tab], r15
     mov [args], rsi
+    mov [entry_rsp], rsp
     api TEXT_SIZE
     mov [cols], eax
     sub edx, 2
     mov [page_rows], edx
+    api SYSTEM_TABLE
+    mov [st], rax
+    mov rbx, [rax + 96]
+    mov [bs], rbx
 
-    mov byte [want], 15         ; cpu | pci | acpi | smbios
+    mov byte [do_bench], 1
+    lea rax, [w_report]
+    mov [rep_name], rax
+    mov dword [mode], 63
     mov rsi, [args]
+.sp:
+    cmp byte [rsi], ' '
+    jne .w
+    inc rsi
+    jmp .sp
+.w:
     cmp byte [rsi], 0
-    je .go
+    je .a
+    lea rdi, [w_nobench]
+    call arg_is
+    jne .w1
+    mov byte [do_bench], 0
+    jmp .a
+.w1:
+    mov ebx, M_CPU
     lea rdi, [w_cpu]
     call arg_is
-    mov byte [want], 1
-    je .go
-    lea rdi, [w_pci]
-    call arg_is
-    mov byte [want], 2
-    je .go
-    lea rdi, [w_acpi]
-    call arg_is
-    mov byte [want], 4
-    je .go
+    je .set
+    mov ebx, M_SMBIOS
     lea rdi, [w_smbios]
     call arg_is
-    mov byte [want], 8
-    je .go
+    je .set
+    mov ebx, M_PCI
+    lea rdi, [w_pci]
+    call arg_is
+    je .set
+    mov ebx, M_ACPI
+    lea rdi, [w_acpi]
+    call arg_is
+    je .set
+    mov ebx, M_DRIVES
+    lea rdi, [w_drives]
+    call arg_is
+    je .set
+    mov ebx, M_SURVEY | M_DRIVES
+    lea rdi, [w_survey]
+    call arg_is
+    je .set
     lea rdi, [s_usage]
     api PUTS
     mov eax, 1
     ret
-.go:
-    test byte [want], 1
-    jz .no_cpu
-    call cpu_section
-.no_cpu:
-    test byte [want], 8
-    jz .no_smbios
-    call smbios_section
-.no_smbios:
-    test byte [want], 2
-    jz .no_pci
-    call pci_section
-.no_pci:
-    test byte [want], 4
-    jz .no_acpi
-    call acpi_section
-.no_acpi:
+.set:
+    mov [mode], ebx
+.a:
+    mov rcx, REP_SIZE           ; report buffer
+    call alloc_pages
+    test rax, rax
+    jnz .rep
+    lea rdi, [s_nomem]
+    api PUTS
+    mov eax, 1
+    ret
+.rep:
+    mov [rep_buf], rax
+    mov qword [rep_len], 0
+
+    lea rdi, [s_banner]
+    api PUTS
+    call find_volume            ; where the report goes
+
+    mov dword [line_color], 0xFFD166
+    OUT 'AsmOS hardware report (hwinfo)'
+    call emits
+
+    test byte [mode], M_CPU     ; the readable sections, on screen too
+    jz .s1
+    mov r15, [api_tab]
+    call hi_cpu_section
+    call save
+.s1:
+    test byte [mode], M_SMBIOS
+    jz .s2
+    mov r15, [api_tab]
+    call hi_smbios_section
+    call save
+.s2:
+    test byte [mode], M_PCI
+    jz .s3
+    mov r15, [api_tab]
+    call hi_pci_section
+    call save
+.s3:
+    test byte [mode], M_ACPI
+    jz .s4
+    mov r15, [api_tab]
+    call hi_acpi_section
+    call save
+.s4:
+    test byte [mode], M_SURVEY
+    jnz .survey
+    test byte [mode], M_DRIVES
+    jz .fin
+    mov byte [only_drives], 1   ; drives alone: no read-speed test
+    call sec_disks
+    call save
+    jmp .fin
+
+.survey:
+    call emits
+    mov dword [line_color], 0xFFD166
+    OUT 'Survey for running a language model (details in the report)'
+    call emits
+    lea rsi, [s_p_firmware]
+    call progress
+    call sec_firmware
+    call save
+    lea rsi, [s_p_smbios]
+    call progress
+    call sec_smbios
+    call save
+    lea rsi, [s_p_cpu]
+    call progress
+    call sec_cpu
+    call save
+    call sec_cregs
+    call save
+    lea rsi, [s_p_mem]
+    call progress
+    call sec_memmap
+    call save
+    lea rsi, [s_p_acpi]
+    call progress
+    call sec_acpi
+    call save
+    lea rsi, [s_p_pci]
+    call progress
+    call sec_pci
+    call save
+    lea rsi, [s_p_gop]
+    call progress
+    call sec_gop
+    call save
+    lea rsi, [s_p_disks]
+    call progress
+    call sec_disks
+    call save
+    lea rsi, [s_p_alloc]
+    call progress
+    call sec_alloc
+    call save
+    cmp byte [do_bench], 0
+    je .nobench
+    lea rsi, [s_p_bench1]
+    call progress
+    call sec_bench1
+    call save
+    lea rsi, [s_p_benchn]
+    call progress
+    call sec_benchn
+    call save
+.nobench:
+    call sec_model
+    call save
+
+.fin:
+    mov dword [line_color], 0xFFD166
+    call emits
+    cmp byte [saved_ok], 0
+    je .notsaved
+    OUT 'Full report saved to \HWINFO.TXT on the USB stick ('
+    mov rax, [rep_len]
+    call out_dec
+    OUT ' bytes).'
+    call emits
+    jmp .end
+.notsaved:
+    mov dword [line_color], 0xFF7070
+    OUT 'The report could not be saved: no writable FAT volume found.'
+    call emits
+.end:
+    mov rax, [rep_buf]
+    mov rcx, REP_SIZE
+    call free_pages
     xor eax, eax
     ret
 
-; ZF=1 if the argument at RSI is the word at RDI
+; RSI = arguments, RDI = word -> ZF=1 if the arguments are that word
 arg_is:
     push rsi
     push rdi
+.sp:
+    cmp byte [rsi], ' '
+    jne .l
+    inc rsi
+    jmp .sp
 .l:
     mov al, [rdi]
     test al, al
     jz .end
     mov ah, [rsi]
-    or ah, 0x20                 ; ignore case
+    or ah, 0x20
     cmp al, ah
-    jne .ret
+    jne .r
     inc rsi
     inc rdi
     jmp .l
 .end:
     mov al, [rsi]
-    test al, al
-    jz .ret
     cmp al, ' '
-.ret:
+    je .yes
+    test al, al
+.r:
     pop rdi
     pop rsi
     ret
+.yes:
+    xor al, al
+    jmp .r
 
-; =============================================================================
-;  Output: lines are built in a buffer, then printed and counted for paging
-; =============================================================================
+; RSI = message: a progress line on screen only
+progress:
+    push rax
+    push rdi
+    push r15
+    mov r15, [api_tab]
+    mov rdi, 0x8899AA
+    api COLOR
+    mov rdi, rsi
+    api PUTS
+    mov rdi, 0xD8DEE9
+    api COLOR
+    inc dword [lines]
+    pop r15
+    pop rdi
+    pop rax
+    ret
+
+; ---- UEFI calls ------------------------------------------------------------------
+; RAX = function, RCX, RDX, R8, R9 = arguments 1-4, R10 = 5th, R11 = 6th,
+; [efi_a7] = 7th. Returns RAX = status. RCX, RDX, R8-R11 are not kept.
+efi:
+    push rbp
+    mov rbp, rsp
+    and rsp, -16
+    sub rsp, 64
+    mov [rsp + 32], r10
+    mov [rsp + 40], r11
+    mov r10, [efi_a7]
+    mov [rsp + 48], r10
+    call rax
+    mov rsp, rbp
+    pop rbp
+    ret
+
+; RCX = bytes -> RAX = page-aligned memory (AllocateAnyPages), or 0
+alloc_pages:
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    lea r8, [rcx + 4095]
+    shr r8, 12
+    xor ecx, ecx                ; AllocateAnyPages
+    mov edx, 2                  ; EfiLoaderData
+    lea r9, [tmp_ptr]
+    mov rax, [bs]
+    mov rax, [rax + BS_ALLOC_PAGES]
+    call efi
+    test rax, rax
+    mov eax, 0
+    jnz .r
+    mov rax, [tmp_ptr]
+.r:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    ret
+
+; RAX = memory from alloc_pages, RCX = the same byte count
+free_pages:
+    test rax, rax
+    jz .r
+    push rax
+    push rcx
+    push rdx
+    push r8
+    push r9
+    push r10
+    push r11
+    lea rdx, [rcx + 4095]
+    shr rdx, 12
+    mov rcx, rax
+    mov rax, [bs]
+    mov rax, [rax + BS_FREE_PAGES]
+    call efi
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    pop rdx
+    pop rcx
+    pop rax
+.r:
+    ret
+
+; ---- output: lines go to the report; emits also puts them on screen ------------
 
 out_c:                          ; AL
     push rdx
@@ -123,33 +456,63 @@ out_s:                          ; RSI = zero-terminated string
 .l:
     lodsb
     test al, al
-    jz .done
+    jz .d
     call out_c
     jmp .l
-.done:
+.d:
     pop rsi
     pop rax
     ret
 
-out_name:                       ; RSI = text ending at a newline or zero
+out_chars:                      ; RSI, ECX bytes (stops at a zero; trims spaces)
+    push rax
+    push rcx
+    push rsi
+    push rdi
+    mov rdi, rsi
+    xor eax, eax
+.len:
+    cmp eax, ecx
+    jae .t
+    cmp byte [rdi + rax], 0
+    je .t
+    inc eax
+    jmp .len
+.t:
+    mov ecx, eax
+.trim:
+    test ecx, ecx
+    jz .d
+    cmp byte [rsi + rcx - 1], ' '
+    jne .c
+    dec ecx
+    jmp .trim
+.c:
+    lodsb
+    call out_c
+    loop .c
+.d:
+    pop rdi
+    pop rsi
+    pop rcx
+    pop rax
+    ret
+
+out_w:                          ; RSI = UTF-16 string (ASCII part shown)
     push rax
     push rsi
 .l:
-    lodsb
-    test al, al
-    jz .done
-    cmp al, 10
-    je .done
-    cmp al, 13
-    je .done
+    lodsw
+    test ax, ax
+    jz .d
     call out_c
     jmp .l
-.done:
+.d:
     pop rsi
     pop rax
     ret
 
-out_hex:                        ; RAX = value, ECX = digits (no prefix)
+out_hex:                        ; RAX, ECX digits
     push rax
     push rbx
     push rcx
@@ -176,7 +539,9 @@ out_hex:                        ; RAX = value, ECX = digits (no prefix)
     pop rax
     ret
 
-out_addr:                       ; RAX -> "0x" + at least 8 hex digits
+out_x:                          ; RAX -> "0x" + 8 or 16 hex digits
+    push rbx
+    push rax
     push rcx
     push rax
     mov al, '0'
@@ -185,81 +550,138 @@ out_addr:                       ; RAX -> "0x" + at least 8 hex digits
     call out_c
     pop rax
     mov ecx, 8
-    push rax
-    shr rax, 32
-    jz .short
+    mov rbx, rax
+    shr rbx, 32
+    jz .s
     mov ecx, 16
-    test eax, 0xFFFF0000
-    jnz .short
-    mov ecx, 12
-.short:
-    pop rax
+.s:
     call out_hex
     pop rcx
+    pop rax
+    pop rbx
     ret
 
-out_hex0x:                      ; RAX, ECX digits -> "0x...."
-    push rax
-    mov al, '0'
-    call out_c
-    mov al, 'x'
-    call out_c
-    pop rax
-    jmp out_hex
-
-out_dec:                        ; RAX = unsigned
+out_dec:                        ; RAX unsigned
     push rax
     push rbx
     push rcx
     push rdx
     mov ebx, 10
     xor ecx, ecx
-.div:
+.d:
     xor edx, edx
     div rbx
     push rdx
     inc ecx
     test rax, rax
-    jnz .div
-.out:
+    jnz .d
+.o:
     pop rax
     add al, '0'
     call out_c
-    loop .out
+    loop .o
     pop rdx
     pop rcx
     pop rbx
     pop rax
     ret
 
-out_chars:                      ; RSI = text, ECX = count (trailing spaces dropped)
+out_dec1:                       ; RAX = value in tenths -> "12.3"
+    push rax
+    push rdx
+    push rbx
+    xor edx, edx
+    mov ebx, 10
+    div rbx
+    call out_dec
+    mov al, '.'
+    call out_c
+    mov eax, edx
+    call out_dec
+    pop rbx
+    pop rdx
+    pop rax
+    ret
+
+out_size:                       ; RAX = bytes -> "512 KB", "16 MB", "31.8 GB"
+    push rax
+    push rdx
+    push rcx
+    cmp rax, 1024 * 1024
+    jae .mb
+    shr rax, 10
+    call out_dec
+    OUT ' KB'
+    jmp .r
+.mb:
+    mov rcx, 1024 * 1024 * 1024
+    cmp rax, rcx
+    jae .gb
+    shr rax, 20
+    call out_dec
+    OUT ' MB'
+    jmp .r
+.gb:
+    shr rax, 20                 ; MB -> tenths of GB
+    imul rax, rax, 10
+    xor edx, edx
+    mov ecx, 1024
+    div rcx
+    call out_dec1
+    OUT ' GB'
+.r:
+    pop rcx
+    pop rdx
+    pop rax
+    ret
+
+out_pad:                        ; pad the line with spaces to column ECX
+    push rax
+.l:
+    cmp [lpos], ecx
+    jae .d
+    mov al, ' '
+    call out_c
+    jmp .l
+.d:
+    pop rax
+    ret
+
+; the line -> report
+emit:
     push rax
     push rcx
-.trim:
-    test ecx, ecx
-    jz .done
-    cmp byte [rsi + rcx - 1], ' '
-    jne .copy
-    dec ecx
-    jmp .trim
-.copy:
     push rsi
-.l:
-    lodsb
-    call out_c
-    loop .l
+    push rdi
+    mov rdi, [rep_buf]
+    add rdi, [rep_len]
+    mov rax, [rep_len]
+    add rax, LINE_MAX + 2
+    cmp rax, REP_SIZE
+    jae .clr
+    lea rsi, [line]
+    mov ecx, [lpos]
+    add [rep_len], rcx
+    rep movsb
+    mov word [rdi], 0x0A0D      ; CR LF
+    add qword [rep_len], 2
+.clr:
+    mov dword [lpos], 0
+    mov dword [line_color], 0xD8DEE9
+    pop rdi
     pop rsi
-.done:
     pop rcx
     pop rax
     ret
 
-; Print the line (in colour line_color) and keep count for paging
-emit:
+; the line -> report and screen
+emits:
     push rax
     push rcx
     push rdx
     push rdi
+    push r15
+    mov r15, [api_tab]
     mov eax, [lpos]
     lea rdi, [line]
     mov byte [rdi + rax], 0
@@ -271,61 +693,678 @@ emit:
     api PUTC
     mov rdi, 0xD8DEE9
     api COLOR
-    mov dword [line_color], 0xD8DEE9
-    mov eax, [lpos]             ; a long line wraps over several rows
-    mov dword [lpos], 0
-    test eax, eax
-    jz .one
-    dec eax
+    mov eax, [lpos]
     xor edx, edx
     div dword [cols]
     inc eax
-    jmp .count
-.one:
-    mov eax, 1
-.count:
     add [lines], eax
     mov eax, [lines]
     cmp eax, [page_rows]
-    jb .done
-    lea rdi, [s_more]           ; full screen: wait for a key
+    jb .ok
+    cmp byte [no_pause], 0      ; q: stop pausing (the report still completes)
+    jne .ok
+    lea rdi, [s_more]
     api PUTS
     api GETKEY
     cmp al, 'q'
-    je .quit
+    jne .np
+    mov byte [no_pause], 1
+.np:
     api CLEAR_TEXT
     mov dword [lines], 0
-.done:
+.ok:
+    pop r15
     pop rdi
     pop rdx
     pop rcx
     pop rax
-    ret
-.quit:
-    mov rdi, 10
-    api PUTC
-    xor edi, edi
-    api EXIT
+    jmp emit
 
 title:                          ; RSI = section title
+    call emit
+    push rsi
     mov dword [line_color], 0xFFD166
+    OUT '==== '
+    pop rsi
     call out_s
+    OUT ' ===='
     jmp emit
+
+; ---- saving the report: through the firmware's own FAT driver -------------------
+
+; Find the volume we booted from (the one with \EFI\BOOT\BOOTX64.EFI), or
+; the first one, for the report
+find_volume:
+    PUSHALL
+    mov qword [vol_root], 0
+    mov ecx, 2                  ; ByProtocol
+    lea rdx, [guid_sfs]
+    xor r8d, r8d
+    lea r9, [tmp_n]
+    lea r10, [tmp_ptr]
+    mov rax, [bs]
+    mov rax, [rax + BS_LOCATE_HBUF]
+    call efi
+    test rax, rax
+    jnz .done
+    mov r12, [tmp_ptr]          ; handles
+    mov r13, [tmp_n]
+    xor r14d, r14d
+.h:
+    cmp r14, r13
+    jae .free
+    mov rcx, [r12 + r14 * 8]
+    lea rdx, [guid_sfs]
+    lea r8, [tmp_ptr2]
+    mov rax, [bs]
+    mov rax, [rax + BS_HANDLE_PROT]
+    call efi
+    test rax, rax
+    jnz .next
+    mov rcx, [tmp_ptr2]         ; OpenVolume
+    lea rdx, [tmp_root]
+    mov rax, [rcx + 8]
+    call efi
+    test rax, rax
+    jnz .next
+    cmp qword [vol_root], 0     ; the first volume, as a fallback
+    jne .test
+    mov rax, [tmp_root]
+    mov [vol_root], rax
+    mov rax, [r12 + r14 * 8]
+    mov [vol_handle], rax
+.test:
+    mov rcx, [tmp_root]         ; is the boot file here?
+    lea rdx, [tmp_file]
+    lea r8, [w_bootfile]
+    mov r9d, 1                  ; read
+    xor r10d, r10d
+    mov rax, [rcx + 8]
+    call efi
+    test rax, rax
+    jnz .next
+    mov rcx, [tmp_file]
+    mov rax, [rcx + 16]         ; Close
+    call efi
+    mov rax, [tmp_root]
+    mov [vol_root], rax
+    mov rax, [r12 + r14 * 8]
+    mov [vol_handle], rax
+    jmp .free
+.next:
+    inc r14
+    jmp .h
+.free:
+    mov rcx, r12
+    mov rax, [bs]
+    mov rax, [rax + BS_FREE_POOL]
+    call efi
+.done:
+    POPALL
+    ret
+
+; Write the whole report to \HWINFO.TXT (replacing it)
+save:
+    PUSHALL
+    mov rbx, [vol_root]
+    test rbx, rbx
+    jz .r
+    mov rcx, rbx                ; an old report: delete it first
+    lea rdx, [tmp_file]
+    mov r8, [rep_name]
+    mov r9d, 3                  ; read | write
+    xor r10d, r10d
+    mov rax, [rbx + 8]
+    call efi
+    test rax, rax
+    jnz .create
+    mov rcx, [tmp_file]
+    mov rax, [rcx + 24]         ; Delete (also closes)
+    call efi
+.create:
+    mov rcx, rbx
+    lea rdx, [tmp_file]
+    mov r8, [rep_name]
+    mov r9, 0x8000000000000003  ; create | read | write
+    xor r10d, r10d
+    mov rax, [rbx + 8]
+    call efi
+    test rax, rax
+    jnz .r
+    mov rax, [rep_len]
+    mov [tmp_n], rax
+    mov rcx, [tmp_file]
+    lea rdx, [tmp_n]
+    mov r8, [rep_buf]
+    mov rax, [rcx + 40]         ; Write
+    call efi
+    test rax, rax
+    jnz .close
+    mov byte [saved_ok], 1
+    mov rcx, [tmp_file]
+    mov rax, [rcx + 80]         ; Flush
+    call efi
+.close:
+    mov rcx, [tmp_file]
+    mov rax, [rcx + 16]
+    call efi
+.r:
+    POPALL
+    ret
+
+; =============================================================================
+;  Firmware
+; =============================================================================
+sec_firmware:
+    PUSHALL
+    lea rsi, [s_t_firmware]
+    call title
+    mov rbx, [st]
+    OUT 'Firmware vendor  '
+    mov rsi, [rbx + 24]
+    call out_w
+    OUT ', revision '
+    mov eax, [rbx + 32]
+    call out_x
+    call emit
+    OUT 'UEFI version     '
+    mov eax, [rbx + 8]
+    shr eax, 16
+    call out_dec
+    mov al, '.'
+    call out_c
+    movzx eax, word [rbx + 8]
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    call out_dec
+    test edx, edx
+    jz .v
+    mov al, '.'
+    call out_c
+    mov eax, edx
+    call out_dec
+.v:
+    call emit
+    OUT 'Configuration tables: '
+    mov rax, [rbx + 104]
+    call out_dec
+    call emit
+    mov rcx, [rbx + 104]
+    mov rsi, [rbx + 112]
+.ct:
+    test rcx, rcx
+    jz .ctd
+    push rcx
+    OUT '  '
+    call out_guid
+    OUT ' at '
+    mov rax, [rsi + 16]
+    call out_x
+    call emit
+    add rsi, 24
+    pop rcx
+    dec rcx
+    jmp .ct
+.ctd:
+    POPALL
+    ret
+
+out_guid:                       ; RSI = GUID
+    push rax
+    push rcx
+    push rdx
+    mov eax, [rsi]
+    mov ecx, 8
+    call out_hex
+    mov al, '-'
+    call out_c
+    movzx eax, word [rsi + 4]
+    mov ecx, 4
+    call out_hex
+    mov al, '-'
+    call out_c
+    movzx eax, word [rsi + 6]
+    call out_hex
+    mov al, '-'
+    call out_c
+    xor edx, edx
+.b:
+    movzx eax, byte [rsi + 8 + rdx]
+    mov ecx, 2
+    call out_hex
+    cmp edx, 1
+    jne .n
+    mov al, '-'
+    call out_c
+.n:
+    inc edx
+    cmp edx, 8
+    jb .b
+    pop rdx
+    pop rcx
+    pop rax
+    ret
+
+; RSI = GUID -> RAX = configuration table entry, CF=1 if missing
+find_config:
+    push rbx
+    push rcx
+    push rdi
+    mov rbx, [st]
+    mov rcx, [rbx + 104]
+    mov rdi, [rbx + 112]
+.l:
+    test rcx, rcx
+    jz .no
+    mov rax, [rdi]
+    cmp rax, [rsi]
+    jne .n
+    mov rax, [rdi + 8]
+    cmp rax, [rsi + 8]
+    jne .n
+    mov rax, [rdi + 16]
+    clc
+    jmp .r
+.n:
+    add rdi, 24
+    dec rcx
+    jmp .l
+.no:
+    stc
+.r:
+    pop rdi
+    pop rcx
+    pop rbx
+    ret
+
+; =============================================================================
+;  SMBIOS
+; =============================================================================
+sec_smbios:
+    PUSHALL
+    lea rsi, [s_t_smbios]
+    call title
+    lea rsi, [guid_smbios3]
+    call find_config
+    jnc .v3
+    lea rsi, [guid_smbios]
+    call find_config
+    jnc .v2
+    OUT 'No SMBIOS table.'
+    call emit
+    jmp .r
+.v3:
+    cmp dword [rax], '_SM3'
+    jne .bad
+    mov rdx, [rax + 16]
+    mov ecx, [rax + 12]
+    jmp .have
+.v2:
+    cmp dword [rax], '_SM_'
+    jne .bad
+    mov edx, [rax + 24]
+    movzx ecx, word [rax + 22]
+.have:
+    mov [smb_base], rdx
+    add rcx, rdx
+    mov [smb_end], rcx
+    mov rbx, rdx
+.s:
+    lea rax, [rbx + 4]
+    cmp rax, [smb_end]
+    ja .r
+    movzx ecx, byte [rbx + 1]
+    cmp ecx, 4
+    jb .r
+    cmp byte [rbx], 127
+    je .r
+    push rcx
+    call smb_one
+    pop rcx
+    lea rsi, [rbx + rcx]
+.z:
+    cmp rsi, [smb_end]
+    jae .r
+    cmp word [rsi], 0
+    je .zz
+    inc rsi
+    jmp .z
+.zz:
+    lea rbx, [rsi + 2]
+    jmp .s
+.bad:
+    OUT 'SMBIOS entry point not recognised.'
+    call emit
+.r:
+    POPALL
+    ret
+
+; ECX = offset of a string number in structure RBX -> RSI (or 0)
+smb_str:
+    push rax
+    push rcx
+    movzx eax, byte [rbx + 1]
+    cmp ecx, eax
+    jae .none
+    movzx ecx, byte [rbx + rcx]
+    test ecx, ecx
+    jz .none
+    movzx eax, byte [rbx + 1]
+    lea rsi, [rbx + rax]
+.l:
+    dec ecx
+    jz .found
+.sk:
+    cmp rsi, [smb_end]
+    jae .none
+    lodsb
+    test al, al
+    jnz .sk
+    cmp byte [rsi], 0
+    je .none
+    jmp .l
+.found:
+    pop rcx
+    pop rax
+    ret
+.none:
+    xor esi, esi
+    pop rcx
+    pop rax
+    ret
+
+; RSI = label, ECX = string offset: "label: string" if present
+smb_field:
+    push rsi
+    push rax
+    mov rax, rsi
+    call smb_str
+    test rsi, rsi
+    jz .r
+    push rsi
+    mov rsi, rax
+    call out_s
+    pop rsi
+    mov ecx, 64
+    call out_chars
+    call emit
+.r:
+    pop rax
+    pop rsi
+    ret
+
+smb_one:                        ; RBX = structure
+    movzx eax, byte [rbx]
+    cmp eax, 0
+    je .bios
+    cmp eax, 1
+    je .system
+    cmp eax, 2
+    je .board
+    cmp eax, 4
+    je .cpu
+    cmp eax, 16
+    je .array
+    cmp eax, 17
+    je .dimm
+    cmp eax, 22
+    je .battery
+    ret
+.bios:
+    lea rsi, [s_bios_vendor]
+    mov ecx, 4
+    call smb_field
+    lea rsi, [s_bios_ver]
+    mov ecx, 5
+    call smb_field
+    lea rsi, [s_bios_date]
+    mov ecx, 8
+    call smb_field
+    ret
+.system:
+    lea rsi, [s_sys_maker]
+    mov ecx, 4
+    call smb_field
+    lea rsi, [s_sys_product]
+    mov ecx, 5
+    call smb_str
+    test rsi, rsi
+    jz .s1
+    push rsi
+    lea rsi, [s_sys_product]
+    call out_s
+    pop rsi
+    mov ecx, 64
+    call out_chars
+    call emits                  ; the model name also goes on screen
+.s1:
+    lea rsi, [s_sys_version]
+    mov ecx, 6
+    call smb_field
+    lea rsi, [s_sys_sku]
+    mov ecx, 0x19
+    call smb_field
+    lea rsi, [s_sys_family]
+    mov ecx, 0x1A
+    call smb_field
+    ret
+.board:
+    lea rsi, [s_board]
+    mov ecx, 5
+    call smb_field
+    ret
+.cpu:
+    lea rsi, [s_cpu_socket]
+    mov ecx, 4
+    call smb_field
+    lea rsi, [s_cpu_ver]
+    mov ecx, 0x10
+    call smb_field
+    cmp byte [rbx + 1], 0x18
+    jb .r
+    OUT 'CPU speeds (SMBIOS)  max '
+    movzx eax, word [rbx + 0x14]
+    call out_dec
+    OUT ' MHz, current '
+    movzx eax, word [rbx + 0x16]
+    call out_dec
+    OUT ' MHz, external clock '
+    movzx eax, word [rbx + 0x12]
+    call out_dec
+    OUT ' MHz'
+    call emit
+    cmp byte [rbx + 1], 0x28
+    jb .r
+    OUT 'CPU cores (SMBIOS)  '
+    movzx eax, byte [rbx + 0x23]
+    call out_dec
+    OUT ' cores, '
+    movzx eax, byte [rbx + 0x24]
+    call out_dec
+    OUT ' enabled, '
+    movzx eax, byte [rbx + 0x25]
+    call out_dec
+    OUT ' threads'
+    call emit
+.r:
+    ret
+.array:
+    OUT 'Memory array: max capacity '
+    mov eax, [rbx + 7]
+    cmp eax, 0x80000000
+    jne .ak
+    cmp byte [rbx + 1], 0x17
+    jb .ak
+    mov rax, [rbx + 0x0F]       ; extended, in bytes
+    call out_size
+    jmp .ad
+.ak:
+    shl rax, 10
+    call out_size
+.ad:
+    OUT ', '
+    movzx eax, word [rbx + 0x0D]
+    call out_dec
+    OUT ' slots'
+    call emit
+    ret
+.dimm:
+    OUT 'Memory module '
+    mov ecx, 0x10
+    call smb_str
+    test rsi, rsi
+    jz .d0
+    mov ecx, 32
+    call out_chars
+.d0:
+    OUT ': '
+    movzx eax, word [rbx + 0x0C]
+    test eax, eax
+    jz .empty
+    cmp eax, 0xFFFF
+    je .unk
+    cmp eax, 0x7FFF
+    jne .dsz
+    mov eax, [rbx + 0x1C]       ; extended size in MB
+    shl rax, 20
+    jmp .dshow
+.dsz:
+    test eax, 0x8000            ; KB units
+    jz .dmb
+    and eax, 0x7FFF
+    shl rax, 10
+    jmp .dshow
+.dmb:
+    shl rax, 20
+.dshow:
+    add [mem_smbios], rax
+    call out_size
+    OUT ', type '
+    movzx eax, byte [rbx + 0x12]
+    lea rsi, [memtypes]
+    call lookup
+    OUT ', '
+    movzx eax, word [rbx + 0x15]
+    call out_dec
+    OUT ' MT/s'
+    cmp byte [rbx + 1], 0x22
+    jb .dpart
+    OUT ' (running at '
+    movzx eax, word [rbx + 0x20]
+    call out_dec
+    OUT ')'
+    cmp byte [rbx + 1], 0x1C
+    jb .dpart
+    OUT ', rank '
+    movzx eax, byte [rbx + 0x1B]
+    and eax, 15
+    call out_dec
+    OUT ', width '
+    movzx eax, word [rbx + 0x0A]
+    call out_dec
+    OUT ' bit'
+.dpart:
+    lea rsi, [s_by]
+    call out_s
+    mov ecx, 0x17
+    call smb_str
+    test rsi, rsi
+    jz .dp2
+    mov ecx, 24
+    call out_chars
+.dp2:
+    mov al, ' '
+    call out_c
+    mov ecx, 0x1A
+    call smb_str
+    test rsi, rsi
+    jz .demit
+    mov ecx, 32
+    call out_chars
+.demit:
+    call emits
+    ret
+.empty:
+    OUT 'empty'
+    call emit
+    ret
+.unk:
+    OUT 'unknown size'
+    call emit
+    ret
+.battery:
+    lea rsi, [s_battery]
+    mov ecx, 5
+    call smb_field
+    ret
+
+; EAX = index into a list of zero-terminated names at RSI (ends with an
+; empty name): print it, or the number
+lookup:
+    push rax
+    push rcx
+    push rsi
+    mov ecx, eax
+.l:
+    cmp byte [rsi], 0
+    je .num
+    test ecx, ecx
+    jz .found
+.sk:
+    lodsb
+    test al, al
+    jnz .sk
+    dec ecx
+    jmp .l
+.found:
+    call out_s
+    jmp .r
+.num:
+    pop rsi
+    pop rcx
+    pop rax
+    push rax
+    push rcx
+    push rsi
+    call out_dec
+.r:
+    pop rsi
+    pop rcx
+    pop rax
+    ret
 
 ; =============================================================================
 ;  CPU
 ; =============================================================================
-cpu_section:
+%macro CPUID2 2                 ; leaf, subleaf -> EAX..EDX
+    mov eax, %1
+    mov ecx, %2
+    cpuid
+%endmacro
+
+sec_cpu:
+    PUSHALL
     lea rsi, [s_t_cpu]
     call title
-    mov eax, 0x80000000         ; brand string (leaves 0x80000002-4)
-    cpuid
-    cmp eax, 0x80000004
-    jb .no_brand
+    CPUID2 0, 0                 ; vendor
+    mov [cpu_max], eax
+    mov [vendor], ebx
+    mov [vendor + 4], edx
+    mov [vendor + 8], ecx
+    CPUID2 0x80000000, 0
+    mov [cpu_xmax], eax
+    OUT 'Vendor     '
+    lea rsi, [vendor]
+    call out_s
+    call emit
+    cmp dword [cpu_xmax], 0x80000004
+    jb .nobrand
     lea rdi, [brand]
     mov esi, 0x80000002
-.brand:
+.br:
     mov eax, esi
+    xor ecx, ecx
     cpuid
     mov [rdi], eax
     mov [rdi + 4], ebx
@@ -334,2048 +1373,4269 @@ cpu_section:
     add rdi, 16
     inc esi
     cmp esi, 0x80000004
-    jbe .brand
-    lea rsi, [s_indent]
-    call out_s
+    jbe .br
     lea rsi, [brand]
-.skip:
+.bsp:
     cmp byte [rsi], ' '
-    jne .print
+    jne .bname
     inc rsi
-    jmp .skip
-.print:
+    jmp .bsp
+.bname:
+    mov [brand_p], rsi
+    OUT 'CPU        '
     call out_s
-    call emit
-.no_brand:
-    xor eax, eax                ; vendor
-    cpuid
-    mov [vendor], ebx
-    mov [vendor + 4], edx
-    mov [vendor + 8], ecx
-    lea rsi, [s_cpu_vendor]
-    call out_s
-    lea rsi, [vendor]
-    call out_s
-    mov eax, 1                  ; family / model / stepping
-    cpuid
-    mov r8d, eax
-    mov r9d, ebx
-    mov r10d, ecx
-    mov r11d, edx
-    mov eax, r8d
-    shr eax, 8
-    and eax, 15
-    mov r12d, eax               ; family
-    mov eax, r8d
-    shr eax, 4
-    and eax, 15
-    mov r13d, eax               ; model
-    cmp r12d, 15
-    jne .not15
-    mov eax, r8d
-    shr eax, 20
-    and eax, 0xFF
-    add r12d, eax
-.not15:
-    cmp r12d, 6
-    jb .model_done
-    mov eax, r8d
-    shr eax, 16
-    and eax, 15
-    shl eax, 4
-    add r13d, eax
-.model_done:
-    lea rsi, [s_family]
-    call out_s
-    mov eax, r12d
+    call emits
+.nobrand:
+    CPUID2 1, 0
+    mov [f1_eax], eax
+    mov [f1_ebx], ebx
+    mov [f1_ecx], ecx
+    mov [f1_edx], edx
+    OUT 'Signature  family '
+    mov eax, [f1_eax]           ; display family/model
+    mov ecx, eax
+    shr ecx, 8
+    and ecx, 15
+    mov edx, eax
+    shr edx, 20
+    and edx, 0xFF
+    cmp ecx, 15
+    jne .fam
+    add ecx, edx
+.fam:
+    mov eax, ecx
     call out_dec
-    lea rsi, [s_model]
-    call out_s
-    mov eax, r13d
-    call out_dec
-    lea rsi, [s_stepping]
-    call out_s
-    mov eax, r8d
+    OUT ', model '
+    mov eax, [f1_eax]
+    mov ecx, eax
+    shr ecx, 4
+    and ecx, 15
+    mov edx, eax
+    shr edx, 12
+    and edx, 0xF0
+    or ecx, edx
+    mov eax, ecx
+    mov ecx, 2
+    OUT '0x'
+    call out_hex
+    OUT ', stepping '
+    mov eax, [f1_eax]
     and eax, 15
     call out_dec
     call emit
-    bt r11d, 28                 ; logical processors per package
-    jnc .no_count
-    lea rsi, [s_threads]
-    call out_s
-    mov eax, r9d
-    shr eax, 16
-    and eax, 0xFF
-    call out_dec
-    call emit
-.no_count:
-    lea rsi, [s_features]       ; a few well-known features
-    call out_s
-    lea rbx, [feat1]
-.f1:
-    movzx ecx, byte [rbx]
-    cmp ecx, 0xFF
-    je .f1_done
-    movzx edx, byte [rbx + 1]   ; 0 = EDX, 1 = ECX
-    mov eax, r11d
-    test edx, edx
-    jz .reg
-    mov eax, r10d
-.reg:
+    test dword [f1_ecx], 1 << 31
+    jz .nohv
+    mov byte [hypervisor], 1
+    OUT 'Running under a hypervisor (virtual machine).'
+    call emits
+.nohv:
+    mov dword [f7_ebx], 0
+    mov dword [f7_ecx], 0
+    mov dword [f7_edx], 0
+    cmp dword [cpu_max], 7
+    jb .no7
+    CPUID2 7, 0
+    mov [f7_ebx], ebx
+    mov [f7_ecx], ecx
+    mov [f7_edx], edx
+    CPUID2 7, 1
+    mov [f71_eax], eax
+.no7:
+    CPUID2 0x80000001, 0
+    mov [x1_ecx], ecx
+    mov [x1_edx], edx
+    mov dword [x7_edx], 0
+    cmp dword [cpu_xmax], 0x80000007
+    jb .nox7
+    CPUID2 0x80000007, 0
+    mov [x7_edx], edx
+.nox7:
+    ; features
+    OUT 'Features   '
+    lea rbx, [features]
+.feat:
+    movzx eax, byte [rbx]       ; register selector, 0xFF = end
+    cmp eax, 0xFF
+    je .feat_done
+    lea rsi, [feat_regs]
+    mov eax, [rsi + rax * 4]    ; RVA of the register copy
+    lea rsi, [start - 8]        ; program base (the header is 8 bytes)
+    mov eax, [rsi + rax]
+    movzx ecx, byte [rbx + 1]
     bt eax, ecx
-    jnc .f1_next
+    jnc .fnext
     lea rsi, [rbx + 2]
     call out_s
     mov al, ' '
     call out_c
-.f1_next:
-    add rbx, 10
-    jmp .f1
-.f1_done:
-    xor eax, eax
+    cmp dword [lpos], 100
+    jb .fnext
+    call emit
+    OUT '           '
+.fnext:
+    lea rsi, [rbx + 2]          ; skip to the next entry
+.fz:
+    lodsb
+    test al, al
+    jnz .fz
+    mov rbx, rsi
+    jmp .feat
+.feat_done:
+    call emit
+    ; the ones that matter for inference, on screen
+    OUT 'Vector     '
+    test dword [f1_ecx], 1 << 28
+    jz .v1
+    OUT 'AVX '
+.v1:
+    test dword [f7_ebx], 1 << 5
+    jz .v2
+    OUT 'AVX2 '
+    mov byte [has_avx2], 1
+.v2:
+    test dword [f1_ecx], 1 << 12
+    jz .v3
+    OUT 'FMA '
+    mov byte [has_fma], 1
+.v3:
+    test dword [f1_ecx], 1 << 29
+    jz .v4
+    OUT 'F16C '
+.v4:
+    test dword [f7_ebx], 1 << 16
+    jz .v5
+    OUT 'AVX-512F '
+.v5:
+    test dword [f7_ecx], 1 << 11
+    jz .v6
+    OUT 'AVX512-VNNI '
+.v6:
+    test dword [f71_eax], 1 << 4
+    jz .v7
+    OUT 'AVX-VNNI '
+.v7:
+    test dword [f7_edx], 1 << 24
+    jz .v8
+    OUT 'AMX '
+.v8:
+    test dword [x7_edx], 1 << 8
+    jz .v9
+    OUT '(invariant TSC)'
+.v9:
+    call emits
+    test dword [f1_ecx], 1 << 28
+    jz .noavx
+    mov byte [has_avx], 1
+.noavx:
+    ; caches (leaf 4)
+    cmp dword [cpu_max], 4
+    jb .nocache
+    xor r12d, r12d
+.cache:
+    mov eax, 4
+    mov ecx, r12d
     cpuid
+    mov r8d, eax
+    and eax, 31
+    jz .nocache
+    OUT 'Cache      L'
+    mov eax, r8d
+    shr eax, 5
+    and eax, 7
+    call out_dec
+    mov al, ' '
+    call out_c
+    mov eax, r8d
+    and eax, 31
+    lea rsi, [cachetypes]
+    call lookup
+    OUT ' '
+    mov r9d, ebx                ; size = ways * partitions * line * sets
+    shr r9d, 22
+    inc r9d
+    mov r10d, ebx
+    shr r10d, 12
+    and r10d, 0x3FF
+    inc r10d
+    mov r11d, ebx
+    and r11d, 0xFFF
+    inc r11d
+    inc ecx
+    mov eax, r9d
+    imul eax, r10d
+    imul eax, r11d
+    imul rax, rcx
+    call out_size
+    OUT ', '
+    mov eax, r9d
+    call out_dec
+    OUT '-way, '
+    mov eax, r11d
+    call out_dec
+    OUT ' B lines, shared by '
+    mov eax, r8d
+    shr eax, 14
+    and eax, 0xFFF
+    inc eax
+    call out_dec
+    OUT ' threads'
+    call emit
+    inc r12d
+    cmp r12d, 16
+    jb .cache
+.nocache:
+    ; topology (leaf 0xB)
+    mov dword [threads_core], 1
+    mov dword [threads_pkg], 1
+    cmp dword [cpu_max], 0xB
+    jb .notopo
+    xor r12d, r12d
+.topo:
+    mov eax, 0xB
+    mov ecx, r12d
+    cpuid
+    mov edx, ecx
+    shr edx, 8
+    and edx, 0xFF
+    jz .topo_done
+    and ebx, 0xFFFF
+    cmp edx, 1
+    jne .t2
+    mov [threads_core], ebx
+.t2:
+    cmp edx, 2
+    jne .t3
+    mov [threads_pkg], ebx
+.t3:
+    inc r12d
+    cmp r12d, 8
+    jb .topo
+.topo_done:
+    OUT 'Topology   '
+    mov eax, [threads_pkg]
+    xor edx, edx
+    mov ecx, [threads_core]
+    test ecx, ecx
+    jz .notopo
+    div ecx
+    call out_dec
+    OUT ' cores x '
+    mov eax, [threads_core]
+    call out_dec
+    OUT ' threads = '
+    mov eax, [threads_pkg]
+    call out_dec
+    OUT ' logical processors (per package)'
+    call emits
+.notopo:
+    ; frequencies
+    cmp dword [cpu_max], 0x15
+    jb .no15
+    CPUID2 0x15, 0
+    test eax, eax
+    jz .no15
+    test ebx, ebx
+    jz .no15
+    OUT 'TSC ratio  '
+    push rcx
+    push rax
+    mov eax, ebx
+    call out_dec
+    mov al, '/'
+    call out_c
+    pop rax
+    call out_dec
+    OUT ', crystal '
+    pop rax
+    call out_dec
+    OUT ' Hz'
+    call emit
+.no15:
+    cmp dword [cpu_max], 0x16
+    jb .no16
+    CPUID2 0x16, 0
+    test eax, eax
+    jz .no16
+    mov [mhz_base], eax
+    mov [mhz_max], ebx
+    OUT 'Frequency  base '
+    call out_dec
+    OUT ' MHz, max (turbo) '
+    mov eax, [mhz_max]
+    call out_dec
+    OUT ' MHz, bus '
+    mov eax, ecx
+    call out_dec
+    OUT ' MHz (CPUID 0x16)'
+    call emits
+.no16:
+    call measure_tsc
+    OUT 'TSC        '
+    mov rax, [tsc_hz]
+    xor edx, edx
+    mov ecx, 1000000
+    div rcx
+    call out_dec
+    OUT ' MHz (measured against the firmware timer)'
+    call emits
+    ; raw CPUID dump
+    call emit
+    OUT 'Raw CPUID (leaf.subleaf: eax ebx ecx edx):'
+    call emit
+    xor r12d, r12d
+.raw:
+    cmp r12d, [cpu_max]
+    ja .rawx
+    call cpuid_leaf
+    inc r12d
+    jmp .raw
+.rawx:
+    mov r12d, 0x80000000
+.rawx2:
+    cmp r12d, [cpu_xmax]
+    ja .rawdone
+    cmp r12d, 0x80000020
+    ja .rawdone
+    call cpuid_leaf
+    inc r12d
+    jmp .rawx2
+.rawdone:
+    POPALL
+    ret
+
+; R12D = leaf: print it (with subleaves for the leaves that have them)
+cpuid_leaf:
+    push r13
+    xor r13d, r13d
+    mov r14d, 1
+    mov eax, r12d
+    cmp eax, 4
+    je .multi
     cmp eax, 7
-    jb .feat_end
-    mov eax, 7
-    xor ecx, ecx
+    je .multi
+    cmp eax, 0xB
+    je .multi
+    cmp eax, 0xD
+    je .multi
+    cmp eax, 0xF
+    je .multi
+    cmp eax, 0x10
+    je .multi
+    cmp eax, 0x12
+    je .multi
+    cmp eax, 0x14
+    je .multi
+    cmp eax, 0x17
+    je .multi
+    cmp eax, 0x18
+    je .multi
+    cmp eax, 0x1F
+    je .multi
+    jmp .l
+.multi:
+    mov r14d, 32
+.l:
+    mov eax, r12d
+    mov ecx, r13d
     cpuid
-    bt ebx, 5
-    jnc .no_avx2
-    lea rsi, [s_avx2]
-    call out_s
-.no_avx2:
-    bt ebx, 16
-    jnc .feat_end
-    lea rsi, [s_avx512]
-    call out_s
-.feat_end:
-    call emit
-    bt r10d, 31                 ; hypervisor present
-    jnc .done
-    lea rsi, [s_vm]
-    call out_s
-    call emit
-.done:
-    jmp emit                    ; blank line
-
-; =============================================================================
-;  PCI
-; =============================================================================
-
-; EAX = bus << 16 | device << 11 | function << 8 | offset -> EAX = dword
-cfg_read:
+    test r13d, r13d             ; subleaves: only those with something in them
+    jz .show
+    cmp r12d, 0xB
+    je .topo
+    cmp r12d, 0x1F
+    jne .any
+.topo:
+    test ecx, 0xFF00            ; level type 0: no more levels
+    jnz .show
+    jmp .next
+.any:
+    mov r8d, eax
+    or r8d, ebx
+    or r8d, ecx
+    or r8d, edx
+    jz .next
+.show:
     push rdx
-    pushfq
-    cli                         ; the address/data port pair must not be split
-    and eax, 0x00FFFFFC
+    push rcx
+    push rbx
+    push rax
+    OUT '  '
+    mov eax, r12d
+    mov ecx, 8
+    call out_hex
+    mov al, '.'
+    call out_c
+    mov eax, r13d
+    mov ecx, 2
+    call out_hex
+    mov al, ':'
+    call out_c
+    mov r8d, 4
+.reg:
+    mov al, ' '
+    call out_c
+    pop rax
+    mov ecx, 8
+    call out_hex
+    dec r8d
+    jnz .reg
+    call emit
+.next:
+    inc r13d
+    cmp r13d, r14d
+    jb .l
+    pop r13
+    ret
+
+; tsc_hz = TSC ticks per second, timed against a 250 ms firmware stall
+measure_tsc:
+    PUSHALL
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r12, rax
+    mov ecx, 250000
+    mov rax, [bs]
+    mov rax, [rax + BS_STALL]
+    call efi
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r12
+    shl rax, 2
+    mov [tsc_hz], rax
+    POPALL
+    ret
+
+; =============================================================================
+;  Control registers and model-specific registers
+; =============================================================================
+sec_cregs:
+    PUSHALL
+    lea rsi, [s_t_cregs]
+    call title
+    OUT 'CR0 '
+    mov rax, cr0
+    call out_x
+    OUT '  CR4 '
+    mov rax, cr4
+    mov [cr4_before], rax
+    call out_x
+    OUT '  EFER '
+    mov ecx, 0xC0000080
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    call out_x
+    call emit
+    cmp byte [has_avx], 0
+    je .noavx
+    test dword [f1_ecx], 1 << 26    ; XSAVE
+    jz .noavx
+    mov rax, cr4
+    test eax, 1 << 18
+    jnz .xcr
+    or eax, 1 << 18             ; OSXSAVE, so XGETBV/XSETBV work
+    mov cr4, rax
+    OUT 'CR4.OSXSAVE was off: turned on.'
+    call emit
+.xcr:
+    xor ecx, ecx
+    xgetbv
+    mov [xcr0_before], eax
+    OUT 'XCR0 '
+    call out_x
+    mov ecx, eax
+    and ecx, 7
+    cmp ecx, 7
+    je .on
+    or eax, 7                   ; x87 + SSE + AVX state
+    xor edx, edx
+    xor ecx, ecx
+    xsetbv
+    OUT ' -> AVX state turned on'
+.on:
+    call emit
+    mov byte [avx_on], 1
+    OUT 'AVX instructions are usable (CR4.OSXSAVE and XCR0 set).'
+    call emits
+.noavx:
+    ; Intel power/turbo registers (not in a virtual machine: they may not exist)
+    cmp dword [vendor], 'Genu'
+    jne .r
+    cmp byte [hypervisor], 0
+    jne .r
+    lea rbx, [msr_list]
+.m:
+    mov ecx, [rbx]
+    test ecx, ecx
+    jz .decode
+    OUT 'MSR '
+    mov eax, ecx
+    mov ecx, 3
+    call out_hex
+    mov al, ' '
+    call out_c
+    lea rsi, [rbx + 4]
+    call out_s
+    mov ecx, 34
+    call out_pad
+    mov ecx, [rbx]
+    rdmsr
+    shl rdx, 32
+    or rax, rdx
+    mov ecx, [rbx]
+    cmp ecx, 0xCE
+    jne .m1
+    mov [msr_platform], rax
+.m1:
+    cmp ecx, 0x198
+    jne .m2
+    mov [msr_perfstat], rax
+.m2:
+    cmp ecx, 0x1AD
+    jne .m3
+    mov [msr_turbo], rax
+.m3:
+    cmp ecx, 0x1A0
+    jne .m4
+    mov [msr_misc], rax
+.m4:
+    mov ecx, 16
+    call out_hex
+    call emit
+    lea rsi, [rbx + 4]
+.mz:
+    lodsb
+    test al, al
+    jnz .mz
+    mov rbx, rsi
+    jmp .m
+.decode:
+    OUT 'Ratios     max non-turbo '
+    mov rax, [msr_platform]
+    shr rax, 8
+    and eax, 0xFF
+    imul eax, 100
+    call out_dec
+    OUT ' MHz, now '
+    mov rax, [msr_perfstat]
+    shr rax, 8
+    and eax, 0xFF
+    imul eax, 100
+    call out_dec
+    OUT ' MHz, 1-core turbo '
+    mov rax, [msr_turbo]
+    and eax, 0xFF
+    imul eax, 100
+    call out_dec
+    OUT ' MHz, all-core turbo '
+    mov rax, [msr_turbo]        ; the group for the most cores that is set
+    mov ecx, 7
+.tc:
+    mov rdx, rax
+    shl ecx, 3
+    shr rdx, cl
+    shr ecx, 3
+    and edx, 0xFF
+    jnz .tg
+    dec ecx
+    jns .tc
+.tg:
+    imul eax, edx, 100
+    call out_dec
+    OUT ' MHz'
+    call emits
+    OUT 'Turbo      '
+    mov rax, [msr_misc]
+    bt rax, 38
+    jc .toff
+    OUT 'allowed (IA32_MISC_ENABLE bit 38 clear)'
+    jmp .te
+.toff:
+    OUT 'disabled by the firmware (IA32_MISC_ENABLE bit 38 set)'
+.te:
+    call emits
+.r:
+    POPALL
+    ret
+
+; =============================================================================
+;  Memory map
+; =============================================================================
+sec_memmap:
+    PUSHALL
+    lea rsi, [s_t_memmap]
+    call title
+    mov qword [mm_size], 0
+    lea rcx, [mm_size]          ; how big?
+    xor edx, edx
+    lea r8, [mm_key]
+    lea r9, [mm_dsize]
+    lea r10, [mm_dver]
+    mov rax, [bs]
+    mov rax, [rax + BS_GET_MEMMAP]
+    call efi
+    mov rcx, [mm_size]
+    add rcx, 8192
+    mov [mm_alloc], rcx
+    call alloc_pages
+    test rax, rax
+    jz .fail
+    mov [mm_buf], rax
+    mov rax, [mm_alloc]
+    mov [mm_size], rax
+    lea rcx, [mm_size]
+    mov rdx, [mm_buf]
+    lea r8, [mm_key]
+    lea r9, [mm_dsize]
+    lea r10, [mm_dver]
+    mov rax, [bs]
+    mov rax, [rax + BS_GET_MEMMAP]
+    call efi
+    test rax, rax
+    jnz .fail_free
+    lea rdi, [mm_types]         ; pages per type
+    xor eax, eax
+    mov ecx, 16
+    rep stosq
+    mov qword [mm_biggest], 0
+    mov qword [mm_biggest_at], 0
+    OUT 'Type                 Start               Pages      Size      Attributes'
+    call emit
+    mov rbx, [mm_buf]
+    mov r12, [mm_buf]
+    add r12, [mm_size]
+.d:
+    cmp rbx, r12
+    jae .sum
+    mov eax, [rbx]
+    cmp eax, 15
+    jbe .tok
+    mov eax, 15
+.tok:
+    mov rdx, [rbx + 24]
+    lea rsi, [mm_types]
+    add [rsi + rax * 8], rdx
+    cmp eax, 7                  ; conventional: track the biggest piece
+    jne .row
+    cmp rdx, [mm_biggest]
+    jbe .row
+    mov [mm_biggest], rdx
+    mov rcx, [rbx + 8]
+    mov [mm_biggest_at], rcx
+.row:
+    mov eax, [rbx]
+    lea rsi, [mmtypes]
+    call lookup
+    mov ecx, 21
+    call out_pad
+    mov rax, [rbx + 8]
+    mov ecx, 16
+    OUT '0x'
+    call out_hex
+    mov ecx, 41
+    call out_pad
+    mov rax, [rbx + 24]
+    call out_dec
+    mov ecx, 52
+    call out_pad
+    mov rax, [rbx + 24]
+    shl rax, 12
+    call out_size
+    mov ecx, 62
+    call out_pad
+    mov rax, [rbx + 32]
+    mov ecx, 16
+    call out_hex
+    call emit
+    add rbx, [mm_dsize]
+    jmp .d
+.sum:
+    call emit
+    OUT 'Totals by type:'
+    call emit
+    xor r13d, r13d
+.t:
+    lea rsi, [mm_types]
+    mov rax, [rsi + r13 * 8]
+    test rax, rax
+    jz .tn
+    OUT '  '
+    mov eax, r13d
+    lea rsi, [mmtypes]
+    call lookup
+    mov ecx, 24
+    call out_pad
+    lea rsi, [mm_types]
+    mov rax, [rsi + r13 * 8]
+    shl rax, 12
+    call out_size
+    call emit
+.tn:
+    inc r13d
+    cmp r13d, 16
+    jb .t
+    ; RAM = everything but reserved, unusable and I/O
+    lea rsi, [mm_types]
+    xor eax, eax
+    mov ecx, 1
+.ram:
+    cmp ecx, 8
+    je .rn
+    cmp ecx, 11
+    je .rn
+    cmp ecx, 12
+    je .rn
+    cmp ecx, 13
+    je .rn
+    add rax, [rsi + rcx * 8]
+.rn:
+    inc ecx
+    cmp ecx, 16
+    jb .ram
+    shl rax, 12
+    mov [ram_total], rax
+    mov rax, [rsi + 7 * 8]
+    shl rax, 12
+    mov [ram_free], rax
+    call emit
+    OUT 'RAM        '
+    mov rax, [ram_total]
+    call out_size
+    OUT ' seen by the firmware, '
+    mov rax, [ram_free]
+    call out_size
+    OUT ' free now'
+    call emits
+    OUT 'Largest free piece  '
+    mov rax, [mm_biggest]
+    shl rax, 12
+    call out_size
+    OUT ' at '
+    mov rax, [mm_biggest_at]
+    call out_x
+    call emits
+.fail_free:
+    mov rax, [mm_buf]
+    mov rcx, [mm_alloc]
+    call free_pages
+.fail:
+    POPALL
+    ret
+
+; =============================================================================
+;  ACPI
+; =============================================================================
+sec_acpi:
+    PUSHALL
+    lea rsi, [s_t_acpi]
+    call title
+    lea rsi, [guid_acpi20]
+    call find_config
+    jnc .rsdp
+    lea rsi, [guid_acpi10]
+    call find_config
+    jnc .rsdp
+    OUT 'No ACPI tables.'
+    call emit
+    jmp .r
+.rsdp:
+    mov r12, rax
+    mov r13d, 4
+    mov eax, [r12 + 16]         ; RSDT
+    mov r14, rax
+    cmp byte [r12 + 15], 2
+    jb .root
+    mov rax, [r12 + 24]         ; XSDT
+    test rax, rax
+    jz .root
+    mov r14, rax
+    mov r13d, 8
+.root:
+    OUT 'Root table '
+    lea rsi, [r14]
+    mov ecx, 4
+    call out_chars
+    OUT ' at '
+    mov rax, r14
+    call out_x
+    call emit
+    mov ecx, [r14 + 4]
+    sub ecx, 36
+    lea rbx, [r14 + 36]
+    lea r15, [rbx + rcx]
+.e:
+    cmp rbx, r15
+    jae .r
+    mov eax, [rbx]
+    cmp r13d, 8
+    jne .e4
+    mov rax, [rbx]
+.e4:
+    test rax, rax
+    jz .en
+    mov rdx, rax
+    OUT '  '
+    mov rsi, rdx
+    mov ecx, 4
+    call out_chars
+    OUT '  rev '
+    movzx eax, byte [rdx + 8]
+    call out_dec
+    OUT '  len '
+    mov eax, [rdx + 4]
+    call out_dec
+    OUT '  OEM '
+    lea rsi, [rdx + 10]
+    mov ecx, 6
+    call out_chars
+    mov al, ' '
+    call out_c
+    lea rsi, [rdx + 16]
+    mov ecx, 8
+    call out_chars
+    OUT '  at '
+    mov rax, rdx
+    call out_x
+    call emit
+    mov eax, [rdx]
+    cmp eax, 'APIC'
+    jne .n1
+    call acpi_madt
+.n1:
+    cmp eax, 'MCFG'
+    jne .n2
+    call acpi_mcfg
+.n2:
+    cmp eax, 'DMAR'
+    jne .n3
+    OUT '        DMAR: an Intel IOMMU (VT-d) is present'
+    call emit
+.n3:
+    cmp eax, 'FACP'
+    jne .en
+    OUT '        preferred power profile '
+    movzx eax, byte [rdx + 45]
+    lea rsi, [pmprofiles]
+    call lookup
+    call emit
+.en:
+    add rbx, r13
+    jmp .e
+.r:
+    POPALL
+    ret
+
+acpi_madt:                      ; RDX = MADT
+    push rax
+    push rbx
+    push rcx
+    push rsi
+    xor r8d, r8d                ; enabled processors
+    xor r9d, r9d                ; IO APICs
+    xor r10d, r10d              ; all processor entries
+    mov ecx, [rdx + 4]
+    lea rsi, [rdx + 44]
+    lea rcx, [rdx + rcx]
+.l:
+    lea rax, [rsi + 2]
+    cmp rax, rcx
+    ja .d
+    movzx eax, byte [rsi]
+    movzx ebx, byte [rsi + 1]
+    test ebx, ebx
+    jz .d
+    cmp eax, 0                  ; local APIC
+    jne .x2
+    inc r10d
+    test byte [rsi + 4], 1
+    jz .n
+    inc r8d
+    jmp .n
+.x2:
+    cmp eax, 9                  ; x2APIC
+    jne .io
+    inc r10d
+    test byte [rsi + 8], 1
+    jz .n
+    inc r8d
+    jmp .n
+.io:
+    cmp eax, 1
+    jne .n
+    inc r9d
+.n:
+    add rsi, rbx
+    jmp .l
+.d:
+    mov [madt_cpus], r8d
+    OUT '        local APIC at '
+    mov eax, [rdx + 36]
+    call out_x
+    OUT ', '
+    mov eax, r8d
+    call out_dec
+    OUT ' processors enabled (of '
+    mov eax, r10d
+    call out_dec
+    OUT ' listed), '
+    mov eax, r9d
+    call out_dec
+    OUT ' IO APIC(s)'
+    call emit
+    pop rsi
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+acpi_mcfg:                      ; RDX = MCFG
+    push rax
+    push rcx
+    push rsi
+    mov ecx, [rdx + 4]
+    lea rsi, [rdx + 44]
+    lea rcx, [rdx + rcx]
+.l:
+    lea rax, [rsi + 16]
+    cmp rax, rcx
+    ja .d
+    OUT '        PCIe config space (ECAM) at '
+    mov rax, [rsi]
+    call out_x
+    OUT ', segment '
+    movzx eax, word [rsi + 8]
+    call out_dec
+    OUT ', buses '
+    movzx eax, byte [rsi + 10]
+    call out_dec
+    mov al, '-'
+    call out_c
+    movzx eax, byte [rsi + 11]
+    call out_dec
+    call emit
+    add rsi, 16
+    jmp .l
+.d:
+    pop rsi
+    pop rcx
+    pop rax
+    ret
+
+; =============================================================================
+;  PCI (configuration space through ports 0xCF8 / 0xCFC: reads only, except
+;  sizing the NVIDIA GPU's BARs while its decoding is briefly off)
+; =============================================================================
+cfg_addr:                       ; EBX = bus:dev:fn << 8, ECX = offset
+    push rax
+    push rdx
+    mov eax, ebx
+    or eax, ecx
+    and eax, ~3
     or eax, 0x80000000
     mov dx, 0xCF8
     out dx, eax
+    pop rdx
+    pop rax
+    ret
+cfg_rd:                         ; -> EAX (32 bits at ECX, aligned)
+    push rdx
+    call cfg_addr
     mov dx, 0xCFC
     in eax, dx
-    popfq
+    pop rdx
+    ret
+cfg_wr:                         ; EAX -> 32 bits at ECX
+    push rdx
+    call cfg_addr
+    mov dx, 0xCFC
+    out dx, eax
     pop rdx
     ret
 
-pci_section:
+sec_pci:
+    PUSHALL
     lea rsi, [s_t_pci]
     call title
-    lea rdi, [s_ids_name]       ; pci.ids: current folder, root, /programs
-    api LOAD_FILE
-    test rax, rax
-    jnz .ids
-    lea rdi, [s_ids_root]
-    api LOAD_FILE
-    test rax, rax
-    jnz .ids
-    lea rdi, [s_ids_progs]
-    api LOAD_FILE
-    test rax, rax
-    jnz .ids
-    lea rsi, [s_no_ids]
-    call out_s
+    OUT 'Bus:Dv.F  Vendor:Device  Subsystem  Class   Rev  Notes'
     call emit
-    jmp .scan
-.ids:
-    mov [ids], rax
-    call find_class_section
-.scan:
     xor r12d, r12d              ; bus
 .bus:
     xor r13d, r13d              ; device
 .dev:
-    mov eax, r12d
-    shl eax, 16
-    mov ecx, r13d
-    shl ecx, 11
-    or eax, ecx
-    mov r14d, eax               ; bus/device address, function 0
-    call cfg_read
-    cmp ax, 0xFFFF
-    je .next_dev
-    mov eax, r14d               ; multi-function device?
-    or eax, 0x0C
-    call cfg_read
-    shr eax, 16
-    and eax, 0x80
-    mov ebx, 1
-    test eax, eax
-    jz .funcs
-    mov ebx, 8
-.funcs:
-    xor ecx, ecx
+    xor r14d, r14d              ; function
 .fn:
-    push rcx
-    push rbx
-    mov eax, ecx
-    shl eax, 8
-    or eax, r14d
-    mov [cur], eax
-    call cfg_read
+    mov ebx, r12d
+    shl ebx, 5
+    or ebx, r13d
+    shl ebx, 3
+    or ebx, r14d
+    shl ebx, 8
+    xor ecx, ecx
+    call cfg_rd
     cmp ax, 0xFFFF
-    je .skip_fn
-    call show_device
-    inc dword [dev_count]
-.skip_fn:
-    pop rbx
-    pop rcx
-    inc ecx
-    cmp ecx, ebx
+    je .absent
+    call pci_dev
+    inc dword [pci_count]
+    test r14d, r14d             ; function 0 tells whether there are more
+    jnz .nextfn
+    mov ecx, 0x0C
+    call cfg_rd
+    test eax, 0x00800000
+    jz .nextdev
+.nextfn:
+    inc r14d
+    cmp r14d, 8
     jb .fn
-.next_dev:
+    jmp .nextdev
+.absent:
+    test r14d, r14d
+    jnz .nextfn
+.nextdev:
     inc r13d
     cmp r13d, 32
     jb .dev
     inc r12d
     cmp r12d, 256
     jb .bus
-    mov eax, [dev_count]
-    call out_dec
-    lea rsi, [s_devices]
-    call out_s
     call emit
-    jmp emit
+    OUT 'PCI functions found: '
+    mov eax, [pci_count]
+    call out_dec
+    call emit
+    cmp byte [gpu_found], 0
+    jne .r
+    mov dword [line_color], 0xFF9966
+    OUT 'NVIDIA GPU   not visible on the PCI bus (switched off by the firmware?)'
+    call emits
+.r:
+    POPALL
+    ret
 
-; Read config register EDX of the current function
-cur_read:
-    mov eax, [cur]
-    or eax, edx
-    jmp cfg_read
-
-show_device:
-    xor edx, edx
-    call cur_read
-    mov [vid], ax
+; EBX = function address: one row, then capabilities
+pci_dev:
+    PUSHALL
+    mov ecx, 0
+    call cfg_rd
+    mov [pd_id], eax
+    mov ecx, 8
+    call cfg_rd
+    mov [pd_class], eax
+    mov ecx, 0x0C
+    call cfg_rd
+    mov [pd_hdr], eax
+    mov ecx, 0x2C
+    call cfg_rd
+    mov [pd_subsys], eax
+    mov ecx, 4
+    call cfg_rd
+    mov [pd_cmd], eax
+    mov eax, ebx                ; bus:dev.fn
     shr eax, 16
-    mov [did], ax
-    mov edx, 0x08
-    call cur_read
-    mov [classreg], eax
-    mov edx, 0x0C
-    call cur_read
-    shr eax, 16
-    and eax, 0x7F
-    mov [hdr], al
-
-    ; line 1: address, class
-    mov dword [line_color], 0x7FDBFF
-    mov eax, [cur]
-    shr eax, 16
-    and eax, 0xFF
     mov ecx, 2
     call out_hex
     mov al, ':'
     call out_c
-    mov eax, [cur]
+    mov eax, ebx
     shr eax, 11
     and eax, 31
-    mov ecx, 2
     call out_hex
     mov al, '.'
     call out_c
-    mov eax, [cur]
+    mov eax, ebx
     shr eax, 8
     and eax, 7
     mov ecx, 1
     call out_hex
-    lea rsi, [s_two]
-    call out_s
-    call out_class
-    lea rsi, [s_open]
-    call out_s
-    mov eax, [classreg]
-    shr eax, 16
-    mov ecx, 4
-    call out_hex
-    mov al, ']'
-    call out_c
-    call emit
-
-    ; line 2: vendor, device, IDs
-    lea rsi, [s_indent9]
-    call out_s
-    movzx eax, word [vid]
-    call find_vendor
-    jc .no_vendor
-    mov rbx, rsi                ; vendor line
-    add rsi, 4
-    call skip_sp
-    call out_name
-    mov al, ' '
-    call out_c
-    mov rsi, rbx
-    movzx eax, word [did]
-    call find_device
-    jc .no_device
-    mov [dev_line], rsi
-    add rsi, 5
-    call skip_sp
-    call out_name
-    jmp .ids
-.no_vendor:
-    lea rsi, [s_unknown_vendor]
-    call out_s
-.no_device:
-    mov qword [dev_line], 0
-    lea rsi, [s_unknown_device]
-    call out_s
-.ids:
-    lea rsi, [s_open]
-    call out_s
-    movzx eax, word [vid]
+    mov ecx, 10
+    call out_pad
+    movzx eax, word [pd_id]
     mov ecx, 4
     call out_hex
     mov al, ':'
     call out_c
-    movzx eax, word [did]
+    movzx eax, word [pd_id + 2]
     call out_hex
-    lea rsi, [s_rev]
-    call out_s
-    movzx eax, byte [classreg]
+    mov ecx, 25
+    call out_pad
+    mov eax, [pd_subsys]
+    mov ecx, 8
+    test byte [pd_hdr + 2], 0x7F    ; bridges have no subsystem here
+    jz .sub
+    xor eax, eax
+.sub:
+    call out_hex
+    mov ecx, 36
+    call out_pad
+    mov eax, [pd_class]
+    shr eax, 8
+    mov ecx, 6
+    call out_hex
+    mov ecx, 44
+    call out_pad
+    movzx eax, byte [pd_class]
     mov ecx, 2
     call out_hex
-    mov al, ')'
-    call out_c
-    call emit
-
-    ; line 3: subsystem (ordinary devices only)
-    cmp byte [hdr], 0
-    jne .resources
-    mov edx, 0x2C
-    call cur_read
-    mov r8d, eax
-    cmp ax, 0
-    je .resources
-    cmp ax, 0xFFFF
-    je .resources
-    lea rsi, [s_subsys]
-    call out_s
-    mov rsi, [dev_line]
-    test rsi, rsi
-    jz .sub_vendor
-    movzx eax, r8w
-    mov edx, r8d
-    shr edx, 16
-    call find_subsys
-    jc .sub_vendor
-    add rsi, 11
-    call skip_sp
-    call out_name
-    jmp .sub_ids
-.sub_vendor:                    ; at least name the subsystem's vendor
-    movzx eax, r8w
-    call find_vendor
-    jc .sub_ids
-    add rsi, 4
-    call skip_sp
-    call out_name
-.sub_ids:
-    lea rsi, [s_open]
-    call out_s
-    movzx eax, r8w
-    mov ecx, 4
-    call out_hex
-    mov al, ':'
-    call out_c
-    mov eax, r8d
+    mov ecx, 49
+    call out_pad
+    mov eax, [pd_class]         ; a few classes named
     shr eax, 16
-    call out_hex
-    mov al, ']'
-    call out_c
+    lea rsi, [pci_classes]
+.cn:
+    movzx ecx, word [rsi]
+    cmp ecx, 0xFFFF
+    je .cnd
+    cmp ecx, eax
+    je .cname
+    add rsi, 2
+.cz:
+    inc rsi
+    cmp byte [rsi - 1], 0
+    jne .cz
+    jmp .cn
+.cname:
+    add rsi, 2
+    call out_s
+.cnd:
+    cmp word [pd_id], 0x10DE
+    jne .row
+    OUT ' NVIDIA'
+.row:
     call emit
-
-.resources:                     ; line 4: memory, I/O ports, IRQ, bridges
-    lea rsi, [s_indent9]
-    call out_s
-    mov byte [sep], 0
-    mov ebx, 6                  ; BARs: 6 for devices, 2 for bridges
-    cmp byte [hdr], 0
-    je .bars
-    mov ebx, 2
-    cmp byte [hdr], 1
-    je .bars
-    xor ebx, ebx
-.bars:
-    xor r9d, r9d
+    ; BARs (normal devices only)
+    test byte [pd_hdr + 2], 0x7F
+    jnz .caps
+    OUT '            BARs:'
+    mov ecx, 0x10
 .bar:
-    cmp r9d, ebx
-    jae .bars_done
-    lea edx, [r9d * 4 + 0x10]
-    call cur_read
-    mov r10d, eax
-    inc r9d
-    test eax, eax
-    jz .bar
-    test eax, 1
-    jnz .io
-    mov r11d, eax               ; memory BAR
-    mov eax, eax
-    and eax, 0xFFFFFFF0
-    mov rcx, rax
-    mov eax, r11d
-    shr eax, 1
-    and eax, 3
-    cmp eax, 2
-    jne .mem32
-    lea edx, [r9d * 4 + 0x10]   ; 64-bit: upper half in the next BAR
-    call cur_read
-    shl rax, 32
-    or rcx, rax
-    inc r9d
-.mem32:
-    test rcx, rcx
-    jz .bar
-    call separator
-    lea rsi, [s_mem]
-    call out_s
-    mov rax, rcx
-    call out_addr
-    mov eax, r11d               ; " (64-bit, prefetchable)" as applicable
-    shr eax, 1
-    and eax, 3
-    cmp eax, 2
-    jne .not64
-    lea rsi, [s_64]
-    call out_s
-    test r11d, 8
-    jz .close
-    lea rsi, [s_prefetch2]
-    call out_s
-    jmp .close
-.not64:
-    test r11d, 8
-    jz .bar
-    lea rsi, [s_prefetch]
-    call out_s
-.close:
-    mov al, ')'
+    call cfg_rd
+    push rax
+    mov al, ' '
     call out_c
-    jmp .bar
-.io:
-    and eax, 0xFFFC
-    jz .bar
-    call separator
-    lea rsi, [s_io]
-    call out_s
+    pop rax
+    push rcx
+    mov ecx, 8
+    call out_hex
+    pop rcx
+    add ecx, 4
+    cmp ecx, 0x28
+    jb .bar
+    OUT '  cmd '
+    movzx eax, word [pd_cmd]
     mov ecx, 4
-    call out_hex0x
-    jmp .bar
-.bars_done:
-    mov edx, 0x3C               ; interrupt line / pin
-    call cur_read
-    test ah, ah
-    jz .no_irq
-    cmp al, 0xFF
-    je .no_irq
-    cmp al, 0
-    je .no_irq
-    call separator
-    lea rsi, [s_irq]
-    call out_s
+    call out_hex
+    OUT '  irq '
+    mov ecx, 0x3C
+    call cfg_rd
     movzx eax, al
     call out_dec
-.no_irq:
-    cmp byte [hdr], 1           ; PCI-to-PCI bridge: which buses are behind it
-    jne .no_bridge
-    mov edx, 0x18
-    call cur_read
-    mov r8d, eax
-    call separator
-    lea rsi, [s_bridge]
-    call out_s
-    mov eax, r8d
-    shr eax, 8
-    and eax, 0xFF
-    mov ecx, 2
-    call out_hex
-    mov al, '-'
-    call out_c
-    mov eax, r8d
-    shr eax, 16
-    and eax, 0xFF
-    call out_hex
-.no_bridge:
-    cmp byte [sep], 0
-    jne .emit4
-    lea rsi, [s_no_res]
-    call out_s
-.emit4:
-    jmp emit
-
-separator:
-    cmp byte [sep], 0
-    je .first
-    push rsi
-    lea rsi, [s_comma]
-    call out_s
-    pop rsi
-.first:
-    mov byte [sep], 1
-    ret
-
-; Class name: subclass name if known, else class name, else "Class xx"
-out_class:
-    push rax
-    push rsi
-    mov eax, [classreg]
-    shr eax, 24
-    call find_class
-    jc .unknown
-    mov rbx, rsi
-    mov eax, [classreg]
-    shr eax, 16
-    and eax, 0xFF
-    call find_subclass
-    jc .class_only
-    add rsi, 3
-    call skip_sp
-    call out_name
-    jmp .done
-.class_only:
-    lea rsi, [rbx + 4]
-    call skip_sp
-    call out_name
-    jmp .done
-.unknown:
-    lea rsi, [s_class]
-    call out_s
-    mov eax, [classreg]
-    shr eax, 24
-    mov ecx, 2
-    call out_hex
-.done:
-    pop rsi
-    pop rax
-    ret
-
-; =============================================================================
-;  pci.ids lookups (the file is plain text, one entry per line)
-; =============================================================================
-
-next_line:                      ; RSI -> start of the following line
-    push rax
-.l:
-    mov al, [rsi]
-    test al, al
-    jz .r
-    inc rsi
-    cmp al, 10
-    jne .l
-.r:
-    pop rax
-    ret
-
-skip_sp:
-    cmp byte [rsi], ' '
-    je .s
-    cmp byte [rsi], 9
+    call emit
+.caps:
+    call pci_caps
+    cmp word [pd_id], 0x10DE
     jne .r
-.s:
-    inc rsi
-    jmp skip_sp
+    mov eax, [pd_class]
+    shr eax, 24
+    cmp eax, 3                  ; display controller
+    jne .r
+    call nv_gpu
 .r:
+    POPALL
     ret
 
-; RSI -> EDX = value of ECX hex digits. CF if not hex.
-parse_hex:
-    push rax
-    push rcx
-    push rsi
-    xor edx, edx
+; capability list of the function at EBX
+pci_caps:
+    PUSHALL
+    movzx eax, word [pd_cmd + 2]    ; status: has a list?
+    test eax, 0x10
+    jz .r
+    mov ecx, 0x34
+    call cfg_rd
+    movzx r12d, al
+    and r12d, 0xFC
+    xor r13d, r13d              ; loop guard
 .l:
-    movzx eax, byte [rsi]
-    sub eax, '0'
-    cmp eax, 9
-    jbe .digit
-    sub eax, 'a' - '0'
-    cmp eax, 5
-    ja .bad
-    add eax, 10
-.digit:
-    shl edx, 4
-    or edx, eax
-    inc rsi
-    loop .l
-    pop rsi
-    pop rcx
-    pop rax
-    clc
-    ret
-.bad:
-    pop rsi
-    pop rcx
-    pop rax
-    stc
-    ret
-
-; EAX = vendor ID -> RSI = its line. CF if not found (or no pci.ids).
-; Vendors are sorted, so the search stops early.
-find_vendor:
-    push rcx
-    push rdx
-    mov rsi, [ids]
-    test rsi, rsi
-    jz .nf
-.l:
-    mov cl, [rsi]
-    test cl, cl
-    jz .nf
-    cmp cl, 'C'
-    jne .not_class
-    cmp byte [rsi + 1], ' '
-    je .nf                      ; reached the class section
-.not_class:
-    push rcx
-    mov ecx, 4
-    call parse_hex
-    pop rcx
-    jc .next
-    cmp byte [rsi + 4], ' '
-    jne .next
-    cmp edx, eax
-    je .found
-    ja .nf
-.next:
-    call next_line
-    jmp .l
-.found:
-    pop rdx
-    pop rcx
-    clc
-    ret
-.nf:
-    pop rdx
-    pop rcx
-    stc
-    ret
-
-; RSI = vendor line, EAX = device ID -> RSI = device line. CF if not found.
-find_device:
-    push rcx
-    push rdx
-.l:
-    call next_line
-    mov cl, [rsi]
-    cmp cl, '#'
-    je .l
-    cmp cl, 9
-    jne .nf                     ; next vendor: not listed
-    cmp byte [rsi + 1], 9
-    je .l                       ; a subsystem line
-    inc rsi
-    mov ecx, 4
-    call parse_hex
-    dec rsi
-    jc .l
-    cmp edx, eax
-    jne .l
-    pop rdx
-    pop rcx
-    clc
-    ret
-.nf:
-    pop rdx
-    pop rcx
-    stc
-    ret
-
-; RSI = device line, EAX = subsystem vendor, EDX = subsystem device
-; -> RSI = subsystem line. CF if not found.
-find_subsys:
-    push rbx
-    push rcx
-    push r8
-    mov r8d, edx
-.l:
-    call next_line
-    mov cl, [rsi]
-    cmp cl, '#'
-    je .l
-    cmp cl, 9
-    jne .nf
-    cmp byte [rsi + 1], 9
-    jne .nf                     ; next device
-    add rsi, 2
-    mov ecx, 4
-    call parse_hex
-    mov ebx, edx
-    lea rsi, [rsi + 5]
-    call parse_hex
-    lea rsi, [rsi - 7]
-    jc .l
-    cmp ebx, eax
-    jne .l
-    cmp edx, r8d
-    jne .l
-    pop r8
-    pop rcx
-    pop rbx
-    clc
-    ret
-.nf:
-    pop r8
-    pop rcx
-    pop rbx
-    stc
-    ret
-
-find_class_section:             ; remember where the "C xx" lines begin
-    push rsi
-    mov rsi, [ids]
-.l:
-    cmp byte [rsi], 0
-    je .done
-    cmp byte [rsi], 'C'
-    jne .next
-    cmp byte [rsi + 1], ' '
-    jne .next
-    mov [class_sec], rsi
-    jmp .done
-.next:
-    call next_line
-    jmp .l
-.done:
-    pop rsi
-    ret
-
-; EAX = class code -> RSI = "C xx" line. CF if not found.
-find_class:
-    push rcx
-    push rdx
-    mov rsi, [class_sec]
-    test rsi, rsi
-    jz .nf
-.l:
-    cmp byte [rsi], 0
-    je .nf
-    cmp byte [rsi], 'C'
-    jne .next
-    add rsi, 2
-    mov ecx, 2
-    call parse_hex
-    lea rsi, [rsi - 2]
-    jc .next
-    cmp edx, eax
-    je .found
-.next:
-    call next_line
-    jmp .l
-.found:
-    pop rdx
-    pop rcx
-    clc
-    ret
-.nf:
-    pop rdx
-    pop rcx
-    stc
-    ret
-
-; RSI = class line, EAX = subclass -> RSI = subclass line. CF if not found.
-find_subclass:
-    push rcx
-    push rdx
-.l:
-    call next_line
-    mov cl, [rsi]
-    cmp cl, '#'
-    je .l
-    cmp cl, 9
-    jne .nf
-    cmp byte [rsi + 1], 9
-    je .l                       ; a programming-interface line
-    inc rsi
-    mov ecx, 2
-    call parse_hex
-    dec rsi
-    jc .l
-    cmp edx, eax
-    jne .l
-    pop rdx
-    pop rcx
-    clc
-    ret
-.nf:
-    pop rdx
-    pop rcx
-    stc
-    ret
-
-; =============================================================================
-;  ACPI
-; =============================================================================
-acpi_section:
-    lea rsi, [s_t_acpi]
-    call title
-    api SYSTEM_TABLE            ; find the RSDP in the UEFI configuration table
-    mov rcx, [rax + 104]        ; number of entries
-    mov rbx, [rax + 112]        ; entries: GUID (16 bytes) + pointer
-    lea rsi, [acpi20_guid]
-    call find_config
-    jnc .rsdp
-    lea rsi, [acpi10_guid]
-    call find_config
-    jnc .rsdp
-    lea rsi, [s_no_acpi]
-    call out_s
-    jmp emit
-.rsdp:
-    mov r12, rax                ; RSDP
-    mov rdx, 'RSD PTR '
-    cmp [r12], rdx
-    jne .bad
-    lea rsi, [s_rsdp]
-    call out_s
-    mov rax, r12
-    call out_addr
-    lea rsi, [s_revision]
-    call out_s
-    movzx eax, byte [r12 + 15]
-    call out_dec
-    lea rsi, [s_oem]
-    call out_s
-    lea rsi, [r12 + 9]
-    mov ecx, 6
-    call out_chars
-    call emit
-
-    mov r13d, 4                 ; RSDT has 4-byte entries, XSDT 8-byte
-    mov eax, [r12 + 16]
-    mov r14, rax
-    cmp byte [r12 + 15], 2
-    jb .have_root
-    mov rax, [r12 + 24]
-    test rax, rax
-    jz .have_root
-    mov r14, rax
-    mov r13d, 8
-.have_root:
-    test r14, r14
-    jz .bad
-    mov ecx, [r14 + 4]          ; entries = (length - 36) / size
-    sub ecx, 36
-    jb .bad
-    mov eax, ecx
-    xor edx, edx
-    div r13d
-    mov [tbl_count], eax
-    lea rsi, [s_tables]
-    call out_s
-    mov rax, r14
-    call out_addr
-    lea rsi, [s_tables2]
-    call out_s
-    mov eax, [tbl_count]
-    call out_dec
-    lea rsi, [s_tables3]
-    call out_s
-    call emit
-    lea rsi, [s_tbl_head]
-    call out_s
-    call emit
-
-    xor ebx, ebx                ; list every table
-.list:
-    cmp ebx, [tbl_count]
-    jae .listed
-    call table_ptr
-    test rax, rax
-    jz .list_next
-    call table_line
-    cmp dword [rax], 'FACP'     ; the FADT points at the DSDT and FACS,
-    jne .list_next              ; which are not in the root table
-    mov rdx, rax
-    mov eax, [rdx + 40]         ; DSDT
-    cmp dword [rdx + 4], 148
-    jb .dsdt32
-    mov rcx, [rdx + 140]        ; X_DSDT
-    test rcx, rcx
-    jz .dsdt32
-    mov rax, rcx
-.dsdt32:
-    test rax, rax
-    jz .list_next
-    call table_line
-.list_next:
-    inc ebx
-    jmp .list
-.listed:
-    call emit
-
-    xor ebx, ebx                ; decode the useful ones
-.decode:
-    cmp ebx, [tbl_count]
-    jae .done
-    call table_ptr
-    test rax, rax
-    jz .decode_next
-    mov rdx, rax
-    mov eax, [rdx]
-    cmp eax, 'FACP'
-    jne .not_fadt
-    call show_fadt
-.not_fadt:
-    cmp eax, 'APIC'
-    jne .not_madt
-    call show_madt
-.not_madt:
-    cmp eax, 'MCFG'
-    jne .not_mcfg
-    call show_mcfg
-.not_mcfg:
-    cmp eax, 'HPET'
-    jne .decode_next
-    call show_hpet
-.decode_next:
-    inc ebx
-    jmp .decode
-.done:
-    lea rsi, [s_dsdt_note]
-    call out_s
-    jmp emit
-.bad:
-    lea rsi, [s_bad_acpi]
-    call out_s
-    jmp emit
-
-; RBX = entry number -> RAX = table address (R14 = root table, R13D = size)
-table_ptr:
-    lea rax, [r14 + 36]
-    cmp r13d, 8
-    je .x
-    mov eax, [rax + rbx * 4]
-    ret
-.x:
-    mov rax, [rax + rbx * 8]
-    ret
-
-; RAX = table -> "  SIGN  address  length  OEM table ID"
-table_line:
-    push rax
-    push rcx
-    push rsi
-    mov rcx, rax
-    lea rsi, [s_indent]
-    call out_s
-    mov rsi, rcx
-    mov ecx, 4
-    call out_chars_raw
-    lea rsi, [s_two]
-    call out_s
-    mov rax, rsi
-    mov rax, [rsp + 16]
-    call out_addr
-    lea rsi, [s_two]
-    call out_s
-    mov rax, [rsp + 16]
-    mov eax, [rax + 4]
-    call out_dec
-    lea rsi, [s_bytes]
-    call out_s
-    mov rsi, [rsp + 16]
-    add rsi, 10                 ; OEM ID (6) + OEM table ID (8)
-    mov ecx, 6
-    call out_chars
-    mov al, ' '
-    call out_c
-    add rsi, 6
-    mov ecx, 8
-    call out_chars
-    call emit
-    pop rsi
-    pop rcx
-    pop rax
-    ret
-
-out_chars_raw:                  ; RSI, ECX: exactly ECX characters
-    push rax
-    push rcx
-    push rsi
-.l:
-    lodsb
-    call out_c
-    loop .l
-    pop rsi
-    pop rcx
-    pop rax
-    ret
-
-; RSI = GUID, RBX = configuration table, RCX = entries -> RAX = pointer
-find_config:
-    push rbx
-    push rcx
-    push rdx
-.l:
-    test rcx, rcx
-    jz .nf
-    mov rax, [rbx]
-    cmp rax, [rsi]
-    jne .next
-    mov rax, [rbx + 8]
-    cmp rax, [rsi + 8]
-    jne .next
-    mov rax, [rbx + 16]
-    pop rdx
-    pop rcx
-    pop rbx
-    clc
-    ret
-.next:
-    add rbx, 24
-    dec rcx
-    jmp .l
-.nf:
-    pop rdx
-    pop rcx
-    pop rbx
-    stc
-    ret
-
-; Print "label 0x<port>" if the port is not zero (EAX = port, RSI = label)
-port_item:
-    test eax, eax
-    jz .ret
-    call separator
-    call out_s
-    mov ecx, 4
-    push rax
-    call out_hex0x
-    pop rax
-.ret:
-    ret
-
-show_fadt:                      ; RDX = FADT
-    push rax
-    lea rsi, [s_fadt]
-    mov dword [line_color], 0x7FDBFF
-    call out_s
-    call emit
-    lea rsi, [s_indent4]
-    call out_s
-    mov byte [sep], 0
-    call separator
-    lea rsi, [s_sci]
-    call out_s
-    movzx eax, word [rdx + 46]
-    call out_dec
-    mov eax, [rdx + 48]
-    lea rsi, [s_smi]
-    call port_item
-    mov eax, [rdx + 56]
-    lea rsi, [s_pm1a_evt]
-    call port_item
-    mov eax, [rdx + 64]
-    lea rsi, [s_pm1a_cnt]
-    call port_item
-    mov eax, [rdx + 76]
-    lea rsi, [s_pm_tmr]
-    call port_item
-    call emit
-    cmp dword [rdx + 4], 129    ; reset register (ACPI 2.0+)
-    jb .no_reset
-    mov rax, [rdx + 120]
-    test rax, rax
-    jz .no_reset
-    lea rsi, [s_reset]
-    call out_s
-    cmp byte [rdx + 116], 1     ; 1 = I/O space, otherwise memory
-    jne .reset_mem
-    lea rsi, [s_io_port]
-    call out_s
-    mov rax, [rdx + 120]
-    mov ecx, 4
-    call out_hex0x
-    jmp .reset_value
-.reset_mem:
-    lea rsi, [s_memory_at]
-    call out_s
-    mov rax, [rdx + 120]
-    call out_addr
-.reset_value:
-    lea rsi, [s_value]
-    call out_s
-    movzx eax, byte [rdx + 128]
-    mov ecx, 2
-    call out_hex0x
-    call emit
-.no_reset:
-    bt dword [rdx + 112], 20    ; hardware-reduced ACPI
-    jnc .done
-    lea rsi, [s_hw_reduced]
-    call out_s
-    call emit
-.done:
-    pop rax
-    ret
-
-show_madt:                      ; RDX = MADT
-    push rax
-    push rbx
-    push r8
-    push r9
-    push r10
-    lea rsi, [s_madt]
-    mov dword [line_color], 0x7FDBFF
-    call out_s
-    call emit
-    xor r9d, r9d                ; enabled processors
-    mov r10d, [rdx + 36]        ; local APIC address
-    mov r8d, 44
-.count:
-    cmp r8d, [rdx + 4]
-    jae .counted
-    movzx eax, byte [rdx + r8]
-    movzx ecx, byte [rdx + r8 + 1]
-    cmp ecx, 2
-    jb .counted
-    cmp eax, 0                  ; processor local APIC
-    jne .not_lapic
-    test byte [rdx + r8 + 4], 1
-    jz .next_count
-    inc r9d
-.not_lapic:
-    cmp eax, 9                  ; processor local x2APIC
-    jne .next_count
-    test byte [rdx + r8 + 8], 1
-    jz .next_count
-    inc r9d
-.next_count:
-    add r8d, ecx
-    jmp .count
-.counted:
-    lea rsi, [s_indent4]
-    call out_s
-    mov eax, r9d
-    call out_dec
-    lea rsi, [s_cpus]
-    call out_s
-    mov eax, r10d
-    call out_addr
-    call emit
-    mov r8d, 44                 ; I/O APICs and interrupt overrides
-.list:
-    cmp r8d, [rdx + 4]
-    jae .done
-    movzx eax, byte [rdx + r8]
-    movzx ecx, byte [rdx + r8 + 1]
-    cmp ecx, 2
-    jb .done
-    cmp eax, 1
-    jne .not_ioapic
-    lea rsi, [s_ioapic]
-    call out_s
-    movzx eax, byte [rdx + r8 + 2]
-    call out_dec
-    lea rsi, [s_at]
-    call out_s
-    mov eax, [rdx + r8 + 4]
-    call out_addr
-    lea rsi, [s_gsi_base]
-    call out_s
-    mov eax, [rdx + r8 + 8]
+    test r12d, r12d
+    jz .r
+    inc r13d
+    cmp r13d, 48
+    ja .r
+    mov ecx, r12d
+    call cfg_rd
+    mov r14d, eax
+    movzx eax, al               ; capability ID
+    cmp eax, 0x01
+    je .pm
+    cmp eax, 0x10
+    je .pcie
+    cmp eax, 0x05
+    je .msi
+    cmp eax, 0x11
+    je .msix
+    jmp .next
+.pm:
+    OUT '            power: D'
+    lea ecx, [r12d + 4]
+    call cfg_rd
+    and eax, 3
+    mov [pd_dstate], al
     call out_dec
     call emit
     jmp .next
-.not_ioapic:
-    cmp eax, 2
-    jne .next
-    lea rsi, [s_override]
-    call out_s
-    movzx eax, byte [rdx + r8 + 3]
+.msi:
+    OUT '            MSI'
+    call emit
+    jmp .next
+.msix:
+    OUT '            MSI-X, '
+    mov eax, r14d
+    shr eax, 16
+    and eax, 0x7FF
+    inc eax
     call out_dec
-    lea rsi, [s_to_gsi]
-    call out_s
-    mov eax, [rdx + r8 + 4]
+    OUT ' vectors'
+    call emit
+    jmp .next
+.pcie:
+    OUT '            PCIe '
+    mov eax, r14d
+    shr eax, 20
+    and eax, 15
+    lea rsi, [pcie_types]
+    call lookup
+    mov eax, r14d
+    shr eax, 20
+    and eax, 15
+    cmp eax, 9                  ; integrated endpoint: no link
+    jne .link
+    call emit
+    jmp .next
+.link:
+    OUT ', link '
+    lea ecx, [r12d + 0x0C]      ; link capabilities
+    call cfg_rd
+    mov r8d, eax
+    lea ecx, [r12d + 0x10]      ; link status (upper half)
+    call cfg_rd
+    shr eax, 16
+    mov r9d, eax
+    mov eax, r9d                ; now: speed, width
+    and eax, 15
+    call pcie_speed
+    OUT ' x'
+    mov eax, r9d
+    shr eax, 4
+    and eax, 63
+    mov [pd_lw], al
     call out_dec
-    movzx eax, word [rdx + r8 + 8] ; polarity / trigger
-    test eax, eax
-    jz .ov_done
-    mov ebx, eax
-    and ebx, 3
-    lea rsi, [s_active_high]
-    cmp ebx, 1
-    je .pol
-    lea rsi, [s_active_low]
-    cmp ebx, 3
-    jne .trig
-.pol:
-    call out_s
-.trig:
-    shr eax, 2
-    and eax, 3
-    lea rsi, [s_edge]
-    cmp eax, 1
-    je .tr
-    lea rsi, [s_level]
-    cmp eax, 3
-    jne .ov_done
-.tr:
-    call out_s
-.ov_done:
+    OUT ' (can do '
+    mov eax, r8d
+    and eax, 15
+    call pcie_speed
+    OUT ' x'
+    mov eax, r8d
+    shr eax, 4
+    and eax, 63
+    call out_dec
+    OUT ')'
     call emit
 .next:
-    add r8d, ecx
-    jmp .list
-.done:
-    pop r10
-    pop r9
-    pop r8
-    pop rbx
-    pop rax
-    ret
-
-show_mcfg:                      ; RDX = MCFG
-    push rax
-    push r8
-    lea rsi, [s_mcfg]
-    mov dword [line_color], 0x7FDBFF
-    call out_s
-    call emit
-    mov r8d, 44
-.l:
-    lea eax, [r8d + 16]
-    cmp eax, [rdx + 4]
-    ja .done
-    lea rsi, [s_ecam]
-    call out_s
-    mov rax, [rdx + r8]
-    call out_addr
-    lea rsi, [s_segment]
-    call out_s
-    movzx eax, word [rdx + r8 + 8]
-    call out_dec
-    lea rsi, [s_buses]
-    call out_s
-    movzx eax, byte [rdx + r8 + 10]
-    call out_dec
-    mov al, '-'
-    call out_c
-    movzx eax, byte [rdx + r8 + 11]
-    call out_dec
-    call emit
-    add r8d, 16
+    mov eax, r14d
+    shr eax, 8
+    movzx r12d, al
+    and r12d, 0xFC
     jmp .l
-.done:
-    pop r8
-    pop rax
+.r:
+    POPALL
     ret
 
-show_hpet:                      ; RDX = HPET
-    push rax
-    lea rsi, [s_hpet]
-    mov dword [line_color], 0x7FDBFF
-    call out_s
-    mov rax, [rdx + 44]
-    call out_addr
+pcie_speed:                     ; EAX = 1..6
+    push rsi
+    lea rsi, [pcie_speeds]
+    call lookup
+    pop rsi
+    ret
+
+; The NVIDIA GPU at EBX: chip ID from its registers, BAR sizes
+nv_gpu:
+    PUSHALL
+    mov byte [gpu_found], 1
+    mov dword [line_color], 0x76D7C4
+    OUT 'NVIDIA GPU   '
+    movzx eax, word [pd_id + 2]
+    OUT 'device 10DE:'
+    mov ecx, 4
+    call out_hex
+    OUT ' at '
+    mov eax, ebx
+    shr eax, 16
+    mov ecx, 2
+    call out_hex
+    OUT ':00.0, power state D'
+    movzx eax, byte [pd_dstate]
+    call out_dec
+    OUT ', PCIe x'
+    movzx eax, byte [pd_lw]
+    call out_dec
+    call emits
+    ; does the firmware show the screen through it? Then leave it alone.
+    mov ecx, 0x14
+    call cfg_rd
+    mov r12d, eax
+    and r12d, ~15
+    mov rax, [gop_fb]
+    test rax, rax
+    jz .size
+    ; BAR sizing would blank a screen it drives: skip if the frame buffer
+    ; lies in its 64-bit prefetchable BAR (BAR1)
+    mov ecx, 0x18
+    call cfg_rd
+    shl rax, 32
+    mov eax, r12d
+    mov rcx, [gop_fb]
+    cmp rcx, rax
+    jb .size
+    add rax, 0x40000000
+    cmp rcx, rax
+    jae .size
+    OUT '             it drives the firmware screen: BARs not sized'
     call emit
-    pop rax
+    jmp .regs
+.size:
+    mov ecx, 4                  ; decoding off while sizing
+    call cfg_rd
+    mov r13d, eax
+    and eax, ~3
+    call cfg_wr
+    mov ecx, 0x10
+    xor r14d, r14d              ; BAR index
+.b:
+    call cfg_rd
+    mov r8d, eax                ; original
+    mov eax, -1
+    call cfg_wr
+    call cfg_rd
+    mov r9d, eax                ; size mask
+    mov eax, r8d
+    call cfg_wr
+    test r8d, r8d
+    jnz .bshow
+    test r9d, r9d
+    jz .bnext
+.bshow:
+    mov r10d, 0                 ; upper half for 64-bit BARs
+    mov r11d, -1
+    test r8d, 1
+    jnz .io
+    mov eax, r8d
+    shr eax, 1
+    and eax, 3
+    cmp eax, 2
+    jne .b32
+    add ecx, 4
+    call cfg_rd
+    mov r10d, eax
+    mov eax, -1
+    call cfg_wr
+    call cfg_rd
+    mov r11d, eax
+    mov eax, r10d
+    call cfg_wr
+.b32:
+    OUT '             BAR'
+    mov eax, r14d
+    call out_dec
+    OUT ' at '
+    mov eax, r10d
+    shl rax, 32
+    mov edx, r8d
+    and edx, ~15
+    or rax, rdx
+    call out_x
+    OUT ', size '
+    mov eax, r11d               ; size = ~mask + 1 over 64 bits
+    shl rax, 32
+    mov edx, r9d
+    and edx, ~15
+    or rax, rdx
+    not rax
+    inc rax
+    call out_size
+    test r8d, 8
+    jz .bp
+    OUT ' (prefetchable)'
+.bp:
+    call emit
+    jmp .bnext
+.io:
+    OUT '             BAR'
+    mov eax, r14d
+    call out_dec
+    OUT ' I/O ports at '
+    mov eax, r8d
+    and eax, ~3
+    call out_x
+    call emit
+.bnext:
+    add ecx, 4
+    inc r14d
+    cmp ecx, 0x28
+    jb .b
+    mov ecx, 4
+    mov eax, r13d
+    call cfg_wr
+.regs:
+    ; chip ID: NV_PMC_BOOT_0 (BAR0 + 0) and NV_PMC_BOOT_42 (BAR0 + 0xA00)
+    cmp byte [pd_dstate], 0
+    jne .off
+    test r13d, 2
+    jz .off
+    test r12d, r12d
+    jz .off
+    mov eax, r12d
+    mov edx, [rax]
+    mov r8d, [rax + 0xA00]
+    OUT '             PMC_BOOT_0 '
+    mov eax, edx
+    mov ecx, 8
+    call out_hex
+    OUT ', PMC_BOOT_42 '
+    mov eax, r8d
+    call out_hex
+    mov eax, r8d
+    and eax, 0xFFFFF000
+    cmp eax, 0xBAD0A000
+    jne .chip
+    OUT ' -> register error: the GPU is clock-gated or in a low-power state'
+    call emits
+    jmp .r
+.chip:
+    OUT ' -> chip '
+    mov eax, r8d                ; architecture + implementation
+    shr eax, 20
+    and eax, 0x1FF
+    mov ecx, 3
+    OUT 'GP/GV/TU id 0x'
+    call out_hex
+    cmp eax, 0x137
+    jne .ce
+    OUT ' (GP107: GTX 1050 / 1050 Ti)'
+.ce:
+    cmp eax, 0x136
+    jne .ce2
+    OUT ' (GP106)'
+.ce2:
+    cmp eax, 0x167
+    jne .ce3
+    OUT ' (TU117: GTX 1650)'
+.ce3:
+    call emits
+    jmp .r
+.off:
+    OUT '             registers not readable now (powered down or not enabled)'
+    call emit
+.r:
+    POPALL
     ret
 
 ; =============================================================================
-;  SMBIOS: computer, motherboard, BIOS, processors and memory modules
-;
-;  The firmware publishes a table of structures. Each has a type, a length
-;  and a handle, followed by its text strings (each zero-terminated, the
-;  list ended by an extra zero); fields refer to strings by number.
+;  Screen (GOP)
 ; =============================================================================
-smbios_section:
-    lea rsi, [s_t_smbios]
+sec_gop:
+    PUSHALL
+    lea rsi, [s_t_gop]
     call title
-    api SYSTEM_TABLE
-    mov rcx, [rax + 104]
-    mov rbx, [rax + 112]
-    lea rsi, [smbios3_guid]     ; prefer the 64-bit SMBIOS 3 entry point
-    call find_config
-    jnc .v3
-    lea rsi, [smbios_guid]
-    call find_config
-    jnc .v2
-    lea rsi, [s_no_smbios]
-    call out_s
-    call emit
-    jmp emit
-.v3:
-    cmp dword [rax], '_SM3'
-    jne .bad
-    movzx ecx, byte [rax + 7]
-    mov [smb_major], cl
-    movzx ecx, byte [rax + 8]
-    mov [smb_minor], cl
-    mov rdx, [rax + 16]         ; table address
-    mov ecx, [rax + 12]         ; maximum table size
-    jmp .have
-.v2:
-    cmp dword [rax], '_SM_'
-    jne .bad
-    movzx ecx, byte [rax + 6]
-    mov [smb_major], cl
-    movzx ecx, byte [rax + 7]
-    mov [smb_minor], cl
-    mov edx, [rax + 24]
-    movzx ecx, word [rax + 22]
-.have:
-    test rdx, rdx
-    jz .bad
-    mov [smb_base], rdx
-    add rcx, rdx
-    mov [smb_end], rcx
-    lea rsi, [s_smb_version]
-    call out_s
-    movzx eax, byte [smb_major]
+    lea rcx, [guid_gop]
+    xor edx, edx
+    lea r8, [tmp_ptr]
+    mov rax, [bs]
+    mov rax, [rax + BS_LOCATE_PROT]
+    call efi
+    test rax, rax
+    jnz .none
+    mov rbx, [tmp_ptr]
+    mov r12, [rbx + 24]         ; Mode
+    mov rax, [r12 + 24]
+    mov [gop_fb], rax
+    OUT 'Frame buffer at '
+    call out_x
+    OUT ', '
+    mov rax, [r12 + 32]
+    call out_size
+    OUT ', mode '
+    mov eax, [r12 + 4]
     call out_dec
-    mov al, '.'
+    OUT ' of '
+    mov eax, [r12]
+    call out_dec
+    call emit
+    xor r13d, r13d
+.m:
+    cmp r13d, [r12]
+    jae .r
+    cmp r13d, 64
+    jae .r
+    mov rcx, rbx                ; QueryMode
+    mov edx, r13d
+    lea r8, [tmp_n]
+    lea r9, [tmp_ptr2]
+    mov rax, [rbx]
+    call efi
+    test rax, rax
+    jnz .mn
+    mov rsi, [tmp_ptr2]
+    OUT '  mode '
+    mov eax, r13d
+    call out_dec
+    OUT ': '
+    mov eax, [rsi + 4]
+    call out_dec
+    mov al, 'x'
     call out_c
-    movzx eax, byte [smb_minor]
+    mov eax, [rsi + 8]
     call out_dec
-    lea rsi, [s_smb_at]
-    call out_s
-    mov rax, [smb_base]
-    call out_addr
+    OUT ', format '
+    mov eax, [rsi + 12]
+    call out_dec
+    OUT ', stride '
+    mov eax, [rsi + 32]
+    call out_dec
     call emit
-    lea rsi, [smb_order]        ; one pass over the table per type, in order
-.pass:
-    movzx eax, byte [rsi]
-    cmp eax, 0xFF
-    je .passes_done
-    call smb_pass
-    inc rsi
-    jmp .pass
-.passes_done:
-    jmp emit
-.bad:
-    lea rsi, [s_bad_smbios]
-    call out_s
+    mov rcx, [tmp_ptr2]
+    mov rax, [bs]
+    mov rax, [rax + BS_FREE_POOL]
+    call efi
+.mn:
+    inc r13d
+    jmp .m
+.none:
+    OUT 'No graphics output protocol.'
     call emit
-    jmp emit
+.r:
+    POPALL
+    ret
 
-; EAX = structure type: call its printer for every structure of that type
-smb_pass:
+; =============================================================================
+;  Disks: every block device, what it is, and how fast it reads
+; =============================================================================
+; =============================================================================
+;  Drives: every disk the firmware can see, its partition table, the file
+;  system in each partition (recognised from the data itself, not only from
+;  the partition type) and whether AsmOS or the firmware can read it.
+;  It only reads sectors (UEFI Block I/O ReadBlocks); nothing is written to
+;  any disk except the report.
+; =============================================================================
+MAXP         equ 128
+PE_SIZE      equ 128            ; partition entry: +0 first block, +8 blocks,
+                                ; +16 scheme (1 GPT, 2 MBR), +17 MBR type,
+                                ; +24 GPT type GUID, +40 GPT name (36 UTF-16 chars)
+PROBE_MAX    equ 128 * 1024     ; bytes read from the start of each volume
+DRV_BUF      equ 2 * 1024 * 1024
+K_EMPTY      equ 0
+K_UNKNOWN    equ 1
+K_BOOT       equ 2
+K_FAT12      equ 3              ; from here on: a file system was recognised
+K_FAT16      equ 4
+K_FAT32      equ 5
+K_EXFAT      equ 6
+K_NTFS       equ 7
+K_BITL       equ 8
+K_REFS       equ 9
+K_EXT2       equ 10
+K_EXT3       equ 11
+K_EXT4       equ 12
+K_XFS        equ 13
+K_BTRFS      equ 14
+K_SWAP       equ 15
+K_LVM        equ 16
+K_LUKS       equ 17
+K_APFS       equ 18
+K_HFS        equ 19
+K_ISO        equ 20
+K_ERR        equ 21
+
+; SIG offset, text, label: jump to label if the text is at that offset
+%macro SIG 3
+    jmp %%go
+%%t db %2
+%%e:
+%%go:
+    mov edi, %1
+    lea rdx, [%%t]
+    mov ecx, %%e - %%t
+    call sig_at
+    je %3
+%endmacro
+
+sec_disks:
+    PUSHALL
+    lea rsi, [s_t_disks]
+    call stitle
+    mov dword [line_color], 0x8899AA
+    OUT '  every disk, its partitions and their file systems (found from the data itself);'
+    call emits
+    mov dword [line_color], 0x8899AA
+    OUT '  "AsmOS" = its own FAT32 driver (disks, mount, ls); "firmware" = the UEFI FAT driver'
+    call emits
+    mov rcx, DRV_BUF            ; 1 MB read buffer, 256 KB for GPT entries, partition list
+    call alloc_pages
+    mov [rd_buf], rax
+    test rax, rax
+    jz .r
+    lea rcx, [rax + 1024 * 1024]
+    mov [pt_buf], rcx
+    lea rcx, [rax + 1024 * 1024 + 256 * 1024]
+    mov [parts], rcx
+    mov dword [disk_no], 0
+    mov ecx, 2                  ; ByProtocol
+    lea rdx, [guid_blockio]
+    xor r8d, r8d
+    lea r9, [tmp_n]
+    lea r10, [tmp_ptr]
+    mov rax, [bs]
+    mov rax, [rax + BS_LOCATE_HBUF]
+    call efi
+    test rax, rax
+    jnz .vols
+    mov r12, [tmp_ptr]
+    mov r13, [tmp_n]
+    xor r14d, r14d
+.h:
+    cmp r14, r13
+    jae .free
+    mov rcx, [r12 + r14 * 8]
+    mov [cur_handle], rcx
+    lea rdx, [guid_blockio]
+    lea r8, [tmp_ptr2]
+    mov rax, [bs]
+    mov rax, [rax + BS_HANDLE_PROT]
+    call efi
+    test rax, rax
+    jnz .next
+    mov rbx, [tmp_ptr2]         ; Block I/O
+    mov [cur_bio], rbx
+    mov r15, [rbx + 8]          ; its media
+    cmp byte [r15 + 6], 0       ; a partition: shown under its disk
+    jne .next
+    call one_disk
+.next:
+    inc r14
+    jmp .h
+.free:
+    mov rcx, r12
+    mov rax, [bs]
+    mov rax, [rax + BS_FREE_POOL]
+    call efi
+.vols:
+    call fw_volumes
+.r:
+    mov rax, [rd_buf]
+    mov rcx, DRV_BUF
+    call free_pages
+    mov qword [rd_buf], 0
+    POPALL
+    ret
+
+; RBX = Block I/O of a whole disk, R15 = its media, [cur_handle]
+one_disk:
+    PUSHALL
+    inc dword [disk_no]
+    call emit
+    mov dword [line_color], 0x88C0D0
+    OUT 'Disk '
+    mov eax, [disk_no]
+    call out_dec
+    OUT ': '
+    mov rcx, [cur_handle]
+    call out_devpath
+    call emits
+    call disk_model
+    OUT '  '
+    cmp byte [r15 + 5], 0
+    jne .media
+    OUT 'no media'
+    call emits
+    jmp .r
+.media:
+    mov rax, [r15 + 24]         ; size = (last block + 1) * block size
+    inc rax
+    mov ecx, [r15 + 12]
+    imul rax, rcx
+    call out_size
+    OUT ', '
+    mov eax, [r15 + 12]
+    call out_dec
+    OUT '-byte blocks, '
+    lea rsi, [s_fixed]
+    cmp byte [r15 + 4], 0
+    je .fx
+    lea rsi, [s_removable]
+.fx:
+    call out_s
+    lea rsi, [s_rw]
+    cmp byte [r15 + 7], 0
+    je .rw
+    lea rsi, [s_ro]
+.rw:
+    call out_s
+    cmp byte [only_drives], 0
+    jne .nospeed
+    call disk_speed
+.nospeed:
+    call emits
+    mov dword [nparts], 0
+    xor eax, eax                ; the start of the disk: MBR, GPT header
+    mov rdx, [r15 + 24]
+    inc rdx
+    call read_at
+    jnc .read
+    OUT '  could not read the disk'
+    call emits
+    jmp .r
+.read:
+    mov rsi, [rd_buf]
+    call detect                 ; a file system on the whole disk?
+    mov [disk_kind], eax
+    call gpt_parse
+    jnc .gpt
+    mov eax, [disk_kind]
+    cmp eax, K_ISO
+    je .tryiso
+    cmp eax, K_FAT12
+    jae .whole
+.tryiso:
+    call mbr_parse
+    jnc .mbr
+    cmp dword [disk_kind], K_ISO
+    je .whole
+    OUT '  Partition table: none ('
+    mov eax, [disk_kind]
+    call kind_name
+    OUT ')'
+    call emits
+    jmp .r
+.whole:
+    OUT '  Partition table: none, the whole disk is one volume'
+    call emits
+    mov r8, [parts]             ; one entry for the whole disk
+    xor eax, eax
+    mov rdx, [r15 + 24]
+    inc rdx
+    xor ecx, ecx
+    call add_part
+    jmp .list
+.gpt:
+    OUT '  Partition table: GPT, '
+    jmp .count
+.mbr:
+    OUT '  Partition table: MBR, '
+.count:
+    mov eax, [nparts]
+    call out_dec
+    OUT ' partition(s)'
+    cmp dword [disk_kind], K_ISO
+    jne .noiso
+    OUT ' (and the whole disk is an ISO 9660 image)'
+.noiso:
+    call emits
+.list:
+    mov dword [line_color], 0x8899AA
+    OUT '    #'
+    mov ecx, 8
+    call out_pad
+    OUT 'start block'
+    mov ecx, 23
+    call out_pad
+    OUT 'size'
+    mov ecx, 34
+    call out_pad
+    OUT 'type'
+    mov ecx, 56
+    call out_pad
+    OUT 'file system'
+    mov ecx, 69
+    call out_pad
+    OUT 'label'
+    mov ecx, 94
+    call out_pad
+    OUT 'access'
+    call emits
+    xor r12d, r12d
+.p:
+    cmp r12d, [nparts]
+    jae .r
+    mov r8, r12
+    shl r8, 7
+    add r8, [parts]
+    call one_part
+    inc r12d
+    jmp .p
+.r:
+    POPALL
+    ret
+
+; R8 = partition entry, R12 = its index: probe it and print one line
+one_part:
+    PUSHALL
+    mov rax, [r8]
+    mov rdx, [r8 + 8]
+    call read_at
+    mov eax, K_ERR
+    jc .k
+    mov rsi, [rd_buf]
+    call detect
+.k:
+    mov [part_kind], eax
+    OUT '  '
+    lea eax, [r12 + 1]
+    mov ecx, 3
+    call out_pad_dec
+    mov ecx, 8
+    call out_pad
+    mov rax, [r8]
+    call out_dec
+    mov ecx, 23
+    call out_pad
+    mov rax, [r8 + 8]
+    mov ecx, [r15 + 12]
+    imul rax, rcx
+    call out_size
+    mov ecx, 34
+    call out_pad
+    call part_type
+    mov ecx, 56
+    call out_pad
+    mov eax, [part_kind]
+    call kind_name
+    mov ecx, 69
+    call out_pad
+    cmp byte [fs_label], 0
+    je .nolab
+    mov al, '"'
+    call out_c
+    lea rsi, [fs_label]
+    call out_s
+    mov al, '"'
+    call out_c
+.nolab:
+    mov ecx, 94
+    call out_pad
+    mov eax, [part_kind]
+    call kind_access
+    cmp byte [r8 + 16], 1       ; a GPT partition's own name
+    jne .e
+    cmp word [r8 + 40], 0
+    je .e
+    OUT '  name "'
+    lea rsi, [r8 + 40]
+    call out_w
+    mov al, '"'
+    call out_c
+.e:
+    mov eax, [part_kind]
+    mov dword [line_color], 0xA3BE8C   ; green: readable now
+    cmp eax, K_FAT12
+    jb .grey
+    cmp eax, K_FAT32
+    jbe .show
+    mov dword [line_color], 0xEBCB8B   ; yellow: needs a driver or a key
+    cmp eax, K_ERR
+    jne .show
+    mov dword [line_color], 0xFF7070
+    jmp .show
+.grey:
+    mov dword [line_color], 0x8899AA
+.show:
+    call emits
+    POPALL
+    ret
+
+; EAX = number, ECX = width: right-aligned
+out_pad_dec:
     push rax
     push rbx
     push rcx
-    push rsi
-    mov [smb_type], al
-    cmp eax, 17                 ; memory modules: count them as we go
-    jne .start
-    mov qword [mem_total], 0
-    mov dword [mem_used], 0
-    mov dword [mem_slots], 0
-.start:
-    mov rbx, [smb_base]
-.l:
-    lea rax, [rbx + 4]
-    cmp rax, [smb_end]
-    ja .done
-    movzx ecx, byte [rbx + 1]   ; formatted length
-    cmp ecx, 4
-    jb .done
-    cmp byte [rbx], 127         ; end-of-table structure
-    je .done
-    mov al, [rbx]
-    cmp al, [smb_type]
-    jne .next
-    push rcx
-    call smb_print
-    pop rcx
-.next:
-    lea rsi, [rbx + rcx]        ; skip the strings: up to a double zero
-.z:
-    cmp rsi, [smb_end]
-    jae .done
-    cmp word [rsi], 0
-    je .found
-    inc rsi
-    jmp .z
-.found:
-    lea rbx, [rsi + 2]
-    jmp .l
-.done:
-    cmp byte [smb_type], 17
-    jne .ret
-    cmp dword [mem_slots], 0
-    je .ret
-    lea rsi, [s_installed]      ; memory summary after the module list
-    call out_s
-    mov rax, [mem_total]
-    call out_mb
-    lea rsi, [s_in]
-    call out_s
-    mov eax, [mem_used]
+    push rdx
+    mov ebx, ecx
+    mov ecx, 1
+    mov edx, eax
+.w:
+    cmp edx, 10
+    jb .d
+    push rax
+    mov eax, edx
+    xor edx, edx
+    push rbx
+    mov ebx, 10
+    div ebx
+    pop rbx
+    mov edx, eax
+    pop rax
+    inc ecx
+    jmp .w
+.d:
+    cmp ecx, ebx
+    jae .o
+    push rax
+    mov al, ' '
+    call out_c
+    pop rax
+    inc ecx
+    jmp .d
+.o:
     call out_dec
-    lea rsi, [s_of]
-    call out_s
-    mov eax, [mem_slots]
-    call out_dec
-    lea rsi, [s_slots_used]
-    call out_s
-    call emit
-.ret:
-    pop rsi
+    pop rdx
     pop rcx
     pop rbx
     pop rax
     ret
 
-smb_print:                      ; RBX = structure
-    movzx eax, byte [rbx]
-    cmp eax, 0
-    je smb_bios
-    cmp eax, 1
-    je smb_system
-    cmp eax, 2
-    je smb_board
-    cmp eax, 3
-    je smb_chassis
-    cmp eax, 4
-    je smb_cpu
-    cmp eax, 16
-    je smb_memarray
-    cmp eax, 17
-    je smb_memdev
-    ret
-
-; ECX = offset of a string number in structure RBX -> RSI = string, or 0
-smb_string:
+; RAX = first block, RDX = blocks from there -> up to PROBE_MAX bytes in
+; [rd_buf], [got] = bytes read; CF=1 if the read failed
+read_at:
     push rax
+    push rcx
     push rdx
-    xor esi, esi
-    movzx edx, byte [rbx + 1]
-    cmp ecx, edx                ; field not present in this version
-    jae .ret
-    movzx eax, byte [rbx + rcx]
-    test eax, eax
-    jz .ret                     ; string 0 = none
-    lea rsi, [rbx + rdx]
-.walk:
-    dec eax
-    jz .check
-.skip:
-    cmp rsi, [smb_end]
-    jae .none
-    cmp byte [rsi], 0
-    je .next
-    inc rsi
-    jmp .skip
-.next:
-    inc rsi
-    cmp byte [rsi], 0           ; end of the string list
-    je .none
-    jmp .walk
-.check:
-    cmp byte [rsi], 0
-    jne .ret
-.none:
-    xor esi, esi
-.ret:
+    push r8
+    push r9
+    push r10
+    push r11
+    mov r8, rax
+    mov ecx, [r15 + 12]         ; block size
+    test ecx, ecx
+    jz .err
+    cmp ecx, PROBE_MAX
+    ja .err
+    mov r9, rdx
+    imul r9, rcx
+    cmp r9, PROBE_MAX
+    jbe .s
+    mov r9d, PROBE_MAX
+.s:
+    mov rax, r9
+    xor edx, edx
+    div rcx
+    imul rax, rcx
+    mov r9, rax
+    test r9, r9
+    jz .err
+    mov [got], r9
+    mov rcx, rbx
+    mov edx, [r15]              ; MediaId
+    mov r10, [rd_buf]
+    mov rax, [rbx + 24]         ; ReadBlocks
+    call efi
+    test rax, rax
+    jnz .err
+    clc
+    jmp .r
+.err:
+    mov qword [got], 0
+    stc
+.r:
+    pop r11
+    pop r10
+    pop r9
+    pop r8
     pop rdx
+    pop rcx
     pop rax
     ret
 
-; ECX = offset of a string number: print the string (trailing spaces
-; dropped). CF=1 if there is none.
-smb_field:
+; RSI = buffer, EDI = offset, RDX = text, ECX = its length -> ZF=1 if the
+; text is there (and within the [got] bytes read)
+sig_at:
     push rsi
-    push rcx
-    call smb_string
-    test rsi, rsi
-    jz .none
-    xor ecx, ecx
-.len:
-    cmp byte [rsi + rcx], 0
-    je .print
-    inc ecx
-    jmp .len
-.print:
-    call out_chars
-    pop rcx
+    push rdi
+    lea eax, [rdi + rcx]
+    cmp rax, [got]
+    ja .no
+    add rsi, rdi
+    mov rdi, rdx
+    repe cmpsb
+    pop rdi
     pop rsi
+    ret
+.no:
+    or eax, 1                   ; ZF=0
+    pop rdi
+    pop rsi
+    ret
+
+; RSI = the first bytes of a volume ([got] of them) -> EAX = kind (K_...),
+; [fs_label] = its label when the format keeps one in the first sectors
+detect:
+    push rbx
+    push rcx
+    push rdx
+    push rdi
+    mov byte [fs_label], 0
+    SIG 0, {'LUKS', 0xBA, 0xBE}, .luks
+    SIG 3, '-FVE-FS-', .bitl
+    SIG 3, 'NTFS    ', .ntfs
+    SIG 3, 'EXFAT   ', .exfat
+    SIG 3, {'ReFS', 0, 0, 0, 0}, .refs
+    SIG 0, 'XFSB', .xfs
+    SIG 32, 'NXSB', .apfs
+    SIG 1080, {0x53, 0xEF}, .ext
+    SIG 1024, 'H+', .hfs
+    SIG 1024, 'HX', .hfs
+    SIG 65600, '_BHRfS_M', .btrfs
+    SIG 4086, 'SWAPSPACE2', .swap
+    SIG 4086, 'SWAP-SPACE', .swap
+    SIG 512, 'LABELONE', .lvm
+    SIG 32769, 'CD001', .iso
+    SIG 510, {0x55, 0xAA}, .bootsig
+    mov rcx, [got]              ; nothing known: all zeros?
+    cmp rcx, 4096
+    jbe .z
+    mov ecx, 4096
+.z:
+    xor ebx, ebx
+.zl:
+    cmp rbx, rcx
+    jae .empty
+    cmp byte [rsi + rbx], 0
+    jne .unknown
+    inc rbx
+    jmp .zl
+.empty:
+    mov eax, K_EMPTY
+    jmp .r
+.unknown:
+    mov eax, K_UNKNOWN
+    jmp .r
+.bootsig:
+    SIG 82, 'FAT32   ', .fat32
+    SIG 54, 'FAT16   ', .fat16
+    SIG 54, 'FAT12   ', .fat12
+    SIG 54, 'FAT     ', .fat16
+    mov eax, K_BOOT
+    jmp .r
+.fat32:
+    mov edi, 71
+    mov ecx, 11
+    call copy_label
+    mov eax, K_FAT32
+    jmp .r
+.fat16:
+    mov edi, 43
+    mov ecx, 11
+    call copy_label
+    mov eax, K_FAT16
+    jmp .r
+.fat12:
+    mov edi, 43
+    mov ecx, 11
+    call copy_label
+    mov eax, K_FAT12
+    jmp .r
+.ext:
+    mov edi, 1024 + 120
+    mov ecx, 16
+    call copy_label
+    mov eax, K_EXT4
+    test dword [rsi + 1024 + 96], 0x2C0   ; extents, 64bit, flex_bg
+    jnz .r
+    mov eax, K_EXT3
+    test dword [rsi + 1024 + 92], 4       ; has_journal
+    jnz .r
+    mov eax, K_EXT2
+    jmp .r
+.xfs:
+    mov edi, 108
+    mov ecx, 12
+    call copy_label
+    mov eax, K_XFS
+    jmp .r
+.btrfs:
+    mov edi, 65536 + 0x12B
+    mov ecx, 32
+    call copy_label
+    mov eax, K_BTRFS
+    jmp .r
+.luks:
+    mov eax, K_LUKS
+    jmp .r
+.bitl:
+    mov eax, K_BITL
+    jmp .r
+.ntfs:
+    mov eax, K_NTFS
+    jmp .r
+.exfat:
+    mov eax, K_EXFAT
+    jmp .r
+.refs:
+    mov eax, K_REFS
+    jmp .r
+.apfs:
+    mov eax, K_APFS
+    jmp .r
+.hfs:
+    mov eax, K_HFS
+    jmp .r
+.swap:
+    mov eax, K_SWAP
+    jmp .r
+.lvm:
+    mov eax, K_LVM
+    jmp .r
+.iso:
+    mov edi, 32768 + 40         ; volume identifier
+    mov ecx, 32
+    call copy_label
+    mov eax, K_ISO
+.r:
+    pop rdi
+    pop rdx
+    pop rcx
+    pop rbx
+    ret
+
+; RSI = buffer, EDI = offset, ECX = most characters -> [fs_label] (ASCII,
+; trailing spaces dropped)
+copy_label:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    lea eax, [rdi + rcx]
+    cmp rax, [got]
+    ja .r
+    lea rdx, [fs_label]
+    xor ebx, ebx
+.l:
+    cmp ebx, ecx
+    jae .t
+    mov al, [rsi + rdi]
+    test al, al
+    jz .t
+    cmp al, 32
+    jb .q
+    cmp al, 126
+    jbe .ok
+.q:
+    mov al, '?'
+.ok:
+    mov [rdx + rbx], al
+    inc ebx
+    inc edi
+    jmp .l
+.t:
+    test ebx, ebx
+    jz .z
+    cmp byte [rdx + rbx - 1], ' '
+    jne .z
+    dec ebx
+    jmp .t
+.z:
+    mov byte [rdx + rbx], 0
+.r:
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+; [rd_buf] holds the start of the disk -> CF=0 and the partitions in [parts]
+; if it has a GPT (header at block 1)
+gpt_parse:
+    PUSHALL
+    mov ecx, [r15 + 12]
+    lea rax, [rcx + 92]
+    cmp rax, [got]
+    ja .no
+    mov rsi, [rd_buf]
+    add rsi, rcx
+    cmp dword [rsi], 'EFI '
+    jne .no
+    cmp dword [rsi + 4], 'PART'
+    jne .no
+    mov r13, [rsi + 72]         ; first block of the entries
+    mov r14d, [rsi + 80]        ; number of entries
+    mov ebx, [rsi + 84]         ; size of one
+    cmp ebx, 128
+    jb .no
+    cmp ebx, 4096
+    ja .no
+    mov eax, 256 * 1024         ; at most 256 KB of entries
+    xor edx, edx
+    div ebx
+    cmp r14d, eax
+    jbe .n
+    mov r14d, eax
+.n:
+    test r14d, r14d
+    jz .no
+    mov eax, r14d
+    imul eax, ebx               ; bytes, rounded up to whole blocks
+    mov ecx, [r15 + 12]
+    add eax, ecx
+    dec eax
+    xor edx, edx
+    div ecx
+    imul eax, ecx
+    mov r9d, eax
+    mov rcx, [cur_bio]
+    mov edx, [r15]
+    mov r8, r13
+    mov r10, [pt_buf]
+    mov rax, [rcx + 24]
+    call efi
+    test rax, rax
+    jnz .no
+    mov rsi, [pt_buf]
+    xor r12d, r12d
+.e:
+    cmp r12d, r14d
+    jae .ok
+    mov rax, [rsi]              ; an unused entry has a zero type GUID
+    or rax, [rsi + 8]
+    jz .skip
+    mov rax, [rsi + 32]         ; first block
+    mov rdx, [rsi + 40]         ; last block
+    sub rdx, rax
+    inc rdx
+    mov ecx, 1
+    call add_part
+    test r9, r9                 ; R9 = the new entry (0 if the list is full)
+    jz .skip
+    mov rax, [rsi]
+    mov [r9 + 24], rax
+    mov rax, [rsi + 8]
+    mov [r9 + 32], rax
+    push rsi
+    lea rdi, [r9 + 40]
+    add rsi, 56
+    mov ecx, 72
+    rep movsb
+    pop rsi
+.skip:
+    add rsi, rbx
+    inc r12d
+    jmp .e
+.ok:
+    POPALL
     clc
     ret
-.none:
-    pop rcx
-    pop rsi
+.no:
+    POPALL
     stc
     ret
 
-; Like smb_field, but with a leading separator (RSI = text) if present
-smb_field_sep:
-    push rsi
-    push rcx
-    call smb_string
-    test rsi, rsi
-    pop rcx
-    pop rsi
-    jz .none
-    call out_s
-    jmp smb_field
-.none:
-    stc
-    ret
-
-smb_label:                      ; RSI = "  Label       "
-    call out_s
-    ret
-
-smb_system:                     ; type 1
-    lea rsi, [s_l_computer]
-    call smb_label
-    mov ecx, 4                  ; manufacturer, product
-    call smb_field
-    lea rsi, [s_space]
-    mov ecx, 5
-    call smb_field_sep
-    lea rsi, [s_version_sep]
-    mov ecx, 6
-    call smb_field_sep
-    call emit
-    mov ecx, 0x1A               ; family (SMBIOS 2.4+)
-    call smb_string
-    test rsi, rsi
-    jz .serial
-    lea rsi, [s_l_family]
-    call smb_label
-    mov ecx, 0x1A
-    call smb_field
-    lea rsi, [s_sku]
-    mov ecx, 0x19
-    call smb_field_sep
-    call emit
-.serial:
-    mov ecx, 7
-    call smb_string
-    test rsi, rsi
+; [rd_buf] holds the start of the disk -> CF=0 and the partitions in [parts]
+; if it has an MBR partition table (logical partitions included)
+mbr_parse:
+    PUSHALL
+    mov rsi, [rd_buf]
+    cmp qword [got], 512
+    jb .no
+    cmp word [rsi + 510], 0xAA55
+    jne .no
+    xor r12d, r12d
+    xor r13d, r13d              ; extended partition's first block
+.c:                             ; check: a status byte of 0 or 0x80 only
+    mov rdi, r12
+    shl rdi, 4
+    mov al, [rsi + 446 + rdi]
+    test al, 0x7F
+    jnz .no
+    inc r12d
+    cmp r12d, 4
+    jb .c
+    xor r12d, r12d
+.e:
+    mov rdi, r12
+    shl rdi, 4
+    lea rdi, [rsi + 446 + rdi]
+    movzx ecx, byte [rdi + 4]
+    test ecx, ecx
+    jz .next
+    mov eax, [rdi + 8]
+    mov edx, [rdi + 12]
+    test edx, edx
+    jz .next
+    cmp cl, 0x05
+    je .ext
+    cmp cl, 0x0F
+    je .ext
+    cmp cl, 0x85
+    je .ext
+    shl ecx, 8
+    or ecx, 2
+    call add_part
+    jmp .next
+.ext:
+    test r13, r13
+    jnz .next
+    mov r13, rax
+.next:
+    inc r12d
+    cmp r12d, 4
+    jb .e
+    test r13, r13               ; logical partitions: a chain of EBRs
     jz .done
-    lea rsi, [s_l_serial]
-    call smb_label
-    mov ecx, 7
-    call smb_field
-    call emit
+    mov r14, r13                ; this EBR
+    xor r12d, r12d
+.ebr:
+    inc r12d
+    cmp r12d, 64
+    ja .done
+    mov rax, r14
+    mov edx, 1
+    call read_at
+    jc .done
+    mov rsi, [rd_buf]
+    cmp word [rsi + 510], 0xAA55
+    jne .done
+    movzx ecx, byte [rsi + 446 + 4]
+    test ecx, ecx
+    jz .link
+    mov eax, [rsi + 446 + 8]
+    add rax, r14
+    mov edx, [rsi + 446 + 12]
+    shl ecx, 8
+    or ecx, 2
+    call add_part
+.link:
+    movzx ecx, byte [rsi + 462 + 4]
+    test ecx, ecx
+    jz .done
+    mov eax, [rsi + 462 + 8]
+    test eax, eax
+    jz .done
+    add rax, r13
+    mov r14, rax
+    jmp .ebr
 .done:
+    cmp dword [nparts], 0
+    je .no
+    POPALL
+    clc
+    ret
+.no:
+    POPALL
+    stc
     ret
 
-smb_board:                      ; type 2
-    lea rsi, [s_l_board]
-    call smb_label
-    mov ecx, 4
-    call smb_field
-    lea rsi, [s_space]
-    mov ecx, 5
-    call smb_field_sep
-    lea rsi, [s_version_sep]
-    mov ecx, 6
-    call smb_field_sep
-    call emit
+; RAX = first block, RDX = blocks, CL = scheme, CH = MBR type -> a new entry
+; in [parts], R9 = it (0 if the list is full)
+add_part:
+    push rax
+    push rcx
+    push rdi
+    xor r9d, r9d
+    cmp dword [nparts], MAXP
+    jae .r
+    mov r9d, [nparts]
+    shl r9, 7
+    add r9, [parts]
+    push rax
+    push rcx
+    mov rdi, r9
+    xor eax, eax
+    mov ecx, PE_SIZE / 8
+    rep stosq
+    pop rcx
+    pop rax
+    mov [r9], rax
+    mov [r9 + 8], rdx
+    mov [r9 + 16], cx           ; scheme, then the MBR type
+    inc dword [nparts]
+.r:
+    pop rdi
+    pop rcx
+    pop rax
     ret
 
-smb_chassis:                    ; type 3
-    lea rsi, [s_l_chassis]
-    call smb_label
-    movzx eax, byte [rbx + 5]
-    and eax, 0x7F
-    lea rsi, [chassis_names]
-    call lookup_name
-    jnc .named
-    lea rsi, [s_type]
+; R8 = partition entry: its type's name
+part_type:
+    push rax
+    push rcx
+    push rsi
+    push rdi
+    cmp byte [r8 + 16], 1
+    je .gpt
+    cmp byte [r8 + 16], 2
+    je .mbr
+    OUT 'whole disk'
+    jmp .r
+.mbr:
+    movzx eax, byte [r8 + 17]
+    lea rsi, [mbr_types]
+.ml:
+    mov cl, [rsi]
+    test cl, cl
+    jz .munk
+    inc rsi
+    cmp cl, al
+    je .found
+.mskip:
+    cmp byte [rsi], 0
+    je .mn
+    inc rsi
+    jmp .mskip
+.mn:
+    inc rsi
+    jmp .ml
+.munk:
+    OUT 'MBR type 0x'
+    mov ecx, 2
+    call out_hex
+    jmp .r
+.gpt:
+    lea rsi, [gpt_types]
+.gl:
+    cmp dword [rsi], -1
+    je .gunk
+    lea rdi, [r8 + 24]
+    push rsi
+    mov ecx, 16
+    repe cmpsb
+    pop rsi
+    je .gfound
+    add rsi, 16
+.gskip:
+    cmp byte [rsi], 0
+    je .gn
+    inc rsi
+    jmp .gskip
+.gn:
+    inc rsi
+    jmp .gl
+.gfound:
+    add rsi, 16
+.found:
     call out_s
-    call out_dec
-    jmp .maker
-.named:
-    call out_s
-.maker:
-    lea rsi, [s_by]
-    mov ecx, 4
-    call smb_field_sep
-    call emit
+    jmp .r
+.gunk:
+    lea rsi, [r8 + 24]
+    call out_guid
+.r:
+    pop rdi
+    pop rsi
+    pop rcx
+    pop rax
     ret
 
-smb_bios:                       ; type 0
-    lea rsi, [s_l_bios]
-    call smb_label
-    mov ecx, 4                  ; vendor, version
-    call smb_field
-    lea rsi, [s_space]
-    mov ecx, 5
-    call smb_field_sep
-    lea rsi, [s_dated]
+; EAX = kind: its name / what can read it
+kind_name:
+    push rax
+    push rsi
+    shl eax, 1
+    jmp kind_out
+kind_access:
+    push rax
+    push rsi
+    shl eax, 1
+    inc eax
+kind_out:
+    lea rsi, [kinds]
+.l:
+    test eax, eax
+    jz .o
+.s:
+    cmp byte [rsi], 0
+    je .n
+    inc rsi
+    jmp .s
+.n:
+    inc rsi
+    dec eax
+    jmp .l
+.o:
+    call out_s
+    pop rsi
+    pop rax
+    ret
+
+; [cur_handle]: the drive's model from the firmware's Disk Info protocol
+; (ATA IDENTIFY for SATA/IDE, SCSI INQUIRY for USB and SCSI), if it offers one
+disk_model:
+    PUSHALL
+    mov rcx, [cur_handle]
+    lea rdx, [guid_diskinfo]
+    lea r8, [tmp_ptr3]
+    mov rax, [bs]
+    mov rax, [rax + BS_HANDLE_PROT]
+    call efi
+    test rax, rax
+    jnz .r
+    mov rbx, [tmp_ptr3]
+    lea rdi, [guid_di_ahci]
+    call guid_is
+    je .ata
+    lea rdi, [guid_di_ide]
+    call guid_is
+    je .ata
+    lea rdi, [guid_di_usb]
+    call guid_is
+    je .inq
+    lea rdi, [guid_di_scsi]
+    call guid_is
+    je .inq
+    lea rdi, [guid_di_nvme]
+    call guid_is
+    jne .r
+    OUT '  NVMe drive'
+    call emits
+    jmp .r
+.ata:
+    mov qword [tmp_n], 512
+    mov rcx, rbx
+    mov rdx, [pt_buf]
+    lea r8, [tmp_n]
+    mov rax, [rbx + 24]         ; Identify
+    call efi
+    test rax, rax
+    jnz .r
+    mov rsi, [pt_buf]           ; model: words 27-46, each byte-swapped
+    lea rdi, [model]
+    xor ecx, ecx
+.sw:
+    mov ax, [rsi + 54 + rcx * 2]
+    xchg al, ah
+    mov [rdi + rcx * 2], ax
+    inc ecx
+    cmp ecx, 20
+    jb .sw
+    OUT '  Model: '
+    lea rsi, [model]
+    mov ecx, 40
+    call out_chars
+    OUT ' (SATA)'
+    call emits
+    jmp .r
+.inq:
+    mov qword [tmp_n], 96
+    mov rcx, rbx
+    mov rdx, [pt_buf]
+    lea r8, [tmp_n]
+    mov rax, [rbx + 16]         ; Inquiry
+    call efi
+    test rax, rax
+    jnz .r
+    cmp qword [tmp_n], 32
+    jb .r
+    OUT '  Model: '
+    mov rsi, [pt_buf]
+    add rsi, 8
     mov ecx, 8
-    call smb_field_sep
-    cmp byte [rbx + 1], 0x16    ; BIOS release major/minor (2.4+)
-    jb .done
-    cmp byte [rbx + 0x14], 0xFF
-    je .done
-    lea rsi, [s_bios_rel]
+    call out_chars
+    mov al, ' '
+    call out_c
+    add rsi, 8
+    mov ecx, 16
+    call out_chars
+    call emits
+.r:
+    POPALL
+    ret
+
+; RBX = Disk Info protocol, RDI = interface GUID -> ZF=1 if it is that one
+guid_is:
+    push rcx
+    push rsi
+    push rdi
+    mov rsi, rbx
+    mov ecx, 16
+    repe cmpsb
+    pop rdi
+    pop rsi
+    pop rcx
+    ret
+
+; every volume the firmware's own driver has opened, with its label and space
+fw_volumes:
+    PUSHALL
+    lea rsi, [s_t_vols]
+    call stitle
+    mov ecx, 2
+    lea rdx, [guid_sfs]
+    xor r8d, r8d
+    lea r9, [tmp_n]
+    lea r10, [tmp_ptr]
+    mov rax, [bs]
+    mov rax, [rax + BS_LOCATE_HBUF]
+    call efi
+    test rax, rax
+    jnz .none
+    mov r12, [tmp_ptr]
+    mov r13, [tmp_n]
+    xor r14d, r14d
+.h:
+    cmp r14, r13
+    jae .free
+    mov rcx, [r12 + r14 * 8]
+    lea rdx, [guid_sfs]
+    lea r8, [tmp_ptr2]
+    mov rax, [bs]
+    mov rax, [rax + BS_HANDLE_PROT]
+    call efi
+    test rax, rax
+    jnz .next
+    mov rcx, [tmp_ptr2]
+    lea rdx, [tmp_root]
+    mov rax, [rcx + 8]          ; OpenVolume
+    call efi
+    test rax, rax
+    jnz .next
+    OUT '  '
+    mov rcx, [r12 + r14 * 8]
+    call out_devpath
+    mov ecx, 48
+    call out_pad
+    mov qword [tmp_n], 1024
+    mov rcx, [tmp_root]
+    lea rdx, [guid_fsinfo]
+    lea r8, [tmp_n]
+    mov r9, [pt_buf]
+    mov rax, [rcx + 64]         ; GetInfo
+    call efi
+    test rax, rax
+    jnz .noinfo
+    mov rbx, [pt_buf]
+    mov al, '"'
+    call out_c
+    lea rsi, [rbx + 36]
+    call out_w
+    mov al, '"'
+    call out_c
+    mov ecx, 64
+    call out_pad
+    mov rax, [rbx + 16]
+    call out_size
+    OUT ', '
+    mov rax, [rbx + 24]
+    call out_size
+    OUT ' free'
+    cmp byte [rbx + 8], 0
+    je .noinfo
+    OUT ', read-only'
+.noinfo:
+    mov rax, [r12 + r14 * 8]
+    cmp rax, [vol_handle]
+    jne .close
+    OUT '   <- this report is saved here'
+.close:
+    mov rcx, [tmp_root]
+    mov rax, [rcx + 16]         ; Close
+    call efi
+    call emits
+.next:
+    inc r14
+    jmp .h
+.free:
+    mov rcx, r12
+    mov rax, [bs]
+    mov rax, [rax + BS_FREE_POOL]
+    call efi
+    jmp .r
+.none:
+    OUT '  none'
+    call emits
+.r:
+    POPALL
+    ret
+
+; RSI = section title, on the screen and in the report
+stitle:
+    call emits
+    push rsi
+    mov dword [line_color], 0xFFD166
+    OUT '==== '
+    pop rsi
     call out_s
-    movzx eax, byte [rbx + 0x14]
+    OUT ' ===='
+    jmp emits
+
+; RBX = Block I/O, R15 = its media: read 64 MB from the start, show MB/s
+disk_speed:
+    PUSHALL
+    cmp qword [rd_buf], 0
+    je .r
+    mov ecx, [r15 + 12]
+    test ecx, ecx
+    jz .r
+    cmp ecx, 4096
+    ja .r
+    mov rax, [r15 + 24]
+    inc rax
+    imul rax, rcx
+    cmp rax, 128 * 1024 * 1024
+    jb .r
+    mov dword [rd_mb], 0
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r12, rax
+    xor r13d, r13d              ; LBA
+.l:
+    mov rcx, rbx
+    mov edx, [r15]              ; MediaId
+    mov r8, r13
+    mov r9d, 1024 * 1024
+    mov r10, [rd_buf]
+    mov rax, [rbx + 24]         ; ReadBlocks
+    call efi
+    test rax, rax
+    jnz .fail
+    mov eax, 1024 * 1024
+    xor edx, edx
+    div dword [r15 + 12]
+    add r13, rax
+    inc dword [rd_mb]
+    cmp dword [rd_mb], 64
+    jb .l
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r12
+    mov rcx, rax
+    mov rax, 64 * 1024 * 1024
+    call rate_mb                ; -> RAX MB/s
+    OUT ', reads '
     call out_dec
+    OUT ' MB/s'
+    jmp .r
+.fail:
+    OUT ', read error'
+.r:
+    POPALL
+    ret
+
+; RAX = bytes moved, RCX = TSC ticks it took -> RAX = MB per second
+rate_mb:
+    push rdx
+    push rcx
+    test rcx, rcx
+    jnz .ok
+    inc rcx
+.ok:
+    mul qword [tsc_hz]          ; bytes * ticks/s / ticks
+    div rcx
+    xor edx, edx
+    mov ecx, 1000000
+    div rcx
+    pop rcx
+    pop rdx
+    ret
+
+; RCX = handle: its device path, briefly ("PciRoot/PCI(1D.0)/NVMe(1)")
+out_devpath:
+    PUSHALL
+    lea rdx, [guid_devpath]
+    lea r8, [tmp_ptr3]
+    mov rax, [bs]
+    mov rax, [rax + BS_HANDLE_PROT]
+    call efi
+    test rax, rax
+    jnz .none
+    mov rsi, [tmp_ptr3]
+    xor r12d, r12d
+.n:
+    inc r12d
+    cmp r12d, 16
+    ja .r
+    movzx eax, byte [rsi]
+    movzx ecx, byte [rsi + 1]
+    movzx edx, word [rsi + 2]
+    cmp eax, 0x7F
+    je .r
+    cmp edx, 4
+    jb .r
+    cmp r12d, 1
+    je .first
+    mov al, '/'
+    call out_c
+.first:
+    movzx eax, byte [rsi]
+    shl eax, 8
+    or eax, ecx
+    cmp eax, 0x0101
+    je .pci
+    cmp eax, 0x0201
+    je .acpi
+    cmp eax, 0x0305
+    je .usb
+    cmp eax, 0x0317
+    je .nvme
+    cmp eax, 0x0312
+    je .sata
+    cmp eax, 0x0301
+    je .ata
+    cmp eax, 0x030F
+    je .usbc
+    cmp eax, 0x0401
+    je .hd
+    cmp eax, 0x0402
+    je .cd
+    cmp eax, 0x0110
+    je .ctrl
+    shr eax, 8
+    mov ecx, 2
+    call out_hex
     mov al, '.'
     call out_c
-    movzx eax, byte [rbx + 0x15]
+    movzx eax, byte [rsi + 1]
+    call out_hex
+    jmp .adv
+.pci:
+    OUT 'PCI('
+    movzx eax, byte [rsi + 5]
+    mov ecx, 2
+    call out_hex
+    mov al, '.'
+    call out_c
+    movzx eax, byte [rsi + 4]
+    mov ecx, 1
+    call out_hex
+    mov al, ')'
+    call out_c
+    jmp .adv
+.acpi:
+    OUT 'PciRoot'
+    jmp .adv
+.usb:
+    OUT 'USB('
+    movzx eax, byte [rsi + 4]
     call out_dec
     mov al, ')'
     call out_c
-.done:
-    call emit
+    jmp .adv
+.usbc:
+    OUT 'USBClass'
+    jmp .adv
+.nvme:
+    OUT 'NVMe('
+    mov eax, [rsi + 4]
+    call out_dec
+    mov al, ')'
+    call out_c
+    jmp .adv
+.sata:
+    OUT 'SATA('
+    movzx eax, word [rsi + 4]
+    call out_dec
+    mov al, ')'
+    call out_c
+    jmp .adv
+.ata:
+    OUT 'ATA'
+    jmp .adv
+.hd:
+    OUT 'HD('
+    mov eax, [rsi + 4]
+    call out_dec
+    mov al, ')'
+    call out_c
+    jmp .adv
+.cd:
+    OUT 'CD'
+    jmp .adv
+.ctrl:
+    OUT 'Ctrl'
+.adv:
+    movzx eax, word [rsi + 2]
+    add rsi, rax
+    jmp .n
+.none:
+    OUT '(no device path)'
+.r:
+    POPALL
     ret
 
-smb_cpu:                        ; type 4
-    lea rsi, [s_l_cpu]
-    call smb_label
-    mov ecx, 4                  ; socket name
-    call smb_field
-    jc .no_socket
-    lea rsi, [s_colon]
-    call out_s
-.no_socket:
-    test byte [rbx + 0x18], 0x40 ; socket populated?
-    jnz .populated
-    lea rsi, [s_empty_socket]
-    call out_s
-    jmp emit
-.populated:
-    mov ecx, 0x10               ; version: usually the model name
-    call smb_field
-    jnc .speeds
-    mov ecx, 7                  ; else the manufacturer
-    call smb_field
-.speeds:
-    cmp byte [rbx + 1], 0x26    ; cores / threads (2.5+)
-    jb .mhz
-    movzx eax, byte [rbx + 0x23]
-    test eax, eax
-    jz .mhz
-    lea rsi, [s_comma]
-    call out_s
-    call out_dec
-    lea rsi, [s_cores]
-    call out_s
-    movzx eax, byte [rbx + 0x25]
-    test eax, eax
-    jz .mhz
-    lea rsi, [s_slash]
-    call out_s
-    call out_dec
-    lea rsi, [s_threads2]
-    call out_s
-.mhz:
-    movzx eax, word [rbx + 0x14] ; maximum speed
-    test eax, eax
+; =============================================================================
+;  How much memory a program can really get
+; =============================================================================
+sec_alloc:
+    PUSHALL
+    lea rsi, [s_t_alloc]
+    call title
+    mov dword [chunk_n], 0
+    mov qword [alloc_total], 0
+    mov qword [alloc_1g], 0
+    lea rbx, [chunk_sizes]
+.size:
+    mov rcx, [rbx]
+    test rcx, rcx
     jz .done
-    lea rsi, [s_comma]
-    call out_s
-    call out_dec
-    lea rsi, [s_mhz_max]
-    call out_s
+.more:
+    cmp dword [chunk_n], MAX_CHUNKS
+    jae .done
+    call alloc_pages
+    test rax, rax
+    jz .next
+    mov edx, [chunk_n]
+    shl edx, 4
+    lea rsi, [chunks]
+    mov [rsi + rdx], rax
+    mov [rsi + rdx + 8], rcx
+    inc dword [chunk_n]
+    add [alloc_total], rcx
+    mov rax, 1024 * 1024 * 1024
+    cmp rcx, rax
+    jne .more
+    add [alloc_1g], rcx
+    jmp .more
+.next:
+    add rbx, 8
+    jmp .size
 .done:
-    jmp emit
-
-smb_memarray:                   ; type 16: the board's memory capacity
-    cmp byte [rbx + 5], 3       ; "use" = system memory (not cache, flash...)
-    jne .done
-    lea rsi, [s_l_memory]
-    call smb_label
-    mov eax, [rbx + 7]          ; maximum capacity in KB
-    cmp eax, 0x80000000
-    jne .kb
-    cmp byte [rbx + 1], 0x17
-    jb .unknown
-    mov rax, [rbx + 0x0F]       ; extended maximum, bytes
-    shr rax, 20
-    jmp .print
-.kb:
-    shr rax, 10                 ; -> MB
-.print:
-    lea rsi, [s_up_to]
-    call out_s
-    call out_mb
-    lea rsi, [s_in]
-    call out_s
-    movzx eax, word [rbx + 0x0D]
+    OUT 'Allocatable now  '
+    mov rax, [alloc_total]
+    call out_size
+    OUT ' in '
+    mov eax, [chunk_n]
     call out_dec
-    lea rsi, [s_slots]
-    cmp eax, 1
-    jne .plural
-    lea rsi, [s_slot1]
-.plural:
-    call out_s
-    jmp emit
-.unknown:
-    lea rsi, [s_unknown_max]
-    call out_s
-    jmp emit
-.done:
+    OUT ' pieces ('
+    mov rax, [alloc_1g]
+    shr rax, 30
+    call out_dec
+    OUT ' whole GB pieces)'
+    call emits
+    xor r12d, r12d              ; give it all back
+.f:
+    cmp r12d, [chunk_n]
+    jae .r
+    lea rsi, [chunks]
+    mov edx, r12d
+    shl edx, 4
+    mov rax, [rsi + rdx]
+    mov rcx, [rsi + rdx + 8]
+    call free_pages
+    inc r12d
+    jmp .f
+.r:
+    POPALL
     ret
 
-smb_memdev:                     ; type 17: one memory slot
-    inc dword [mem_slots]
-    lea rsi, [s_l_slot]
-    call out_s
-    mov ecx, 0x10               ; device locator ("DIMM A")
-    call smb_field
-    jnc .bank
-    lea rsi, [s_slot]
-    call out_s
-    mov eax, [mem_slots]
-    call out_dec
-.bank:
-    lea rsi, [s_paren_open]     ; bank locator ("BANK 0")
-    mov ecx, 0x11
-    call smb_field_sep
-    jc .colon
-    mov al, ')'
-    call out_c
-.colon:
-    lea rsi, [s_colon]
-    call out_s
-    movzx eax, word [rbx + 0x0C] ; size
-    test eax, eax
-    jz .empty
-    cmp eax, 0xFFFF
-    je .unknown_size
-    cmp eax, 0x7FFF
-    jne .size16
-    mov eax, [rbx + 0x1C]       ; extended size, MB
-    jmp .mb
-.size16:
-    test eax, 0x8000            ; bit 15: size in KB
-    jz .mb
-    and eax, 0x7FFF
-    shr eax, 10
-.mb:
-    add [mem_total], rax
-    inc dword [mem_used]
-    call out_mb
-    jmp .type
-.unknown_size:
-    lea rsi, [s_unknown_size]
-    call out_s
-.type:
-    movzx eax, byte [rbx + 0x12] ; memory type
-    lea rsi, [memtype_names]
-    call lookup_name
-    jc .form
-    mov al, ' '
-    call out_c
-    call out_s
-.form:
-    movzx eax, byte [rbx + 0x0E] ; form factor
-    lea rsi, [form_names]
-    call lookup_name
-    jc .speed
-    mov al, ' '
-    call out_c
-    call out_s
-.speed:
-    cmp byte [rbx + 1], 0x17
-    jb .maker
-    movzx eax, word [rbx + 0x15]
-    test eax, eax
-    jz .maker
-    lea rsi, [s_comma]
-    call out_s
-    call out_dec
-    lea rsi, [s_mts]
-    call out_s
-    cmp byte [rbx + 1], 0x22    ; configured (actual) speed, if different
-    jb .maker
-    movzx ecx, word [rbx + 0x20]
-    test ecx, ecx
-    jz .maker
-    cmp ecx, eax
-    je .maker
-    lea rsi, [s_running]
-    call out_s
-    mov eax, ecx
-    call out_dec
-    mov al, ')'
-    call out_c
-.maker:
-    lea rsi, [s_comma]
-    mov ecx, 0x17               ; manufacturer, part number
-    call smb_field_sep
-    lea rsi, [s_space]
-    mov ecx, 0x1A
-    call smb_field_sep
-    jmp emit
-.empty:
-    lea rsi, [s_empty]
-    call out_s
-    jmp emit
+; =============================================================================
+;  Speed tests. Kernels: RSI = buffer, RCX = bytes (multiple of 1 KB),
+;  RDX = passes. They keep XMM6-15 (they also run on the firmware's
+;  processors, called as C functions).
+; =============================================================================
+%macro SAVE_XMM 0
+    sub rsp, 160
+    movdqu [rsp], xmm6
+    movdqu [rsp + 16], xmm7
+    movdqu [rsp + 32], xmm8
+    movdqu [rsp + 48], xmm9
+    movdqu [rsp + 64], xmm10
+    movdqu [rsp + 80], xmm11
+    movdqu [rsp + 96], xmm12
+    movdqu [rsp + 112], xmm13
+    movdqu [rsp + 128], xmm14
+    movdqu [rsp + 144], xmm15
+%endmacro
+%macro REST_XMM 0
+    movdqu xmm6, [rsp]
+    movdqu xmm7, [rsp + 16]
+    movdqu xmm8, [rsp + 32]
+    movdqu xmm9, [rsp + 48]
+    movdqu xmm10, [rsp + 64]
+    movdqu xmm11, [rsp + 80]
+    movdqu xmm12, [rsp + 96]
+    movdqu xmm13, [rsp + 112]
+    movdqu xmm14, [rsp + 128]
+    movdqu xmm15, [rsp + 144]
+    add rsp, 160
+%endmacro
 
-; RAX = megabytes -> "N GB" when a whole number of GB, else "N MB"
-out_mb:
-    push rax
+k_read_sse:
+    push rsi
+    push rcx
+    push r8
+.p:
+    mov r8, rsi
+    push rcx
+.l:
+    movdqa xmm0, [r8]
+    movdqa xmm1, [r8 + 16]
+    movdqa xmm2, [r8 + 32]
+    movdqa xmm3, [r8 + 48]
+    movdqa xmm0, [r8 + 64]
+    movdqa xmm1, [r8 + 80]
+    movdqa xmm2, [r8 + 96]
+    movdqa xmm3, [r8 + 112]
+    add r8, 128
+    sub rcx, 128
+    jnz .l
+    pop rcx
+    dec rdx
+    jnz .p
+    pop r8
+    pop rcx
+    pop rsi
+    ret
+
+k_read_avx:
+    push rsi
+    push rcx
+    push r8
+.p:
+    mov r8, rsi
+    push rcx
+.l:
+    vmovdqa ymm0, [r8]
+    vmovdqa ymm1, [r8 + 32]
+    vmovdqa ymm2, [r8 + 64]
+    vmovdqa ymm3, [r8 + 96]
+    vmovdqa ymm0, [r8 + 128]
+    vmovdqa ymm1, [r8 + 160]
+    vmovdqa ymm2, [r8 + 192]
+    vmovdqa ymm3, [r8 + 224]
+    add r8, 256
+    sub rcx, 256
+    jnz .l
+    pop rcx
+    dec rdx
+    jnz .p
+    vzeroupper
+    pop r8
+    pop rcx
+    pop rsi
+    ret
+
+k_write_avx:
+    push rsi
+    push rcx
+    push r8
+    vpxor ymm0, ymm0, ymm0
+.p:
+    mov r8, rsi
+    push rcx
+.l:
+    vmovdqa [r8], ymm0
+    vmovdqa [r8 + 32], ymm0
+    vmovdqa [r8 + 64], ymm0
+    vmovdqa [r8 + 96], ymm0
+    add r8, 128
+    sub rcx, 128
+    jnz .l
+    pop rcx
+    dec rdx
+    jnz .p
+    vzeroupper
+    pop r8
+    pop rcx
+    pop rsi
+    ret
+
+k_write_sse:
+    push rsi
+    push rcx
+    push r8
+    pxor xmm0, xmm0
+.p:
+    mov r8, rsi
+    push rcx
+.l:
+    movdqa [r8], xmm0
+    movdqa [r8 + 16], xmm0
+    movdqa [r8 + 32], xmm0
+    movdqa [r8 + 48], xmm0
+    add r8, 64
+    sub rcx, 64
+    jnz .l
+    pop rcx
+    dec rdx
+    jnz .p
+    pop r8
+    pop rcx
+    pop rsi
+    ret
+
+; RDX = iterations: 10 independent FMA chains, 8 floats each
+; (160 floating point operations per iteration)
+k_fma:
+    SAVE_XMM
+    vxorps ymm0, ymm0, ymm0
+    vxorps ymm1, ymm1, ymm1
+    vxorps ymm2, ymm2, ymm2
+    vxorps ymm3, ymm3, ymm3
+    vxorps ymm4, ymm4, ymm4
+    vxorps ymm5, ymm5, ymm5
+    vxorps ymm6, ymm6, ymm6
+    vxorps ymm7, ymm7, ymm7
+    vxorps ymm8, ymm8, ymm8
+    vxorps ymm9, ymm9, ymm9
+    vxorps ymm10, ymm10, ymm10
+    vxorps ymm11, ymm11, ymm11
+.l:
+    vfmadd231ps ymm0, ymm10, ymm11
+    vfmadd231ps ymm1, ymm10, ymm11
+    vfmadd231ps ymm2, ymm10, ymm11
+    vfmadd231ps ymm3, ymm10, ymm11
+    vfmadd231ps ymm4, ymm10, ymm11
+    vfmadd231ps ymm5, ymm10, ymm11
+    vfmadd231ps ymm6, ymm10, ymm11
+    vfmadd231ps ymm7, ymm10, ymm11
+    vfmadd231ps ymm8, ymm10, ymm11
+    vfmadd231ps ymm9, ymm10, ymm11
+    dec rdx
+    jnz .l
+    vzeroupper
+    REST_XMM
+    ret
+
+; RDX = iterations: 10 chains of VPMADDUBSW (int8 x int8 -> int16 pairs,
+; the core of quantised dot products): 640 operations per iteration
+k_int8:
+    SAVE_XMM
+    vpxor ymm10, ymm10, ymm10
+    vpxor ymm11, ymm11, ymm11
+.l:
+    vpmaddubsw ymm0, ymm10, ymm11
+    vpmaddubsw ymm1, ymm10, ymm11
+    vpmaddubsw ymm2, ymm10, ymm11
+    vpmaddubsw ymm3, ymm10, ymm11
+    vpmaddubsw ymm4, ymm10, ymm11
+    vpmaddubsw ymm5, ymm10, ymm11
+    vpmaddubsw ymm6, ymm10, ymm11
+    vpmaddubsw ymm7, ymm10, ymm11
+    vpmaddubsw ymm8, ymm10, ymm11
+    vpmaddubsw ymm9, ymm10, ymm11
+    dec rdx
+    jnz .l
+    vzeroupper
+    REST_XMM
+    ret
+
+; RAX = kernel -> RAX = TSC ticks for it (RSI, RCX, RDX as the kernel wants)
+time_kernel:
+    push rbx
+    push r12
+    push rdx
+    mov rbx, rax
+    push rdx
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r12, rax
+    pop rdx
+    call rbx
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r12
+    pop rdx
+    pop r12
+    pop rbx
+    ret
+
+; get the big test buffer (bench_buf, bench_size), touched once
+bench_mem:
+    cmp qword [bench_buf], 0
+    jne .ok
+    mov rcx, BENCH_SIZE
+    call alloc_pages
+    test rax, rax
+    jnz .got
+    mov rcx, BENCH_SMALL
+    call alloc_pages
+    test rax, rax
+    jz .ok
+.got:
+    mov [bench_buf], rax
+    mov [bench_size], rcx
+    push rsi
+    push rdx
+    mov rsi, rax
+    mov edx, 1
+    call k_write_sse
+    pop rdx
+    pop rsi
+.ok:
+    ret
+
+sec_bench1:
+    PUSHALL
+    lea rsi, [s_t_bench1]
+    call title
+    call bench_mem
+    cmp qword [bench_buf], 0
+    jne .go
+    OUT 'Not enough memory for the tests.'
+    call emits
+    jmp .r
+.go:
+    OUT 'Test buffer '
+    mov rax, [bench_size]
+    call out_size
+    call emit
+    ; read, SSE2 (best of 3)
+    lea rbx, [k_read_sse]
+    call best3
+    mov [bw_read_sse], rax
+    OUT 'Memory read, 1 core, SSE2     '
+    call out_mbs
+    call emits
+    lea rbx, [k_write_sse]
+    call best3
+    OUT 'Memory write, 1 core, SSE2    '
+    call out_mbs
+    call emit
+    cmp byte [avx_on], 0
+    je .noavx
+    cmp byte [has_avx2], 0
+    je .noavx
+    lea rbx, [k_read_avx]
+    call best3
+    mov [bw_read_avx], rax
+    OUT 'Memory read, 1 core, AVX2     '
+    call out_mbs
+    call emits
+    lea rbx, [k_write_avx]
+    call best3
+    OUT 'Memory write, 1 core, AVX2    '
+    call out_mbs
+    call emit
+    cmp byte [has_fma], 0
+    je .noavx
+    mov rdx, 20000000           ; FMA: 20 M iterations
+    lea rax, [k_fma]
+    call time_kernel
+    mov rcx, rax
+    mov rax, 160 * 20000000
+    call rate_g10
+    mov [gflops1], rax
+    OUT 'FP32 FMA, 1 core              '
+    call out_dec1
+    OUT ' GFLOPS'
+    call emits
+    mov rdx, 20000000
+    lea rax, [k_int8]
+    call time_kernel
+    mov rcx, rax
+    mov rax, 640 * 20000000
+    call rate_g10
+    OUT 'int8 multiply-add, 1 core     '
+    call out_dec1
+    OUT ' GOPS'
+    call emits
+    jmp .r
+.noavx:
+    OUT 'AVX2/FMA tests skipped (not available).'
+    call emits
+.r:
+    POPALL
+    ret
+
+; RBX = kernel: run it over the buffer 3 times -> RAX = best MB/s
+best3:
+    push rcx
     push rdx
     push rsi
-    test rax, rax
-    jz .mb
-    test eax, 1023
-    jnz .mb
-    shr rax, 10
-    call out_dec
-    lea rsi, [s_gb]
-    jmp .unit
-.mb:
-    call out_dec
-    lea rsi, [s_mb]
-.unit:
-    call out_s
+    push r12
+    push r13
+    xor r12d, r12d
+    mov r13d, 3
+.l:
+    mov rsi, [bench_buf]
+    mov rcx, [bench_size]
+    mov edx, 1
+    mov rax, rbx
+    call time_kernel
+    mov rcx, rax
+    mov rax, [bench_size]
+    call rate_mb
+    cmp rax, r12
+    jbe .n
+    mov r12, rax
+.n:
+    dec r13d
+    jnz .l
+    mov rax, r12
+    pop r13
+    pop r12
     pop rsi
+    pop rdx
+    pop rcx
+    ret
+
+out_mbs:                        ; RAX = MB/s -> "21.3 GB/s"
+    push rax
+    push rdx
+    push rcx
+    xor edx, edx
+    mov ecx, 100
+    div rcx
+    call out_dec1
+    OUT ' GB/s'
+    pop rcx
     pop rdx
     pop rax
     ret
 
-; EAX = code, RSI = table of (code byte, zero-terminated name), ending with
-; 0xFF -> RSI = name. CF if not listed.
-lookup_name:
+; RAX = operations, RCX = ticks -> RAX = tenths of G-operations per second
+rate_g10:
     push rdx
-    mov edx, eax
-.l:
-    cmp byte [rsi], 0xFF
-    je .nf
-    cmp [rsi], dl
-    je .found
-    inc rsi
-.skip:
-    cmp byte [rsi], 0
-    je .end
-    inc rsi
-    jmp .skip
-.end:
-    inc rsi
-    jmp .l
-.found:
-    inc rsi
+    push rcx
+    test rcx, rcx
+    jnz .ok
+    inc rcx
+.ok:
+    mul qword [tsc_hz]
+    div rcx
+    xor edx, edx
+    mov ecx, 100000000
+    div rcx
+    pop rcx
     pop rdx
+    ret
+
+; =============================================================================
+;  All cores at once, through the firmware's MP Services
+; =============================================================================
+sec_benchn:
+    PUSHALL
+    lea rsi, [s_t_benchn]
+    call title
+    lea rcx, [guid_mp]
+    xor edx, edx
+    lea r8, [mp]
+    mov rax, [bs]
+    mov rax, [rax + BS_LOCATE_PROT]
+    call efi
+    test rax, rax
+    jz .have
+    OUT 'The firmware offers no MP Services: only one core can be used this way.'
+    call emits
+    jmp .r
+.have:
+    mov rcx, [mp]               ; GetNumberOfProcessors
+    lea rdx, [n_cpus]
+    lea r8, [n_enabled]
+    mov rax, [rcx]
+    call efi
+    test rax, rax
+    jnz .r
+    OUT 'Processors (firmware)  '
+    mov rax, [n_cpus]
+    call out_dec
+    OUT ' logical, '
+    mov rax, [n_enabled]
+    call out_dec
+    OUT ' enabled'
+    call emits
+    xor r12d, r12d
+.info:
+    cmp r12, [n_cpus]
+    jae .infod
+    cmp r12d, MAX_CPUS
+    jae .infod
+    mov rcx, [mp]               ; GetProcessorInfo
+    mov rdx, r12
+    lea r8, [pinfo]
+    mov rax, [rcx + 8]
+    call efi
+    test rax, rax
+    jnz .in
+    OUT '  CPU '
+    mov rax, r12
+    call out_dec
+    OUT ': APIC '
+    mov rax, [pinfo]
+    call out_dec
+    OUT ', package '
+    mov eax, [pinfo + 12]
+    call out_dec
+    OUT ' core '
+    mov eax, [pinfo + 16]
+    call out_dec
+    OUT ' thread '
+    mov eax, [pinfo + 20]
+    call out_dec
+    test dword [pinfo + 8], 1
+    jz .nbsp
+    OUT ' (boot processor)'
+.nbsp:
+    call emit
+.in:
+    inc r12
+    jmp .info
+.infod:
+    mov rax, [n_enabled]
+    dec rax                     ; the processors other than this one
+    mov [n_aps], rax
+    jz .r
+    call bench_mem
+    cmp qword [bench_buf], 0
+    je .r
+    ; memory read on every other processor at once
+    mov qword [ap_kernel], 0    ; 0 = read
+    call run_aps
+    jc .apfail
+    mov rax, [ap_bytes]
+    mov rcx, [ap_ticks]
+    call rate_mb
+    mov [bw_all], rax
+    OUT 'Memory read, '
+    mov rax, [n_aps]
+    call out_dec
+    OUT ' cores together        '
+    mov rax, [bw_all]
+    call out_mbs
+    call emits
+    cmp byte [has_fma], 0
+    je .r
+    cmp byte [avx_on], 0
+    je .r
+    mov qword [ap_kernel], 1    ; 1 = FMA
+    call run_aps
+    jc .apfail
+    mov rax, [ap_bytes]         ; (operations, for this kernel)
+    mov rcx, [ap_ticks]
+    call rate_g10
+    mov [gflops_all], rax
+    OUT 'FP32 FMA, '
+    mov rax, [n_aps]
+    call out_dec
+    OUT ' cores together           '
+    mov rax, [gflops_all]
+    call out_dec1
+    OUT ' GFLOPS'
+    call emits
+    jmp .r
+.apfail:
+    OUT 'Running code on the other processors failed (status '
+    mov rax, [ap_status]
+    call out_x
+    OUT ').'
+    call emits
+.r:
+    POPALL
+    ret
+
+; Run ap_kernel on all other processors at the same time.
+; -> ap_bytes (bytes or operations, all together), ap_ticks (first start to
+; last finish), CF=1 if the firmware refused
+run_aps:
+    PUSHALL
+    mov dword [ap_arrived], 0
+    mov dword [ap_index], 0
+    mov dword [ap_done], 0
+    mov rax, [bench_size]       ; a slice of the buffer each, 4 KB aligned
+    xor edx, edx
+    div qword [n_aps]
+    and rax, ~4095
+    mov [ap_slice], rax
+    mov rax, -1
+    mov [ap_first], rax
+    mov qword [ap_last], 0
+    mov rax, [tsc_hz]           ; give up waiting for stragglers after 2 s
+    shl rax, 1
+    mov [ap_wait], rax
+    mov rcx, [mp]
+    lea rdx, [ap_proc]
+    xor r8d, r8d                ; all at once
+    xor r9d, r9d                ; no event: wait here
+    mov r10, 30000000           ; 30 s timeout
+    xor r11d, r11d
+    mov qword [efi_a7], 0
+    mov rax, [rcx + 16]         ; StartupAllAPs
+    call efi
+    mov [ap_status], rax
+    test rax, rax
+    jnz .fail
+    mov eax, [ap_done]
+    test eax, eax
+    jz .fail
+    cmp qword [ap_kernel], 0
+    jne .ops
+    imul rax, [ap_slice]
+    imul rax, rax, 4            ; 4 passes each
+    jmp .set
+.ops:
+    mov rcx, 160 * 20000000
+    imul rax, rcx
+.set:
+    mov [ap_bytes], rax
+    mov rax, [ap_last]
+    sub rax, [ap_first]
+    mov [ap_ticks], rax
+    POPALL
     clc
     ret
-.nf:
-    pop rdx
+.fail:
+    POPALL
     stc
+    ret
+
+; Runs on each other processor (a C function: RCX = argument)
+ap_proc:
+    push rbx
+    push rsi
+    push rdi
+    push r12
+    push r13
+    sub rsp, 8
+    cmp byte [avx_on], 0        ; AVX on this processor too
+    je .noavx
+    mov rax, cr4
+    or eax, 1 << 18
+    mov cr4, rax
+    xor ecx, ecx
+    xgetbv
+    or eax, 7
+    xor ecx, ecx
+    xsetbv
+.noavx:
+    mov eax, 1                  ; which slice
+    lock xadd [ap_index], eax
+    mov r12d, eax
+    lock inc dword [ap_arrived] ; start together
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r13, rax
+.wait:
+    mov eax, [ap_arrived]
+    cmp rax, [n_aps]
+    jae .go
+    pause
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r13
+    cmp rax, [ap_wait]
+    jb .wait
+.go:
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r13, rax                ; my start
+    cmp qword [ap_kernel], 0
+    jne .fma
+    mov rax, [ap_slice]
+    imul rax, r12
+    mov rsi, [bench_buf]
+    add rsi, rax
+    mov rcx, [ap_slice]
+    mov edx, 4
+    cmp byte [avx_on], 0
+    je .sse
+    cmp byte [has_avx2], 0
+    je .sse
+    call k_read_avx
+    jmp .done
+.sse:
+    call k_read_sse
+    jmp .done
+.fma:
+    mov edx, 20000000
+    call k_fma
+.done:
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov rbx, rax
+.first:                         ; ap_first = min(start), ap_last = max(end)
+    mov rax, [ap_first]
+    cmp r13, rax
+    jae .last
+    lock cmpxchg [ap_first], r13
+    jnz .first
+.last:
+    mov rax, [ap_last]
+    cmp rbx, rax
+    jbe .count
+    lock cmpxchg [ap_last], rbx
+    jnz .last
+.count:
+    lock inc dword [ap_done]
+    add rsp, 8
+    pop r13
+    pop r12
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; =============================================================================
+;  The target model: Qwen3-Coder-30B-A3B-Instruct
+; =============================================================================
+sec_model:
+    PUSHALL
+    lea rsi, [s_t_model]
+    call title
+    lea rsi, [s_model_notes]
+    call out_lines
+    ; memory a program can have, in MB
+    mov rax, [alloc_total]
+    test rax, rax
+    jnz .a
+    mov rax, [ram_free]
+.a:
+    shr rax, 20
+    mov [avail_mb], rax
+    ; bandwidth to use: all cores if measured, else one core
+    mov rax, [bw_all]
+    test rax, rax
+    jnz .b
+    mov rax, [bw_read_avx]
+    test rax, rax
+    jnz .b
+    mov rax, [bw_read_sse]
+.b:
+    mov [bw_use], rax
+    call emit
+    OUT 'Memory a program can use: '
+    mov rax, [avail_mb]
+    shl rax, 20
+    call out_size
+    cmp qword [bw_use], 0
+    je .nb
+    OUT ', memory read speed used for estimates: '
+    mov rax, [bw_use]
+    call out_mbs
+.nb:
+    call emit
+    call emit
+    OUT 'Quant     File     + KV 8K   + KV 32K   Fits (8K / 32K)   Est. tokens/s'
+    call emit
+    lea rbx, [quants]
+    mov qword [best_name], 0
+.q:
+    mov eax, [rbx]              ; file size in MB, 0 = end
+    test eax, eax
+    jz .qd
+    mov r12d, eax
+    lea rsi, [rbx + 4]
+    call out_s
+    mov ecx, 10
+    call out_pad
+    mov eax, r12d
+    shl rax, 20
+    call out_size
+    mov ecx, 19
+    call out_pad
+    lea rax, [r12 + KV8K_MB + OVERHEAD_MB]
+    shl rax, 20
+    call out_size
+    mov ecx, 29
+    call out_pad
+    lea rax, [r12 + KV32K_MB + OVERHEAD_MB]
+    shl rax, 20
+    call out_size
+    mov ecx, 40
+    call out_pad
+    lea rax, [r12 + KV8K_MB + OVERHEAD_MB]
+    cmp rax, [avail_mb]
+    ja .no8
+    OUT 'yes'
+    lea rsi, [rbx + 4]          ; the biggest quant that fits with 8K
+    mov [best_name], rsi
+    mov [best_mb], r12
+    jmp .k32
+.no8:
+    OUT 'no '
+.k32:
+    OUT ' / '
+    lea rax, [r12 + KV32K_MB + OVERHEAD_MB]
+    cmp rax, [avail_mb]
+    ja .no32
+    OUT 'yes'
+    jmp .tok
+.no32:
+    OUT 'no '
+.tok:
+    mov ecx, 58
+    call out_pad
+    cmp qword [bw_use], 0
+    je .nobw
+    mov eax, r12d
+    call tok_estimate
+    call out_dec1
+    jmp .tokd
+.nobw:
+    OUT '- (not measured)'
+.tokd:
+    call emit
+    ; the next entry
+    lea rsi, [rbx + 4]
+.qz:
+    lodsb
+    test al, al
+    jnz .qz
+    mov rbx, rsi
+    jmp .q
+.qd:
+    call emit
+    mov dword [line_color], 0x9CF08A
+    cmp qword [best_name], 0
+    je .none
+    OUT 'Qwen3-Coder-30B-A3B: largest that fits with an 8K context is '
+    mov rsi, [best_name]
+    call out_s
+    OUT ' ('
+    mov rax, [best_mb]
+    shl rax, 20
+    call out_size
+    OUT ')'
+    cmp qword [bw_use], 0
+    je .bd
+    OUT ', about '
+    mov rax, [best_mb]
+    call tok_estimate
+    call out_dec1
+    OUT ' tokens/s at best'
+.bd:
+    call emits
+    jmp .r
+.none:
+    mov dword [line_color], 0xFF7070
+    OUT 'Qwen3-Coder-30B-A3B does not fit in the memory available here.'
+    call emits
+.r:
+    POPALL
+    ret
+
+; EAX = model file MB -> RAX = tenths of tokens per second, if every token
+; reads the active weights (about 3.3 of 30.5 billion parameters) once
+tok_estimate:
+    push rcx
+    push rdx
+    mov ecx, eax
+    imul rcx, rcx, ACTIVE_PERMILLE
+    xor edx, edx
+    mov rax, rcx
+    mov ecx, 1000
+    div rcx                     ; MB read per token
+    lea rcx, [rax + 1]
+    mov rax, [bw_use]
+    imul rax, rax, 10
+    xor edx, edx
+    div rcx
+    pop rdx
+    pop rcx
+    ret
+
+out_lines:                      ; RSI = lines separated by 10, ending in 0
+    push rax
+.l:
+    lodsb
+    test al, al
+    jz .d
+    cmp al, 10
+    je .nl
+    call out_c
+    jmp .l
+.nl:
+    call emit
+    jmp .l
+.d:
+    call emit
+    pop rax
     ret
 
 ; =============================================================================
 ;  Data
 ; =============================================================================
-hexd        db '0123456789ABCDEF'
-w_cpu       db 'cpu', 0
-w_pci       db 'pci', 0
-w_acpi      db 'acpi', 0
-w_smbios    db 'smbios', 0
-s_usage     db 'Usage: run hwinfo.bin [cpu | smbios | pci | acpi]', 10, 0
-s_more      db '-- more: press a key (q to quit) --', 0
-s_t_cpu     db 'CPU', 0
-s_t_pci     db 'PCI devices', 0
-s_t_acpi    db 'ACPI', 0
-s_indent    db '  ', 0
-s_indent4   db '    ', 0
-s_indent9   db '         ', 0
-s_two       db '  ', 0
-s_open      db ' [', 0
-s_comma     db ', ', 0
-s_cpu_vendor db '  Vendor ', 0
-s_family    db ', family ', 0
-s_model     db ', model ', 0
-s_stepping  db ', stepping ', 0
-s_threads   db '  Logical processors per package: ', 0
-s_features  db '  Features: ', 0
-s_avx2      db 'AVX2 ', 0
-s_avx512    db 'AVX-512 ', 0
-s_vm        db '  Running in a virtual machine (hypervisor present)', 0
-feat1:                          ; bit, register (0 = EDX, 1 = ECX), name
-    db 25, 0, 'SSE', 0, 0, 0, 0, 0
-    db 26, 0, 'SSE2', 0, 0, 0, 0
-    db 0, 1, 'SSE3', 0, 0, 0, 0
-    db 9, 1, 'SSSE3', 0, 0, 0
-    db 19, 1, 'SSE4.1', 0, 0
-    db 20, 1, 'SSE4.2', 0, 0
-    db 25, 1, 'AES', 0, 0, 0, 0, 0
-    db 28, 1, 'AVX', 0, 0, 0, 0, 0
+ACTIVE_PERMILLE equ 108         ; 3.3 B active / 30.5 B parameters
+KV8K_MB         equ 768         ; 48 layers x 4 KV heads x 128 x 2 (K, V) x fp16
+KV32K_MB        equ 3072        ;   = 96 KB per token
+OVERHEAD_MB     equ 1024        ; activations, scratch, the program
+
+quants:                         ; GGUF file size in MB (approximate), name
+    dd 12800
+    db 'Q3_K_S', 0
+    dd 14700
+    db 'Q3_K_M', 0
+    dd 17500
+    db 'Q4_K_S', 0
+    dd 18600
+    db 'Q4_K_M', 0
+    dd 21100
+    db 'Q5_K_S', 0
+    dd 21700
+    db 'Q5_K_M', 0
+    dd 25100
+    db 'Q6_K', 0
+    dd 32500
+    db 'Q8_0', 0
+    dd 0
+
+s_model_notes:
+    db 'Qwen3-Coder-30B-A3B-Instruct: mixture of experts, 30.5 B parameters, 3.3 B active per token', 10
+    db '(128 experts, 8 used), 48 layers, 32 query / 4 key-value heads of 128, native context 256K.', 10
+    db 'Sizes are those of the usual GGUF files and only approximate. Every generated token reads', 10
+    db 'the active weights once, so tokens/s is at best (memory read speed) / (active weights); real', 10
+    db 'code reaches maybe 50-70 % of it. Prompt processing is limited by FMA speed instead.', 10
+    db 'The GPU (3 GB) is not counted: AsmOS has no NVIDIA driver, see the GPU lines above.', 0
+
+chunk_sizes:
+    dq 1024 * 1024 * 1024, 256 * 1024 * 1024, 64 * 1024 * 1024, 16 * 1024 * 1024, 0
+
+msr_list:
+    dd 0xCE
+    db 'PLATFORM_INFO', 0
+    dd 0x1A0
+    db 'IA32_MISC_ENABLE', 0
+    dd 0x198
+    db 'IA32_PERF_STATUS', 0
+    dd 0x199
+    db 'IA32_PERF_CTL', 0
+    dd 0x1AD
+    db 'TURBO_RATIO_LIMIT', 0
+    dd 0x606
+    db 'RAPL_POWER_UNIT', 0
+    dd 0x610
+    db 'PKG_POWER_LIMIT', 0
+    dd 0x1A2
+    db 'TEMPERATURE_TARGET', 0
+    dd 0x19C
+    db 'IA32_THERM_STATUS', 0
+    dd 0
+
+; feature table: register (index into feat_regs), bit, name
+feat_regs:
+    dd f1_edx - start + 8, f1_ecx - start + 8, f7_ebx - start + 8
+    dd f7_ecx - start + 8, f7_edx - start + 8, x1_ecx - start + 8
+    dd x1_edx - start + 8, f71_eax - start + 8
+features:
+    db 0, 0, 'fpu', 0
+    db 0, 4, 'tsc', 0
+    db 0, 5, 'msr', 0
+    db 0, 9, 'apic', 0
+    db 0, 15, 'cmov', 0
+    db 0, 19, 'clflush', 0
+    db 0, 23, 'mmx', 0
+    db 0, 25, 'sse', 0
+    db 0, 26, 'sse2', 0
+    db 0, 28, 'htt', 0
+    db 1, 0, 'sse3', 0
+    db 1, 1, 'pclmulqdq', 0
+    db 1, 9, 'ssse3', 0
+    db 1, 12, 'fma', 0
+    db 1, 13, 'cx16', 0
+    db 1, 19, 'sse4.1', 0
+    db 1, 20, 'sse4.2', 0
+    db 1, 21, 'x2apic', 0
+    db 1, 22, 'movbe', 0
+    db 1, 23, 'popcnt', 0
+    db 1, 25, 'aes', 0
+    db 1, 26, 'xsave', 0
+    db 1, 27, 'osxsave', 0
+    db 1, 28, 'avx', 0
+    db 1, 29, 'f16c', 0
+    db 1, 30, 'rdrand', 0
+    db 1, 31, 'hypervisor', 0
+    db 2, 3, 'bmi1', 0
+    db 2, 5, 'avx2', 0
+    db 2, 8, 'bmi2', 0
+    db 2, 9, 'erms', 0
+    db 2, 16, 'avx512f', 0
+    db 2, 17, 'avx512dq', 0
+    db 2, 18, 'rdseed', 0
+    db 2, 19, 'adx', 0
+    db 2, 21, 'avx512ifma', 0
+    db 2, 23, 'clflushopt', 0
+    db 2, 28, 'avx512cd', 0
+    db 2, 29, 'sha', 0
+    db 2, 30, 'avx512bw', 0
+    db 2, 31, 'avx512vl', 0
+    db 3, 1, 'avx512vbmi', 0
+    db 3, 11, 'avx512vnni', 0
+    db 3, 12, 'avx512bitalg', 0
+    db 3, 14, 'avx512vpopcntdq', 0
+    db 4, 22, 'amx-bf16', 0
+    db 4, 23, 'avx512fp16', 0
+    db 4, 24, 'amx-tile', 0
+    db 4, 25, 'amx-int8', 0
+    db 5, 0, 'lahf_lm', 0
+    db 5, 5, 'lzcnt', 0
+    db 5, 8, 'prefetchw', 0
+    db 6, 11, 'syscall', 0
+    db 6, 20, 'nx', 0
+    db 6, 26, 'pdpe1gb', 0
+    db 6, 27, 'rdtscp', 0
+    db 6, 29, 'lm', 0
+    db 7, 4, 'avx-vnni', 0
+    db 7, 5, 'avx512bf16', 0
     db 0xFF
-s_ids_name  db 'pci.ids', 0
-s_ids_root  db '/pci.ids', 0
-s_ids_progs db '/programs/pci.ids', 0
-s_no_ids    db '  (pci.ids not found here, in / or in /programs: showing IDs only)', 0
-s_devices   db ' PCI functions found.', 0
-s_unknown_vendor db 'Unknown vendor ', 0
-s_unknown_device db 'unknown device', 0
-s_rev       db '] (rev ', 0
-s_subsys    db '         Subsystem: ', 0
-s_mem       db 'Memory ', 0
-s_64        db ' (64-bit', 0
-s_prefetch  db ' (prefetchable', 0
-s_prefetch2 db ', prefetchable', 0
-s_io        db 'I/O ports ', 0
-s_irq       db 'IRQ ', 0
-s_bridge    db 'Bridge to buses ', 0
-s_no_res    db 'No memory, I/O ports or IRQ', 0
-s_class     db 'Class ', 0
-s_no_acpi   db '  No ACPI tables found.', 0
-s_bad_acpi  db '  The ACPI tables look damaged.', 0
-s_rsdp      db '  RSDP at ', 0
-s_revision  db ', revision ', 0
-s_oem       db ', OEM ', 0
-s_tables    db '  Root table at ', 0
-s_tables2   db ' lists ', 0
-s_tables3   db ' tables:', 0
-s_tbl_head  db '  Name  Address     Length       OEM', 0
-s_bytes     db ' bytes  ', 0
-s_fadt      db '  FADT - power management', 0
-s_sci       db 'SCI interrupt ', 0
-s_smi       db 'SMI command port ', 0
-s_pm1a_evt  db 'PM1a event ports ', 0
-s_pm1a_cnt  db 'PM1a control ports ', 0
-s_pm_tmr    db 'PM timer port ', 0
-s_reset     db '    Reset register: ', 0
-s_io_port   db 'I/O port ', 0
-s_memory_at db 'memory ', 0
-s_value     db ', value ', 0
-s_hw_reduced db '    Hardware-reduced ACPI (no legacy power-management ports)', 0
-s_madt      db '  MADT - processors and interrupt controllers', 0
-s_cpus      db ' processors enabled, local APIC at ', 0
-s_ioapic    db '    I/O APIC ', 0
-s_at        db ' at ', 0
-s_gsi_base  db ', first interrupt ', 0
-s_override  db '    IRQ ', 0
-s_to_gsi    db ' is routed to interrupt ', 0
-s_active_high db ', active high', 0
-s_active_low  db ', active low', 0
-s_edge      db ', edge', 0
-s_level     db ', level', 0
-s_mcfg      db '  MCFG - PCI Express configuration space', 0
-s_ecam      db '    ', 0
-s_segment   db ', segment ', 0
-s_buses     db ', buses ', 0
-s_hpet      db '  HPET - high precision event timer at ', 0
-s_dsdt_note db '  (The DSDT holds the device tree as AML bytecode; it is listed, not decoded.)', 0
 
-s_t_smbios  db 'System (SMBIOS)', 0
-s_no_smbios db '  No SMBIOS table found.', 0
-s_bad_smbios db '  The SMBIOS table looks damaged.', 0
-s_smb_version db '  SMBIOS ', 0
-s_smb_at    db ', table at ', 0
-s_l_computer db '  Computer     ', 0
-s_l_family  db '  Family       ', 0
-s_l_serial  db '  Serial       ', 0
-s_l_board   db '  Motherboard  ', 0
-s_l_chassis db '  Case         ', 0
-s_l_bios    db '  BIOS         ', 0
-s_l_cpu     db '  Processor    ', 0
-s_l_memory  db '  Memory       ', 0
-s_l_slot    db '    ', 0
-s_space     db ' ', 0
-s_version_sep db ', version ', 0
-s_sku       db ', SKU ', 0
-s_type      db 'type ', 0
-s_by        db ', made by ', 0
-s_dated     db ', dated ', 0
-s_bios_rel  db ' (release ', 0
-s_colon     db ': ', 0
-s_empty_socket db 'empty socket', 0
-s_cores     db ' cores', 0
-s_slash     db ' / ', 0
-s_threads2  db ' threads', 0
-s_mhz_max   db ' MHz max', 0
-s_up_to     db 'up to ', 0
-s_in        db ' in ', 0
-s_slots     db ' slots', 0
-s_slot1     db ' slot', 0
-s_unknown_max db 'maximum unknown', 0
-s_slot      db 'Slot ', 0
-s_paren_open db ' (', 0
-s_unknown_size db 'unknown size', 0
-s_mts       db ' MT/s', 0
-s_running   db ' (running at ', 0
-s_empty     db 'empty', 0
-s_installed db '    Installed: ', 0
-s_of        db ' of ', 0
-s_slots_used db ' slots used', 0
-s_gb        db ' GB', 0
-s_mb        db ' MB', 0
-smb_order   db 1, 2, 3, 0, 4, 16, 17, 0xFF
-chassis_names:                  ; SMBIOS chassis types
-    db 1, 'Other', 0, 2, 'Unknown', 0, 3, 'Desktop', 0
-    db 4, 'Low-profile desktop', 0, 5, 'Pizza box', 0, 6, 'Mini tower', 0
-    db 7, 'Tower', 0, 8, 'Portable', 0, 9, 'Laptop', 0, 10, 'Notebook', 0
-    db 11, 'Handheld', 0, 12, 'Docking station', 0, 13, 'All-in-one', 0
-    db 14, 'Sub-notebook', 0, 15, 'Space-saving', 0, 16, 'Lunch box', 0
-    db 17, 'Server', 0, 23, 'Rack mount', 0, 24, 'Sealed-case PC', 0
-    db 30, 'Tablet', 0, 31, 'Convertible', 0, 32, 'Detachable', 0
-    db 33, 'IoT gateway', 0, 34, 'Embedded PC', 0, 35, 'Mini PC', 0
-    db 36, 'Stick PC', 0, 0xFF
-memtype_names:                  ; SMBIOS memory types
-    db 0x07, 'RAM', 0, 0x0F, 'SDRAM', 0, 0x12, 'DDR', 0, 0x13, 'DDR2', 0
-    db 0x18, 'DDR3', 0, 0x1A, 'DDR4', 0, 0x1B, 'LPDDR', 0, 0x1C, 'LPDDR2', 0
-    db 0x1D, 'LPDDR3', 0, 0x1E, 'LPDDR4', 0, 0x20, 'HBM', 0, 0x21, 'HBM2', 0
-    db 0x22, 'DDR5', 0, 0x23, 'LPDDR5', 0, 0x24, 'HBM3', 0, 0xFF
-form_names:                     ; SMBIOS memory form factors
-    db 0x09, 'DIMM', 0, 0x0B, 'soldered', 0, 0x0D, 'SO-DIMM', 0
-    db 0x0F, 'FB-DIMM', 0, 0x10, 'die', 0, 0xFF
-smbios3_guid:                   ; F2FD1544-9794-4A2C-992E-E5BBCF20E394
-    dd 0xF2FD1544
-    dw 0x9794, 0x4A2C
-    db 0x99, 0x2E, 0xE5, 0xBB, 0xCF, 0x20, 0xE3, 0x94
-smbios_guid:                    ; EB9D2D31-2D88-11D3-9A16-0090273FC14D
-    dd 0xEB9D2D31
-    dw 0x2D88, 0x11D3
-    db 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+cachetypes   db '-', 0, 'data', 0, 'instruction', 0, 'unified', 0, 0
+memtypes:
+    db '?', 0, 'other', 0, 'unknown', 0, 'DRAM', 0, 'EDRAM', 0, 'VRAM', 0, 'SRAM', 0
+    db 'RAM', 0, 'ROM', 0, 'FLASH', 0, 'EEPROM', 0, 'FEPROM', 0, 'EPROM', 0, 'CDRAM', 0
+    db '3DRAM', 0, 'SDRAM', 0, 'SGRAM', 0, 'RDRAM', 0, 'DDR', 0, 'DDR2', 0, 'DDR2 FB', 0
+    db '?', 0, '?', 0, '?', 0, 'DDR3', 0, 'FBD2', 0, 'DDR4', 0, 'LPDDR', 0, 'LPDDR2', 0
+    db 'LPDDR3', 0, 'LPDDR4', 0, 'logical', 0, 'HBM', 0, 'HBM2', 0, 'DDR5', 0, 'LPDDR5', 0, 0
+mmtypes:
+    db 'reserved', 0, 'loader code', 0, 'loader data', 0, 'boot services code', 0
+    db 'boot services data', 0, 'runtime code', 0, 'runtime data', 0, 'free', 0
+    db 'unusable', 0, 'ACPI reclaimable', 0, 'ACPI NVS', 0, 'MMIO', 0, 'MMIO ports', 0
+    db 'PAL code', 0, 'persistent', 0, 'other', 0, 0
+pmprofiles:
+    db 'unspecified', 0, 'desktop', 0, 'mobile (laptop)', 0, 'workstation', 0
+    db 'enterprise server', 0, 'SOHO server', 0, 'appliance', 0, 'performance server', 0
+    db 'tablet', 0, 0
+pcie_types:
+    db 'endpoint', 0, 'legacy endpoint', 0, '?', 0, '?', 0, 'root port', 0
+    db 'upstream switch port', 0, 'downstream switch port', 0, 'PCIe-to-PCI bridge', 0
+    db 'PCI-to-PCIe bridge', 0, 'integrated endpoint', 0, 'event collector', 0, 0
+pcie_speeds:
+    db '?', 0, '2.5 GT/s', 0, '5 GT/s', 0, '8 GT/s', 0, '16 GT/s', 0, '32 GT/s', 0
+    db '64 GT/s', 0, 0
+pci_classes:                    ; class:subclass, name
+    dw 0x0106
+    db 'SATA', 0
+    dw 0x0108
+    db 'NVMe', 0
+    dw 0x0104
+    db 'RAID', 0
+    dw 0x0200
+    db 'Ethernet', 0
+    dw 0x0280
+    db 'network (Wi-Fi)', 0
+    dw 0x0300
+    db 'VGA display', 0
+    dw 0x0302
+    db '3D display', 0
+    dw 0x0380
+    db 'display', 0
+    dw 0x0403
+    db 'audio', 0
+    dw 0x0600
+    db 'host bridge', 0
+    dw 0x0601
+    db 'ISA bridge', 0
+    dw 0x0604
+    db 'PCI bridge', 0
+    dw 0x0C03
+    db 'USB', 0
+    dw 0x0C05
+    db 'SMBus', 0
+    dw 0x0C80
+    db 'serial bus', 0
+    dw 0x1180
+    db 'signal processing (thermal)', 0
+    dw 0x0780
+    db 'communication (ME)', 0
+    dw 0x0805
+    db 'SD host', 0
+    dw 0x0880
+    db 'system peripheral', 0
+    dw 0x0D11
+    db 'Bluetooth', 0
+    dw 0xFFFF
 
-acpi20_guid:                    ; 8868E871-E4F1-11D3-BC22-0080C73C8881
-    dd 0x8868E871
-    dw 0xE4F1, 0x11D3
-    db 0xBC, 0x22, 0x00, 0x80, 0xC7, 0x3C, 0x88, 0x81
-acpi10_guid:                    ; EB9D2D30-2D88-11D3-9A16-0090273FC14D
-    dd 0xEB9D2D30
-    dw 0x2D88, 0x11D3
-    db 0x9A, 0x16, 0x00, 0x90, 0x27, 0x3F, 0xC1, 0x4D
+guid_sfs:     GUID 0x964e5b22, 0x6459, 0x11d2, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b
+guid_blockio: GUID 0x964e5b21, 0x6459, 0x11d2, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b
+guid_devpath: GUID 0x09576e91, 0x6d3f, 0x11d2, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b
+guid_gop:     GUID 0x9042a9de, 0x23dc, 0x4a38, 0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a
+guid_mp:      GUID 0x3fdda605, 0xa76e, 0x4f46, 0xad, 0x29, 0x12, 0xf4, 0x53, 0x1b, 0x3d, 0x08
+guid_smbios3: GUID 0xf2fd1544, 0x9794, 0x4a2c, 0x99, 0x2e, 0xe5, 0xbb, 0xcf, 0x20, 0xe3, 0x94
+guid_smbios:  GUID 0xeb9d2d31, 0x2d88, 0x11d3, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d
+guid_acpi20:  GUID 0x8868e871, 0xe4f1, 0x11d3, 0xbc, 0x22, 0x00, 0x80, 0xc7, 0x3c, 0x88, 0x81
+guid_acpi10:  GUID 0xeb9d2d30, 0x2d88, 0x11d3, 0x9a, 0x16, 0x00, 0x90, 0x27, 0x3f, 0xc1, 0x4d
 
+w_bootfile   dw __utf16__('\EFI\BOOT\BOOTX64.EFI'), 0
+w_report     dw __utf16__('\HWINFO.TXT'), 0
+w_nobench    db 'nobench', 0
+w_cpu        db 'cpu', 0
+w_smbios     db 'smbios', 0
+w_pci        db 'pci', 0
+w_acpi       db 'acpi', 0
+w_drives     db 'drives', 0
+w_survey     db 'survey', 0
+s_usage      db 'usage: run hwinfo.bin [nobench | cpu | smbios | pci | acpi | drives | survey]', 10, 0
+hexd         db '0123456789ABCDEF'
+
+s_banner     db 'hwinfo: reading this PC (the report goes to \HWINFO.TXT)...', 10, 0
+s_nomem      db 'hwinfo: not enough memory.', 10, 0
+s_more       db '-- more (any key) --', 0
+s_p_firmware db '  firmware', 10, 0
+s_p_smbios   db '  system tables (SMBIOS)', 10, 0
+s_p_cpu      db '  processor', 10, 0
+s_p_mem      db '  memory map', 10, 0
+s_p_acpi     db '  ACPI', 10, 0
+s_p_pci      db '  PCI devices', 10, 0
+s_p_gop      db '  screen modes', 10, 0
+s_p_disks    db '  disks (reading 64 MB from each, a few seconds)', 10, 0
+s_p_alloc    db '  how much memory can be allocated', 10, 0
+s_p_bench1   db '  speed tests on one core (about 20 s)', 10, 0
+s_p_benchn   db '  speed tests on all cores', 10, 0
+s_t_firmware db 'Firmware', 0
+s_t_smbios   db 'System (SMBIOS): every structure', 0
+s_t_cpu      db 'Processor: CPUID detail', 0
+s_t_cregs    db 'Control and model-specific registers', 0
+s_t_memmap   db 'UEFI memory map', 0
+s_t_acpi     db 'ACPI tables (detail)', 0
+s_t_pci      db 'PCI devices: capabilities and links', 0
+s_t_gop      db 'Screen (GOP)', 0
+s_t_disks    db 'Drives and file systems', 0
+s_t_alloc    db 'Memory allocation test', 0
+s_t_bench1   db 'Speed: one core', 0
+s_t_benchn   db 'Speed: all cores', 0
+s_t_model    db 'Target model: Qwen3-Coder-30B-A3B-Instruct', 0
+s_bios_vendor db 'BIOS vendor      ', 0
+s_bios_ver   db 'BIOS version     ', 0
+s_bios_date  db 'BIOS date        ', 0
+s_sys_maker  db 'Manufacturer     ', 0
+s_sys_product db 'Model            ', 0
+s_sys_version db 'Version          ', 0
+s_sys_sku    db 'SKU              ', 0
+s_sys_family db 'Family           ', 0
+s_board      db 'Board            ', 0
+s_cpu_socket db 'CPU socket       ', 0
+s_cpu_ver    db 'CPU (SMBIOS)     ', 0
+s_battery    db 'Battery          ', 0
+s_by         db ', ', 0
+
+; ---- variables -----------------------------------------------------------------
 align 8
-smb_base    dq 0
-smb_end     dq 0
-mem_total   dq 0
-mem_used    dd 0
-mem_slots   dd 0
-smb_major   db 0
-smb_minor   db 0
-smb_type    db 0
+api_tab      dq 0
+args         dq 0
+entry_rsp    dq 0
+st           dq 0
+bs           dq 0
+rep_buf      dq 0
+rep_len      dq 0
+vol_root     dq 0
+tmp_ptr      dq 0
+tmp_ptr2     dq 0
+tmp_ptr3     dq 0
+tmp_root     dq 0
+tmp_file     dq 0
+tmp_n        dq 0
+efi_a7       dq 0
+smb_base     dq 0
+smb_end      dq 0
+mem_smbios   dq 0
+tsc_hz       dq 1
+cr4_before   dq 0
+msr_platform dq 0
+msr_perfstat dq 0
+msr_turbo    dq 0
+msr_misc     dq 0
+mm_size      dq 0
+mm_alloc     dq 0
+mm_buf       dq 0
+mm_key       dq 0
+mm_dsize     dq 48
+mm_dver      dq 0
+mm_types     times 16 dq 0
+mm_biggest   dq 0
+mm_biggest_at dq 0
+ram_total    dq 0
+ram_free     dq 0
+gop_fb       dq 0
+rd_buf       dq 0
+alloc_total  dq 0
+alloc_1g     dq 0
+bench_buf    dq 0
+bench_size   dq 0
+bw_read_sse  dq 0
+bw_read_avx  dq 0
+bw_all       dq 0
+bw_use       dq 0
+gflops1      dq 0
+gflops_all   dq 0
+avail_mb     dq 0
+best_name    dq 0
+best_mb      dq 0
+mp           dq 0
+n_cpus       dq 0
+n_enabled    dq 0
+n_aps        dq 1
+ap_kernel    dq 0
+ap_slice     dq 0
+ap_first     dq 0
+ap_last      dq 0
+ap_wait      dq 0
+ap_bytes     dq 0
+ap_ticks     dq 0
+ap_status    dq 0
+pinfo        times 8 dq 0
+ap_index     dd 0
+ap_arrived   dd 0
+ap_done      dd 0
+chunk_n      dd 0
+rd_mb        dd 0
+cols         dd 80
+page_rows    dd 24
+lines        dd 0
+lpos         dd 0
+line_color   dd 0xD8DEE9
+xcr0_before  dd 0
+cpu_max      dd 0
+cpu_xmax     dd 0
+f1_eax       dd 0
+f1_ebx       dd 0
+f1_ecx       dd 0
+f1_edx       dd 0
+f7_ebx       dd 0
+f7_ecx       dd 0
+f7_edx       dd 0
+f71_eax      dd 0
+x1_ecx       dd 0
+x1_edx       dd 0
+x7_edx       dd 0
+threads_core dd 1
+threads_pkg  dd 1
+mhz_base     dd 0
+mhz_max      dd 0
+madt_cpus    dd 0
+pci_count    dd 0
+pd_id        dd 0
+pd_class     dd 0
+pd_hdr       dd 0
+pd_subsys    dd 0
+pd_cmd       dd 0
+brand_p      dq 0
+do_bench     db 1
+saved_ok     db 0
+hypervisor   db 0
+has_avx      db 0
+has_avx2     db 0
+has_fma      db 0
+avx_on       db 0
+gpu_found    db 0
+pd_dstate    db 0
+pd_lw        db 0
+vendor       times 16 db 0
+brand        times 52 db 0
+line         times LINE_MAX + 4 db 0
+align 16
+chunks       times MAX_CHUNKS * 2 dq 0
+
+; ---- drives: tables ------------------------------------------------------------
+kinds:                          ; per K_ value: name, then what can read it
+    db 'blank', 0, 'nothing on it (all zeros)', 0
+    db 'unknown', 0, 'raw sectors only', 0
+    db 'unknown', 0, 'raw sectors only (boot sector, no file system)', 0
+    db 'FAT12', 0, 'firmware reads and writes it', 0
+    db 'FAT16', 0, 'firmware reads and writes it', 0
+    db 'FAT32', 0, 'AsmOS reads it, firmware reads and writes it', 0
+    db 'exFAT', 0, 'needs an exFAT driver', 0
+    db 'NTFS', 0, 'needs an NTFS driver', 0
+    db 'BitLocker', 0, 'encrypted: needs the BitLocker key and an NTFS driver', 0
+    db 'ReFS', 0, 'needs a ReFS driver', 0
+    db 'ext2', 0, 'needs an ext2/3/4 driver', 0
+    db 'ext3', 0, 'needs an ext2/3/4 driver', 0
+    db 'ext4', 0, 'needs an ext4 driver', 0
+    db 'XFS', 0, 'needs an XFS driver', 0
+    db 'Btrfs', 0, 'needs a Btrfs driver', 0
+    db 'Linux swap', 0, 'swap space: no files', 0
+    db 'LVM', 0, 'needs LVM and a file system driver', 0
+    db 'LUKS', 0, 'encrypted: needs the LUKS passphrase', 0
+    db 'APFS', 0, 'needs an APFS driver', 0
+    db 'HFS+', 0, 'needs an HFS+ driver', 0
+    db 'ISO 9660', 0, 'needs an ISO 9660 driver', 0
+    db 'read error', 0, 'the firmware could not read it', 0
+
+mbr_types:                      ; MBR partition type, name
+    db 0x01, 'FAT12', 0
+    db 0x04, 'FAT16 (small)', 0
+    db 0x06, 'FAT16', 0
+    db 0x07, 'NTFS / exFAT', 0
+    db 0x0B, 'FAT32 (CHS)', 0
+    db 0x0C, 'FAT32', 0
+    db 0x0E, 'FAT16 (LBA)', 0
+    db 0x11, 'hidden FAT12', 0
+    db 0x12, 'OEM recovery', 0
+    db 0x14, 'hidden FAT16', 0
+    db 0x16, 'hidden FAT16', 0
+    db 0x17, 'hidden NTFS / exFAT', 0
+    db 0x1B, 'hidden FAT32', 0
+    db 0x1C, 'hidden FAT32', 0
+    db 0x1E, 'hidden FAT16', 0
+    db 0x27, 'Windows recovery', 0
+    db 0x42, 'Windows dynamic disk', 0
+    db 0x82, 'Linux swap', 0
+    db 0x83, 'Linux', 0
+    db 0x84, 'hibernation', 0
+    db 0x8E, 'Linux LVM', 0
+    db 0xA5, 'FreeBSD', 0
+    db 0xA6, 'OpenBSD', 0
+    db 0xA8, 'Apple UFS', 0
+    db 0xAB, 'Apple boot', 0
+    db 0xAF, 'Apple HFS / HFS+', 0
+    db 0xDE, 'Dell utility', 0
+    db 0xEE, 'GPT protective', 0
+    db 0xEF, 'EFI System', 0
+    db 0xFD, 'Linux RAID', 0
+    db 0
+
+gpt_types:                      ; GPT partition type GUID, name
+    GUID 0xC12A7328, 0xF81F, 0x11D2, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B
+    db 'EFI System', 0
+    GUID 0xE3C9E316, 0x0B5C, 0x4DB8, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15, 0xAE
+    db 'Microsoft reserved', 0
+    GUID 0xEBD0A0A2, 0xB9E5, 0x4433, 0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7
+    db 'Basic data (Windows)', 0
+    GUID 0xDE94BBA4, 0x06D1, 0x4D40, 0xA1, 0x6A, 0xBF, 0xD5, 0x01, 0x79, 0xD6, 0xAC
+    db 'Windows recovery', 0
+    GUID 0x5808C8AA, 0x7E8F, 0x42E0, 0x85, 0xD2, 0xE1, 0xE9, 0x04, 0x34, 0xCF, 0xB3
+    db 'Windows LDM metadata', 0
+    GUID 0xAF9B60A0, 0x1431, 0x4F62, 0xBC, 0x68, 0x33, 0x11, 0x71, 0x4A, 0x69, 0xAD
+    db 'Windows LDM data', 0
+    GUID 0xE75CAF8F, 0xF680, 0x4CEE, 0xAF, 0xA3, 0xB0, 0x01, 0xE5, 0x6E, 0xFC, 0x2D
+    db 'Storage Spaces', 0
+    GUID 0x0FC63DAF, 0x8483, 0x4772, 0x8E, 0x79, 0x3D, 0x69, 0xD8, 0x47, 0x7D, 0xE4
+    db 'Linux file system', 0
+    GUID 0x4F68BCE3, 0xE8CD, 0x4DB1, 0x96, 0xE7, 0xFB, 0xCA, 0xF9, 0x84, 0xB7, 0x09
+    db 'Linux root (x86-64)', 0
+    GUID 0x933AC7E1, 0x2EB4, 0x4F13, 0xB8, 0x44, 0x0E, 0x14, 0xE2, 0xAE, 0xF9, 0x15
+    db 'Linux /home', 0
+    GUID 0xBC13C2FF, 0x59E6, 0x4262, 0xA3, 0x52, 0xB2, 0x75, 0xFD, 0x6F, 0x71, 0x72
+    db 'Linux /boot', 0
+    GUID 0x0657FD6D, 0xA4AB, 0x43C4, 0x84, 0xE5, 0x09, 0x33, 0xC8, 0x4B, 0x4F, 0x4F
+    db 'Linux swap', 0
+    GUID 0xE6D6D379, 0xF507, 0x44C2, 0xA2, 0x3C, 0x23, 0x8F, 0x2A, 0x3D, 0xF9, 0x28
+    db 'Linux LVM', 0
+    GUID 0xA19D880F, 0x05FC, 0x4D3B, 0xA0, 0x06, 0x74, 0x3F, 0x0F, 0x84, 0x91, 0x1E
+    db 'Linux RAID', 0
+    GUID 0xCA7D7CCB, 0x63ED, 0x4C53, 0x86, 0x1C, 0x17, 0x42, 0x53, 0x60, 0x59, 0xCC
+    db 'Linux LUKS', 0
+    GUID 0x21686148, 0x6449, 0x6E6F, 0x74, 0x4E, 0x65, 0x65, 0x64, 0x45, 0x46, 0x49
+    db 'BIOS boot', 0
+    GUID 0x7C3457EF, 0x0000, 0x11AA, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC
+    db 'Apple APFS', 0
+    GUID 0x48465300, 0x0000, 0x11AA, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC
+    db 'Apple HFS+', 0
+    GUID 0x426F6F74, 0x0000, 0x11AA, 0xAA, 0x11, 0x00, 0x30, 0x65, 0x43, 0xEC, 0xAC
+    db 'Apple boot', 0
+    GUID 0x516E7CB4, 0x6ECF, 0x11D6, 0x8F, 0xF8, 0x00, 0x02, 0x2D, 0x09, 0x71, 0x2B
+    db 'FreeBSD', 0
+    GUID 0xD3BFE2DE, 0x3DAF, 0x11DF, 0xBA, 0x40, 0xE3, 0xA5, 0x56, 0xD8, 0x95, 0x93
+    db 'Intel Rapid Start', 0
+    dd -1
+
+guid_diskinfo: GUID 0xd432a67f, 0x14dc, 0x484b, 0xb3, 0xbb, 0x3f, 0x02, 0x91, 0x84, 0x93, 0x27
+guid_di_ide:   GUID 0x5e948fe3, 0x26d3, 0x42b5, 0xaf, 0x17, 0x61, 0x02, 0x87, 0x18, 0x8d, 0xec
+guid_di_ahci:  GUID 0x9e498932, 0x4abc, 0x45af, 0xa3, 0x4d, 0x02, 0x47, 0x78, 0x7b, 0xe7, 0xc6
+guid_di_usb:   GUID 0xcb871572, 0xc11a, 0x47b5, 0xb4, 0x92, 0x67, 0x5e, 0xaf, 0xa7, 0x77, 0x27
+guid_di_scsi:  GUID 0x08f74baa, 0xea36, 0x41d9, 0x95, 0x21, 0x21, 0xa7, 0x0f, 0x87, 0x80, 0xbc
+guid_di_nvme:  GUID 0x3ab14680, 0x5d3f, 0x4a4d, 0xbc, 0xdc, 0xcc, 0x38, 0x00, 0x18, 0xc7, 0xf7
+guid_fsinfo:   GUID 0x09576e93, 0x6d3f, 0x11d2, 0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b
+
+s_t_vols     db 'Volumes the firmware has opened (its FAT driver)', 0
+s_fixed      db 'fixed', 0
+s_removable  db 'removable', 0
+s_rw         db '', 0
+s_ro         db ', read-only', 0
 align 8
-args        dq 0
-ids         dq 0
-class_sec   dq 0
-dev_line    dq 0
-cols        dd 80
-page_rows   dd 20
-lines       dd 0
-lpos        dd 0
-line_color  dd 0xD8DEE9
-dev_count   dd 0
-tbl_count   dd 0
-cur         dd 0
-classreg    dd 0
-vid         dw 0
-did         dw 0
-hdr         db 0
-want        db 0
-sep         db 0
-vendor      times 16 db 0
-brand       times 52 db 0
-line        times LINE_MAX + 4 db 0
+pt_buf       dq 0
+parts        dq 0
+cur_handle   dq 0
+cur_bio      dq 0
+got          dq 0
+vol_handle   dq 0
+rep_name     dq 0
+disk_no      dd 0
+nparts       dd 0
+disk_kind    dd 0
+part_kind    dd 0
+mode         dd 0
+only_drives  db 0
+no_pause     db 0
+fs_label     times 72 db 0
+model        times 48 db 0
+
+%include "hwinfo_show.inc"

@@ -213,8 +213,23 @@ zero on purpose) and `hwinfo` (below).
 
 ![hwinfo](screenshots/uefi-hwinfo.png)
 
-`run hwinfo.bin` (or `run hwinfo.bin cpu`, `smbios`, `pci` or `acpi` for one
-section) shows:
+One program for everything about the PC's hardware (it replaces the separate
+`hwpoll` survey). Whatever it shows is also saved to `\HWINFO.TXT` at the root
+of the USB stick AsmOS booted from, through the firmware's FAT driver; the
+report is saved again after every section, so a hang still leaves one.
+
+```
+run /programs/hwinfo.bin            everything (a minute or two, with speed tests)
+run /programs/hwinfo.bin nobench    everything but the speed tests
+run /programs/hwinfo.bin cpu        one readable section: cpu, smbios, pci or acpi
+run /programs/hwinfo.bin drives     disks, partitions and file systems only
+run /programs/hwinfo.bin survey     the detailed survey only
+```
+
+Output pauses after each screenful (`q` stops pausing; the report is still
+completed and saved).
+
+**Readable sections** (on screen and in the report):
 
 - **CPU**: model name, vendor, family/model/stepping, logical processors and
   common features, from the `cpuid` instruction.
@@ -235,37 +250,49 @@ section) shows:
 Names come from `pci.ids`, the [PCI ID database](https://pci-ids.ucw.cz/)
 (GPL-2.0+ or BSD-3-Clause; a copy dated 2026-11-30 is in `uefi/programs/`).
 Put it in the folder you run `hwinfo` from, in the root of the stick or in
-`/programs`; without it, numeric IDs are shown. Output pauses after each
-screenful (`q` stops).
+`/programs`; without it, numeric IDs are shown.
 
-It only reads: it does not size BARs (that means writing to device
-registers) or decode the DSDT's AML bytecode, and it cannot see devices
-attached behind USB or storage controllers, which would need those drivers.
+**Drives and file systems** (on screen and in the report): every disk the
+firmware can see (USB sticks and drives, SATA, NVMe, SD), with its device
+path, model (SATA and USB drives), size, block size and whether it is
+removable or read-only; its partition table (GPT, or MBR with logical
+partitions); and for each partition its start, size and type, the **file
+system found in its data** (not just what the partition type claims) with
+its label, and what can read it:
 
-### Hardware survey for running a language model (`hwpoll`)
+| Found | Access |
+|---|---|
+| FAT32 | AsmOS reads it (`disks`, `mount`); the firmware reads and writes it |
+| FAT12, FAT16 | the firmware reads and writes it |
+| exFAT, NTFS, ReFS, ext2/3/4, XFS, Btrfs, APFS, HFS+, ISO 9660 | needs a driver |
+| BitLocker, LUKS | encrypted: needs the key |
+| Linux swap, LVM, blank, unknown | shown as such |
 
-`run /programs/hwpoll.bin` (or `run /programs/hwpoll.bin nobench` to skip
-the speed tests) collects what a program that runs a large language model on
-the machine needs to know, and saves the full report to `\HWPOLL.TXT` at the
-root of the stick through the firmware's FAT driver. The report is saved again
-after every section, so it survives a hang. A short summary is shown on
-screen:
+A disk with no partition table (a "superfloppy" stick, an ISO image) is
+recognised too. After the disks it lists the volumes the firmware's FAT
+driver has opened, with label, size and free space, and marks the one the
+report was written to. Disks are only read (UEFI Block I/O), never written.
 
-- firmware, SMBIOS (model, BIOS, every memory module with type and speed);
+**Survey for running a language model** (in the report; a summary on screen),
+which a program that runs a large language model on the machine needs to know:
+
+- firmware, every SMBIOS structure (every memory module with type and speed);
 - CPU: every `cpuid` leaf, features (AVX2, FMA, AVX-512, VNNI, AMX), caches,
   topology, frequencies, control registers, Intel power and turbo MSRs;
 - the UEFI memory map, and how much memory a program can really allocate;
 - ACPI tables, PCI devices with their capabilities (power state, PCIe link,
   MSI). An NVIDIA GPU gets more detail: chip ID and BAR sizes;
-- screen modes, disks (with a 64 MB read-speed test);
+- screen modes, disk read speed (64 MB from each disk);
 - memory bandwidth and AVX2/FMA/int8 throughput, on one core and on all cores
   at once (through the firmware's MP Services);
 - a table of how Qwen3-Coder-30B-A3B fits: GGUF quantisations, KV cache for
   8K and 32K context, and an estimate of the best possible tokens per second.
 
-It turns AVX on (CR4.OSXSAVE and XCR0) when the CPU has it. It writes to a
-device in only one place: it sizes the NVIDIA GPU's BARs, with decoding
-switched off, and skips that if the GPU drives the firmware's screen.
+It only reads hardware, with three exceptions: it turns AVX on (CR4.OSXSAVE
+and XCR0) when the CPU has it, it sizes the NVIDIA GPU's BARs (with decoding
+switched off, and not if the GPU drives the firmware's screen), and it writes
+the report file. It does not decode the DSDT's AML bytecode, and it cannot see
+devices behind USB or storage controllers beyond what the firmware reports.
 
 ### A local coding assistant: Qwen3-Coder on the CPU (`qwen`)
 
