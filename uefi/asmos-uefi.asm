@@ -1060,9 +1060,9 @@ print_banner:
     lea rsi, [s_no_fs_banner]
     jmp con_puts
 
-; At boot: run the first line of \autorun.txt (an empty file turns this
-; off), or else /programs/qwen.bin if it is there - unless a key is pressed
-; within 3 seconds.
+; At boot: run the first line of \autorun.txt, if there is one - unless a
+; key is pressed within 3 seconds. Without the file AsmOS stays in the
+; terminal.
 autorun:
     SAVE
     cmp byte [mounted], 0
@@ -1070,7 +1070,7 @@ autorun:
     lea rdi, [s_ar_file]
     call api_load_file
     test rax, rax
-    jz .default
+    jz .ret                     ; no file: stay in the terminal
     mov rsi, rax                ; first line into line_buf
     lea rdi, [line_buf]
     xor ecx, ecx
@@ -1094,24 +1094,7 @@ autorun:
     mov byte [rdi + rcx], 0
     call free_loaded_files
     test ecx, ecx
-    jz .ret                     ; empty: autorun off
-    jmp .ask
-.default:
-    call ar_find                ; on this drive, or another one
-    jnc .found
-    lea rsi, [s_ar_none]        ; say so, so it is clear why
-    call con_puts
-    jmp .ret
-.found:
-    lea rdi, [line_buf]         ; "run " + where it was found
-    mov dword [rdi], 'run '
-    add rdi, 4
-.dc:
-    lodsb
-    stosb
-    test al, al
-    jnz .dc
-.ask:
+    jz .ret                     ; empty: nothing to run
 .flush:                         ; keys typed before now don't count
     call gui_readkey
     test eax, eax
@@ -1142,69 +1125,6 @@ autorun:
     call con_puts
 .ret:
     RESTORE
-    ret
-
-; Is /programs/qwen.bin on the mounted volume? If not, try the others
-; and stay on the first that has it (else back to the first one).
-; -> CF=1 if none has it
-ar_find:
-    SAVE
-    call ar_have
-    jnc .ok
-    mov r12d, [m_index]
-    xor ebx, ebx
-.v:
-    cmp ebx, [vol_count]
-    jae .none
-    cmp ebx, r12d
-    je .n
-    mov eax, ebx
-    call fs_mount
-    jc .n
-    call ar_have
-    jnc .ok
-.n:
-    inc ebx
-    jmp .v
-.none:
-    mov eax, r12d
-    call fs_mount
-    RESTORE
-    stc
-    ret
-.ok:
-    mov [ar_path], rsi
-    RESTORE
-    mov rsi, [ar_path]
-    clc
-    ret
-
-; -> CF=0 and RSI = path if qwen.bin is in one of the program folders
-ar_have:
-    cmp byte [mounted], 0
-    je .no
-    lea rsi, [s_ar_paths]
-.l:
-    cmp byte [rsi], 0
-    je .no
-    push rsi
-    call make_path
-    lea rsi, [path_buf]
-    call resolve_path
-    pop rsi
-    jc .next
-    test dword [res_attr], 0x10 ; (not a folder of that name)
-    jz .yes
-.next:
-    lodsb                       ; the next path
-    test al, al
-    jnz .next
-    jmp .l
-.yes:
-    clc
-    ret
-.no:
-    stc
     ret
 
 shell:
@@ -14773,11 +14693,6 @@ s_prompt   db 'asmos', 0
 s_prompt_end db '> ', 0
 s_unknown  db 'Unknown command: ', 0
 s_ar_file   db '/autorun.txt', 0
-s_ar_paths  db '/programs/qwen.bin', 0, '/EFI/BOOT/programs/qwen.bin', 0
-            db '/EFI/BOOT/qwen.bin', 0, '/qwen.bin', 0, 0
-s_ar_none   db 'Autorun: no qwen.bin in /programs, /EFI/BOOT/programs, /EFI/BOOT or / on any FAT32 drive.', 10, 10, 0
-align 8
-ar_path     dq 0
 s_ar_start  db 'Starting: ', 0
 s_ar_hint   db '   (press a key within 3 s to stay in the terminal)', 0
 s_ar_cancel db 10, 'Autorun skipped.', 10, 0
