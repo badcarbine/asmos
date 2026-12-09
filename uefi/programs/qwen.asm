@@ -1316,19 +1316,44 @@ close_root:
 .r:
     ret
 
+; EAX = 0..1000: the loading bar (Syzygy's progress bar, where the text is)
+load_bar:
+    push rdi
+    push rsi
+    push rdx
+    push rcx
+    push r8
+    mov ecx, eax
+    mov edi, [q_pbx]
+    mov esi, [q_pby]
+    inc esi
+    mov edx, 40 * 8
+    xor r8d, r8d
+    api UI_PROGRESS
+    pop r8
+    pop rcx
+    pop rdx
+    pop rsi
+    pop rdi
+    ret
+
 ; ---- reading: every part into q_model, with a progress bar ---------------------------
 read_model:
     push rbx
     push r12
     push r13
     push r14
-    PR 'Loading ['              ; the empty bar with its end, then back over it
-    mov ecx, 40
+    PR 'Loading '               ; room for Syzygy's progress bar, drawn over it
+    api TEXT_CURSOR
+    mov [q_pbx], eax
+    mov [q_pby], edx
+    mov ecx, 41
 .sp:
     mov al, ' '
     call out_c
     loop .sp
-    PR {']', 13, 'Loading ['}
+    xor eax, eax
+    call load_bar
     rdtsc
     shl rdx, 32
     or rax, rdx
@@ -1365,19 +1390,15 @@ read_model:
     add r12, rax
     add r13, rax
     sub r14, rax
-    mov rax, r13                ; bar: 40 marks
-    imul rax, rax, 40
+    mov rax, r13                ; the bar, in thousandths
+    imul rax, rax, 1000
     xor edx, edx
     div qword [q_total]
-.bar:
     cmp eax, [q_bar]
-    jbe .chunk
-    push rax
-    mov al, '#'
-    call out_c
-    pop rax
-    inc dword [q_bar]
-    jmp .bar
+    je .chunk
+    mov [q_bar], eax
+    call load_bar
+    jmp .chunk
 .nextpart:
     inc ebx
     jmp .part
@@ -1385,7 +1406,8 @@ read_model:
     mov eax, [q_nparts]
     mov [u_nfiles], eax
     call close_parts
-    PR '] '
+    mov eax, 1000
+    call load_bar
     rdtsc
     shl rdx, 32
     or rax, rdx
@@ -2148,6 +2170,8 @@ q_nmodels   dd 0
 q_pdef      dd 0
 q_pick_vol  dd -1
 q_named     db 0
+q_pbx       dd 0
+q_pby       dd 0
 q_pmulti    db 0
 align 8
 q_pinfo     times PI_BUF db 0

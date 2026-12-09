@@ -16,6 +16,22 @@ NASM is the only tool needed. Display driver on the UEFI Graphics Output
 Protocol framebuffer (RGB/BGR pixel formats, mode selection, RAM back buffer);
 keyboard, clock, memory map, reboot and shutdown through UEFI services.
 
+### The terminal screen
+
+AsmOS boots to the terminal. Across the top runs the menu bar every AsmOS
+screen shares (Syzygy's menu bar: **AsmOS** in bold, the screen's own titles,
+status or clock on the right). Under it, on the right, a row of Syzygy push
+buttons:
+
+| Button | Key (at an empty prompt) | |
+|---|---|---|
+| F2:FILE MANAGER | F2 | opens the desktop's file manager (`gui`) |
+| F3:SYSMON | F3 | live system monitor (`sysmon`, below) |
+| F4:HARDWARE | F4 | the system monitor's hardware page (`sysmon hw`) |
+| READY / RUNNING | - | whether a program is running |
+
+The keys type the command for you, so you see what ran.
+
 ### Desktop (`gui`)
 
 Type `gui` (or `desktop`) for a graphical desktop with three panels:
@@ -59,7 +75,9 @@ OS 7-9 theme format behind sites such as
 (`uefi/syzygy.sit`) is built into `BOOTX64.EFI`, so nothing needs to be on the
 stick. AsmOS unpacks it at boot, and from the first screen everything wears it:
 the terminal window, the desktop, the bars, and the windows of programs that
-draw with the `UI_*` calls. The look can't be changed: there is no `theme`
+draw with the `UI_*` calls. Buttons, progress bars and the menu bar are
+Syzygy's own pieces, stretched to size, and the menu bar is the same on the
+terminal, the desktop, qwen and sysmon. The look can't be changed: there is no `theme`
 command any more, and scheme files on the stick are ignored. AsmOS's old
 built-in look is only drawn if Syzygy can't be unpacked at all, for example
 with too little memory.
@@ -190,12 +208,59 @@ registers except `RAX`:
 | `UI_FLUSH` | copies the back buffer to the screen (all `UI_*` drawing goes to the back buffer) |
 | `UI_COLORS` | `RDI` = 64-byte buffer; fills in Syzygy's colours (text, highlight, dim, ...) |
 | `KEY_FULL` | like `KEY`, but returns scan code << 16 | character, so F1-F12, arrows and PgUp/PgDn can be told apart |
+| `UI_MENUBAR` | `RDI` = titles after "AsmOS" (strings back to back, an empty one ends them; 0 = none), `RSI` = text on the right; draws the shared menu bar, returns its height in `RAX`, text colour in `RDX`, the x after the titles in `RCX` |
+| `UI_BUTTON` | `RDI` = x, `RSI` = y, `RDX` = label, `RCX` = width (0 = fit the label), `R8` = 0 normal / 1 pressed / 2 dimmed, `R9` = height (0 = 20); Syzygy's push button, returns its width |
+| `UI_PROGRESS` | `RDI` = x, `RSI` = y, `RDX` = width, `RCX` = filled part 0-1000, `R8` = height (0 = 14); Syzygy's progress bar (also usable from a text program: it is shown at once) |
+| `UI_DESKTOP_RECT` | `RDI` = x, `RSI` = y, `RDX` = w, `RCX` = h; the desktop pattern over that rectangle only |
+| `TEXT_CURSOR` | returns the text cursor's pixel x in `RAX`, y in `RDX` and the pixels left on the line in `RCX` (to draw a bar inside a line of text) |
 | `THEME_LIST` | kept for old programs: always returns `RAX` = 0, `RDX` = 0 (no schemes to choose) |
 | `THEME_APPLY` | kept for old programs: always fails, `RAX` = error text (the look is fixed) |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
-zero on purpose) and `hwinfo` (below).
+zero on purpose), `hwinfo` and `sysmon` (below).
+
+### System monitor (`sysmon`)
+
+![sysmon: the SysMon page](screenshots/uefi-sysmon.png)
+
+`sysmon.bin` is what F3 and F4 open from the terminal. It has to be on the
+stick in `/programs` or `/EFI/BOOT/programs`. `run /programs/sysmon.bin`
+opens the SysMon page, `run /programs/sysmon.bin hw` the Hardware page; F3
+and F4 switch between them and Esc (or `q`) goes back to the terminal. The
+page refreshes every second.
+
+**SysMon page:**
+
+- **Processor:** how busy core 0 is (the share of time it isn't resting,
+  from the APERF/MPERF counters; sysmon itself halts between refreshes, so
+  this shows what really runs), the actual clock, the temperature (Intel's
+  digital sensor, or the embedded controller) and package power (Intel). AsmOS
+  runs on one core; the others stay parked by the firmware.
+- **Fans:** CPU and GPU fan speed in RPM and who controls them, read (never
+  written) from the embedded controller of the Acer Nitro
+  AN515-46/-54/-56/-57/-58 and AN517-55. On other computers it says which
+  model it found and that its fan registers aren't known.
+- **Memory:** in use, total and free, from the firmware's memory map.
+- **Network:** each adapter the firmware has a driver for (UEFI Simple
+  Network): its address, whether it is running, link state and the bytes in
+  and out per second when the driver keeps counters. Most laptop firmware
+  loads no network driver unless network boot is on, and then it says so.
+  wifi.bin's own Wi-Fi driver is separate.
+- **Battery:** what the firmware lists (SMBIOS): maker, name, chemistry,
+  design capacity and voltage. Charge level, power draw and whether it is
+  plugged in come from ACPI methods, which AsmOS can't run yet, so they
+  aren't shown.
+- **USB:** every device function the firmware sees (keyboard, mouse,
+  storage, hub, camera, ...), with its vendor:product ID and name. Devices
+  plugged in while sysmon is open are marked *(new)* for 10 seconds, a removed
+  one is named, and the plugged in / removed counts add up.
+
+**Hardware page:** model, BIOS and UEFI firmware versions, processor name,
+logical processors, clock and features (AVX, AVX2, FMA, AVX-512, VT-x, AES),
+memory, screen resolution, temperatures and fans.
+
+![sysmon: the Hardware page](screenshots/uefi-sysmon-hw.png)
 
 ### Hardware information (`hwinfo`)
 
@@ -347,12 +412,15 @@ command (for example `run /programs/qwen.bin classic`) on the first line of a
 file `\autorun.txt` at the root of the stick: AsmOS runs it after a 3-second
 pause in which any key keeps you in the terminal. At boot AsmOS mounts the
 drive it was started from (not the first FAT32 drive it finds, which on a
-laptop is often the internal disk's EFI partition). While the model loads, the bar shows its closing `]` from the start, so
-you can see how much is left.
+laptop is often the internal disk's EFI partition). While the model loads, a
+Syzygy progress bar on the "Loading" line shows how much is left.
 
-- **Top bar:** cores, RAM in use, speed, context used, clock; tabs for the
-  four panels, which side has the focus, and the engine's state (warming
-  up, ready, reading the prompt, answering).
+- **Top bar:** AsmOS's shared menu bar (Qwen, then CPU temperature, clock
+  and power, cores, RAM in use and the time on the right), then speed and
+  context used, and Syzygy push buttons for the four panels (the open one is
+  drawn pressed), which side has the focus, and the engine's state (warming
+  up, ready, reading the prompt, answering). The meters are Syzygy progress
+  bars.
 - **Chat** (left): word-wrapped transcript, code blocks in colour, a stats
   line after each answer (`[tokens | tok/s | ctx=used/size]`), and the input
   line.

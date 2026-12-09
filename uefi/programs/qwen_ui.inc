@@ -29,7 +29,9 @@ CB_MAX      equ 128             ; code blocks remembered
 CAP_MAX     equ 4096            ; a tool call's text
 TOOL_ROUNDS equ 4               ; tool calls per message, at most
 HIST_N      equ 48              ; samples in the HUD graphs
-TOP_H       equ 40
+TOP_MB      equ 19              ; AsmOS's menu bar (UI_MENUBAR)
+TOP_TABS    equ 6 + 20 + 4      ; the row of tab buttons under it
+TOP_H       equ TOP_MB + TOP_TABS
 BOT_H       equ 26
 UI_M        equ 10              ; margin and gap between windows
 SAMPLE_MS   equ 1000
@@ -2710,34 +2712,22 @@ kcolor:
     pop rcx
     ret
 
-; A bar: EDI x, ESI y, EDX w, ECX h, EAX = filled part 0..1000, R8D colour
+; A bar: EDI x, ESI y, EDX w, ECX h, EAX = filled part 0..1000 (R8D colour:
+; kept for the callers, the bar is Syzygy's progress bar, centred on that row)
 meter:
     push rax
-    push rdx
-    push r8
-    push r9
-    mov r9d, eax
-    push r8
-    mov r8d, [u_col + 40]       ; track
-    call rect
-    pop r8
-    mov eax, edx                ; filled width
-    imul eax, r9d
-    push rdx
-    xor edx, edx
     push rcx
-    mov ecx, 1000
-    div ecx
-    pop rcx
-    pop rdx
-    mov edx, eax
-    test edx, edx
-    jz .r
-    call rect
-.r:
-    pop r9
+    push rsi
+    push r8
+    sub ecx, 14
+    sar ecx, 1
+    add esi, ecx
+    mov ecx, eax
+    xor r8d, r8d
+    api UI_PROGRESS
     pop r8
-    pop rdx
+    pop rsi
+    pop rcx
     pop rax
     ret
 
@@ -2797,14 +2787,7 @@ draw_top_noflush:
     push rbx
     push r12
     push r13
-    xor edi, edi
-    mov esi, TOP_H
-    xor edx, edx
-    api UI_BAR
-    mov r12d, eax               ; text colour on the bar
-    UITXT 12, 4, 'AsmOS', r12d
-    UITXT 12, 20, 'Qwen', r12d
-    mov r8d, r12d               ; line 1: CPU, memory
+    ; line 1, on the right of AsmOS's menu bar: CPU, memory, clock
     call sb_reset
     SB 'CPU '
     cmp dword [u_temp], 0
@@ -2839,10 +2822,20 @@ draw_top_noflush:
     SB ' of '
     mov rax, [u_ram]
     call sb_size
-    mov edi, 70
-    mov esi, 4
-    call text_sb_clip
-    call sb_reset               ; line 2: speed, context, clock
+    SB ' | '
+    call sb_clock
+    lea rdi, [s_mb_qwen]
+    lea rsi, [u_sb]
+    api UI_MENUBAR
+    mov r12d, edx               ; text colour on the bar
+    ; the row under it: the desktop, speed and context on the left, the
+    ; tab buttons on the right
+    xor edi, edi
+    mov esi, TOP_MB
+    mov edx, [u_sw]
+    mov ecx, TOP_TABS
+    api UI_DESKTOP_RECT
+    call sb_reset
     mov eax, [u_last_rate]
     cmp dword [u_state], ST_GEN
     jne .r2
@@ -2863,14 +2856,10 @@ draw_top_noflush:
     mov eax, [q_ctx]
     shr eax, 10
     call sb_dec
-    SB 'K | '
-    call sb_clock
-    mov edi, 70
-    mov esi, 20
-    call text_sb_clip
+    SB 'K'
     ; right side: status, focus, panel tabs (right to left)
     mov r13d, [u_sw]
-    sub r13d, 12
+    sub r13d, UI_M
     mov eax, [u_state]
     lea rcx, [state_names]
     mov eax, [rcx + rax * 4]
@@ -2880,39 +2869,33 @@ draw_top_noflush:
 .sn:
     lea rdx, [state_names]
     add rdx, rax
-    mov eax, K_QWEN
-    cmp dword [u_state], ST_IDLE
-    jne .sc
-    cmp byte [u_warm], 0
-    jne .sc
-    mov eax, K_TOOL
-.sc:
-    call kcolor
-    mov r8d, eax
-    call tab_box                ; RDX text, R8D colour, R13D right edge
+    call tab_box
+    sub r13d, 10
     lea rdx, [s_focus_chat]
     cmp byte [u_focus], 0
     je .fc
     lea rdx, [s_focus_panel]
 .fc:
-    mov r8d, [u_col + 4]
     call tab_box
-    sub r13d, 8
+    sub r13d, 10
     mov ebx, 3                  ; tabs F4 .. F1
 .tb:
     lea rcx, [tab_names]
     mov edx, [rcx + rbx * 4]
     add rdx, rcx
-    mov r8d, [u_col]
     xor r9d, r9d
     cmp ebx, [u_panel]
     jne .tn
-    mov r9d, 1                  ; the open one: selected
+    mov r9d, 1                  ; the open one: pressed
 .tn:
     call tab_box_sel
     dec ebx
     jns .tb
     mov [u_top_right], r13d
+    mov edi, UI_M + 2           ; speed and context
+    mov esi, TOP_MB + 8
+    mov r8d, [u_col]
+    call text_sb_clip
     pop r13
     pop r12
     pop rbx
@@ -2939,49 +2922,28 @@ text_sb_clip:
     pop rcx
     ret
 
-; RDX = text, R8D = colour: a box ending at R13D (moved left past it)
+; RDX = text: a Syzygy push button ending at R13D (moved left past it)
 tab_box:
     xor r9d, r9d
-; R9D = 1: drawn selected
+; R9D = 1: drawn pressed (the open panel)
 tab_box_sel:
     push rdi
     push rsi
     push rcx
     push rax
+    push r8
+    push r9
     call g_len
-    lea ecx, [eax * 8 + 16]     ; width
+    lea ecx, [eax * 8 + 28]     ; width
     sub r13d, ecx
     mov edi, r13d
-    mov esi, 6
-    push rdx
-    mov edx, ecx
-    mov ecx, 28
-    push r8
-    mov r8d, [u_col + 20]       ; panel colour, a line around it
-    test r9d, r9d
-    jz .bg
-    mov r8d, [u_col + 24]       ; selection
-.bg:
-    call rect
-    mov r8d, [u_col + 36]
-    push rcx
-    mov ecx, 1
-    call rect                   ; top line
-    add esi, 27
-    call rect                   ; bottom line
-    pop rcx
-    sub esi, 27
+    mov esi, TOP_MB + 6
+    mov r8d, r9d
+    xor r9d, r9d
+    api UI_BUTTON
+    sub r13d, 4
+    pop r9
     pop r8
-    pop rdx
-    add edi, 8
-    add esi, 6
-    test r9d, r9d
-    jz .t
-    mov r8d, [u_col + 32]       ; selected text
-.t:
-    mov ecx, 30
-    call text
-    sub r13d, 6
     pop rax
     pop rcx
     pop rsi
@@ -4470,6 +4432,7 @@ s_st_read   db 'READING', 0
 s_st_gen    db 'ANSWERING', 0
 s_st_warm   db 'WARMING UP', 0
 
+s_mb_qwen   db 'Qwen', 0, 0
 tab_names:
     dd t_hud - tab_names, t_code - tab_names, t_sys - tab_names, t_th - tab_names
 t_hud       db 'F1:HUD', 0

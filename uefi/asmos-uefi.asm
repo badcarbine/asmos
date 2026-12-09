@@ -959,6 +959,18 @@ kbd_getchar:
     jmp .read
 .got:
     movzx eax, word [key + 2]   ; UnicodeChar
+    test eax, eax
+    jnz .char
+    cmp byte [kbd_fkeys], 0     ; the terminal's tabs: F2-F4 -> 0x100 + scan
+    je .read
+    movzx eax, word [key]
+    cmp eax, 12
+    jb .read
+    cmp eax, 14
+    ja .read
+    or eax, 0x100
+    jmp .ret
+.char:
     cmp eax, 13
     jne .not_cr
     mov eax, 10
@@ -1148,6 +1160,52 @@ shell:
     call run_command
     jmp .prompt
 
+; ---- "sysmon [hw]": runs sysmon.bin (the SysMon and Hardware tabs) from the
+; first program folder that has it
+cmd_sysmon:
+    call need_mount
+    jc .ret
+    push rsi
+    lea rsi, [s_sm_path1]
+    call resolve_path
+    lea rdx, [s_sm_path1]
+    jnc .found
+    lea rsi, [s_sm_path2]
+    call resolve_path
+    lea rdx, [s_sm_path2]
+    jnc .found
+    pop rsi
+    lea rsi, [s_sm_none]
+    mov eax, 0xFF7070
+    jmp con_puts_color
+.found:
+    lea rdi, [sm_cmd]           ; "PATH ARGS" for run
+.p:
+    mov al, [rdx]
+    test al, al
+    jz .pe
+    stosb
+    inc rdx
+    jmp .p
+.pe:
+    pop rsi
+    mov al, ' '
+    stosb
+    lea rcx, [sm_cmd + 255]
+.a:
+    cmp rdi, rcx
+    jae .ae
+    lodsb
+    stosb
+    test al, al
+    jnz .a
+.ae:
+    mov byte [rdi], 0
+    lea rsi, [sm_cmd]
+    jmp cmd_run
+.ret:
+    ret
+
 ; Read a line from the keyboard into line_buf (zero-terminated, trailing
 ; spaces removed), with Backspace editing.
 read_line:
@@ -1157,7 +1215,11 @@ read_line:
     xor ecx, ecx
     lea rbx, [line_buf]
 .key:
+    mov byte [kbd_fkeys], 1
     call kbd_getchar
+    mov byte [kbd_fkeys], 0
+    cmp eax, 0x100
+    jae .tab
     cmp al, 10
     je .enter
     cmp al, 8
@@ -1189,6 +1251,32 @@ read_line:
     pop rbx
     pop rax
     ret
+.tab:                           ; F2 File Manager, F3 SysMon, F4 Hardware
+    test ecx, ecx               ; (only on an empty line)
+    jnz .key
+    push rsi
+    push rdi
+    lea rsi, [s_tab_cmd_f2]
+    cmp eax, 0x10C
+    je .tc
+    lea rsi, [s_tab_cmd_f3]
+    cmp eax, 0x10D
+    je .tc
+    lea rsi, [s_tab_cmd_f4]
+.tc:
+    mov rdi, rbx
+.tcp:
+    lodsb
+    stosb
+    test al, al
+    jz .tcd
+    call con_putc
+    inc ecx
+    jmp .tcp
+.tcd:
+    pop rdi
+    pop rsi
+    jmp .terminated
 
 run_command:
     lea rsi, [line_buf]
@@ -3052,6 +3140,8 @@ cmd_run:
     jmp con_puts
 
 run_program:
+    mov al, 1                   ; the state button: RUNNING
+    call term_state
     SAVE
     pushfq
     pop qword [saved_flags]
@@ -3128,6 +3218,16 @@ run_finish:
     mov rax, [bs]
     EFI [rax + BS_FREE_PAGES]
 .freed:
+    xor eax, eax                ; the state button: READY again
+    cmp byte [ui_used], 0
+    jne .ui_state
+    cmp byte [gfx_used], 0
+    jne .ui_state
+    call term_state
+    jmp .state_done
+.ui_state:
+    mov byte [term_running], 0  ; (the terminal is redrawn anyway)
+.state_done:
     cmp byte [ui_used], 0
     jne .ui
     cmp byte [gfx_used], 0
@@ -3578,6 +3678,109 @@ api_theme_list:
 api_theme_apply:
     lea rax, [s_ks_fixed]
     xor edx, edx
+    ret
+
+; RDI = x, RSI = y, RDX = text, RCX = width (0: fit the text), R8 = 0 normal,
+; 1 pressed / selected, 2 dimmed, R9 = height (0: the button's own, 20)
+; -> RAX = width. Syzygy's push button.
+api_ui_button:
+    SAVE
+    call ui_begin
+    mov eax, edi
+    mov ebx, esi
+    mov edi, r8d
+    mov esi, r9d
+    call ks_button
+    mov [ui_ret], eax
+    RESTORE
+    mov eax, [ui_ret]
+    ret
+
+; RDI = x, RSI = y, RDX = width, RCX = filled part 0..1000, R8 = height
+; (0: the bar's own, 14). Syzygy's progress bar.
+api_ui_progress:
+    SAVE
+    cmp byte [ui_used], 0       ; in the terminal (no UI_* screen yet): drawn
+    je .term                    ; and shown at once, the text stays as it is
+    call ui_begin
+    mov eax, edi
+    mov ebx, esi
+    mov r9d, ecx
+    mov ecx, edx
+    mov edx, r9d
+    mov esi, r8d
+    call ks_progress
+    RESTORE
+    ret
+.term:
+    mov byte [defer_flush], 1
+    mov eax, edi
+    mov ebx, esi
+    mov r9d, ecx
+    mov ecx, edx
+    mov edx, r9d
+    mov esi, r8d
+    call ks_progress
+    mov edx, 14
+    test esi, esi
+    jz .h
+    mov edx, esi
+.h:
+    call end_draw               ; EAX x, EBX y, ECX w, EDX h
+    RESTORE
+    ret
+
+; RDI = x, RSI = y, RDX = w, RCX = h: the desktop pattern over that rectangle
+api_ui_desk_rect:
+    SAVE
+    call ui_begin
+    mov eax, edi
+    mov ebx, esi
+    xchg ecx, edx
+    mov r15, [ks_desk]
+    test r15, r15
+    jz .solid
+    call ks_tile_at
+    jmp .r
+.solid:
+    mov esi, [ks_desk_col]
+    call fill_rect
+.r:
+    RESTORE
+    ret
+
+; RDI = titles after "AsmOS" (zero-terminated strings one after the other,
+; an empty one ends them; 0 = none), RSI = text on the right (0 = none)
+; -> RAX = height of the bar, RDX = its text colour, RCX = x after the titles.
+; The menu bar every screen of AsmOS has.
+api_ui_menubar:
+    SAVE
+    call ui_begin
+    mov rdx, rsi
+    mov rsi, rdi
+    call ks_menubar
+    mov [ui_ret], eax
+    RESTORE
+    mov ecx, [ui_ret]
+    mov eax, TOPBAR_H
+    mov edx, [ks_menu_text]
+    ret
+
+; -> RAX = pixel x, RDX = pixel y of the text cursor (top left of its cell),
+; RCX = pixel width of what is left of the line. For drawing in the
+; terminal where the text is (a progress bar after "Loading ").
+api_text_cursor:
+    push rbx
+    mov eax, [cur_col]
+    shl eax, 3
+    add eax, [con_x]
+    mov ecx, [con_cols]
+    sub ecx, [cur_col]
+    shl ecx, 3
+    mov edx, [cur_row]
+    shl edx, 4
+    add edx, [con_y]
+    pop rbx
     ret
 
 ; Free everything LOAD_FILE handed out
@@ -5701,7 +5904,8 @@ G_BUF_SIZE  equ G_MAX * G_ENT + G_MAX * 4 + 2 * G_PMAX * G_PENT
 G_VIEW_MAX  equ 256 * 1024      ; the viewer shows the first 256 KB
 G_ROW       equ 20              ; file list row height
 G_PROW      equ 36              ; program list row height
-TOPBAR_H    equ 32
+TOPBAR_H    equ 19              ; Syzygy's menu bar, at its own height
+MENU_TY     equ 1               ; text row in it
 G_GAP       equ 10              ; clear space between windows
 BOTBAR_H    equ 28
 G_MARGIN    equ 16
@@ -6148,6 +6352,398 @@ win_insets:
 .r:
     pop rcx
     pop rax
+    ret
+
+
+; ---- Syzygy's controls: push buttons, menu titles, progress bar -----------------
+; Each piece is a colour icon whose 'cinf' gives the columns kept at each side
+; (the middle is tiled to the width wanted) and two sample pixels: the
+; background and the text colour.
+
+; EBX = ID, RDI = where (dq image, dd corner, dd text colour), ESI = text
+; colour to use if the scheme has none
+ks_load_piece:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    push r15
+    call ks_cicn
+    mov [rdi], rax
+    mov dword [rdi + 8], 0
+    mov [rdi + 12], esi
+    test rax, rax
+    jz .r
+    mov r15, rax
+    push rbx
+    call ks_cinf_corner
+    pop rbx
+    mov [rdi + 8], eax
+    mov rax, r15                ; text colour, readable on the background
+    mov edx, 6
+    call ks_cinf_px
+    mov ecx, eax                ; background sample (-1 = none)
+    mov rax, r15
+    mov edx, 10
+    call ks_cinf_px
+    cmp eax, -1
+    je .r
+    cmp ecx, -1
+    je .keep
+    push rbx
+    mov ebx, ecx
+    call ks_fixtext
+    pop rbx
+.keep:
+    mov [rdi + 12], eax
+    mov rax, r15                ; and paint the samples out
+    call ks_fix_sample
+.r:
+    pop r15
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+ks_load_controls:
+    push rbx
+    push rsi
+    push rdi
+    mov ebx, -10239             ; push button: active, pressed, inactive
+    lea rdi, [ks_btn_a]
+    mov esi, 0xFFFFFF
+    call ks_load_piece
+    mov ebx, -10238
+    lea rdi, [ks_btn_p]
+    call ks_load_piece
+    mov ebx, -10240
+    lea rdi, [ks_btn_i]
+    mov esi, 0x9AA8B8
+    call ks_load_piece
+    mov ebx, -12239             ; a menu title, and one pulled down
+    lea rdi, [ks_mitem]
+    mov esi, [ks_menu_text]
+    call ks_load_piece
+    mov ebx, -12238
+    lea rdi, [ks_mitem_s]
+    mov esi, 0xFFFFFF
+    call ks_load_piece
+    mov ebx, -10080             ; progress bar: frame, fill, track
+    lea rdi, [ks_pb_frame]
+    call ks_load_piece
+    mov ebx, -10079
+    lea rdi, [ks_pb_fill]
+    call ks_load_piece
+    mov ebx, -10078
+    lea rdi, [ks_pb_track]
+    call ks_load_piece
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; RDI = piece (dq image, dd corner): stretch it over R8D x, R9D y, R10D w,
+; R11D h. The corner columns stay, the middle is tiled; rows the same way.
+; CF=1 if the scheme has no such piece.
+ks_piece:
+    SAVE
+    mov r15, [rdi]
+    test r15, r15
+    jz .none
+    test r10d, r10d
+    jle .ok
+    test r11d, r11d
+    jle .ok
+    mov r12d, [rdi + 8]         ; corner
+    mov edx, [r15 + 4]          ; rows
+    mov eax, edx
+    dec eax
+    shr eax, 1
+    cmp eax, r12d
+    jbe .rc
+    mov eax, r12d
+.rc:
+    mov ebx, edx
+    sub ebx, eax
+    call ks_segs3
+    mov rdi, [ks_ws]
+    add rdi, WS_ROWMAP
+    mov edx, r11d
+    xor ecx, ecx
+    call ks_map
+    mov edx, [r15]              ; columns
+    mov eax, edx
+    dec eax
+    shr eax, 1
+    cmp eax, r12d
+    jbe .cc
+    mov eax, r12d
+.cc:
+    mov ebx, edx
+    sub ebx, eax
+    call ks_segs3
+    mov rdi, [ks_ws]
+    add rdi, WS_COLT
+    mov edx, r10d
+    xor ecx, ecx
+    call ks_map
+    mov dword [ks_split_t], 0x7FFFFFFF
+    mov dword [ks_split_b], 0x7FFFFFFF
+    mov [ks_clip_x0], r8d
+    lea eax, [r8d + r10d]
+    cmp eax, [fb_w]
+    jbe .cx
+    mov eax, [fb_w]
+.cx:
+    mov [ks_clip_x1], eax
+    mov rax, r15
+    call ks_blit
+    mov dword [ks_clip_x0], 0
+    mov eax, [fb_w]
+    mov [ks_clip_x1], eax
+.ok:
+    RESTORE
+    clc
+    ret
+.none:
+    RESTORE
+    stc
+    ret
+
+; A push button. EAX x, EBX y, RDX text, ECX width (0: as wide as the text
+; needs), EDI 0 = normal, 1 = pressed (selected), 2 = dimmed, ESI height
+; (0: the button's own) -> EAX = width
+ks_button:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r13, rdx
+    mov [ks_btn_w_arg], ecx
+    mov [ks_btn_st], edi
+    mov [ks_btn_h_arg], esi
+    call g_strlen               ; RDX -> ECX
+    mov r14d, ecx               ; characters
+    mov r10d, [ks_btn_w_arg]
+    test r10d, r10d
+    jnz .w
+    lea r10d, [r14d * 8 + 28]
+.w:
+    lea rdi, [ks_btn_a]
+    cmp dword [ks_btn_st], 1
+    jne .s2
+    lea rdi, [ks_btn_p]
+.s2:
+    cmp dword [ks_btn_st], 2
+    jne .s3
+    lea rdi, [ks_btn_i]
+.s3:
+    mov r11d, [ks_btn_h_arg]
+    test r11d, r11d
+    jnz .h
+    mov rax, [rdi]
+    mov r11d, 20
+    test rax, rax
+    jz .h
+    mov r11d, [rax + 4]
+.h:
+    mov r12d, [rdi + 12]        ; text colour
+    call ks_piece
+    jnc .text
+    mov eax, r8d                ; no button in the scheme: a plain box
+    mov ebx, r9d
+    mov ecx, r10d
+    mov edx, r11d
+    mov esi, [ks_menu_col]
+    call fill_rect
+    mov r12d, [ks_menu_text]
+.text:
+    mov eax, r14d               ; centred
+    shl eax, 3
+    mov ecx, r10d
+    sub ecx, eax
+    sar ecx, 1
+    jns .tx
+    xor ecx, ecx
+.tx:
+    lea eax, [r8d + ecx]
+    mov ebx, r11d
+    sub ebx, 16
+    sar ebx, 1
+    add ebx, r9d
+    mov rdx, r13
+    mov esi, r12d
+    mov ecx, r10d
+    shr ecx, 3
+    call text_n
+    mov [ks_btn_w_arg], r10d
+    RESTORE
+    mov eax, [ks_btn_w_arg]
+    mov dword [ks_btn_w_arg], 0
+    mov dword [ks_btn_h_arg], 0
+    mov dword [ks_btn_st], 0
+    ret
+
+; Progress bar: EAX x, EBX y, ECX width, EDX filled part 0..1000, ESI height
+; (0: the bar's own)
+ks_progress:
+    SAVE
+    mov r8d, eax
+    mov r9d, ebx
+    mov r10d, ecx
+    mov r13d, edx
+    cmp r13d, 1000
+    jbe .v
+    mov r13d, 1000
+.v:
+    mov r11d, esi
+    test r11d, r11d
+    jnz .h
+    mov r11d, 14
+    mov rax, [ks_pb_frame]
+    test rax, rax
+    jz .h
+    mov r11d, [rax + 4]
+.h:
+    cmp qword [ks_pb_frame], 0
+    je .plain
+    lea rdi, [ks_pb_frame]      ; frame, the track inside it, the fill over both
+    call ks_piece
+    push r8
+    push r9
+    push r10
+    push r11
+    add r8d, 2
+    add r9d, 2
+    sub r10d, 4
+    sub r11d, 4
+    lea rdi, [ks_pb_track]
+    call ks_piece
+    pop r11
+    pop r10
+    pop r9
+    pop r8
+    mov eax, r10d
+    imul eax, r13d
+    xor edx, edx
+    mov ecx, 1000
+    div ecx
+    test eax, eax
+    jz .done
+    cmp eax, 8                  ; room for the fill's two ends
+    jae .fw
+    mov eax, 8
+.fw:
+    mov r10d, eax
+    lea rdi, [ks_pb_fill]
+    call ks_piece
+    jmp .done
+.plain:
+    mov eax, r8d
+    mov ebx, r9d
+    mov ecx, r10d
+    mov edx, r11d
+    mov esi, [tc_track]
+    call fill_rect
+    mov eax, r10d
+    imul eax, r13d
+    xor edx, edx
+    mov ecx, 1000
+    div ecx
+    mov ecx, eax
+    mov eax, r8d
+    mov edx, r11d
+    mov esi, [tc_mark]
+    call fill_rect
+.done:
+    RESTORE
+    ret
+
+; The menu bar, the same for every screen and program: Syzygy's bar, "AsmOS"
+; in bold, then the titles at RSI (zero-terminated strings one after the
+; other, an empty one ends them; RSI = 0 for none), RDX = text on the right
+; (0 for none). -> EAX = x after the last title
+ks_menubar:
+    SAVE
+    mov r12, rsi
+    mov r13, rdx
+    xor eax, eax
+    mov ecx, [fb_w]
+    xor ebx, ebx
+    mov edx, TOPBAR_H
+    xor r8d, r8d
+    call ks_bar
+    mov r14d, 6                 ; x of the next title
+    lea rdx, [s_g_brand]
+    mov r15d, 1                 ; bold
+    call .title
+    xor r15d, r15d
+    test r12, r12
+    jz .right
+.next:
+    mov rdx, r12
+    call g_strlen
+    test ecx, ecx
+    jz .right
+    call .title
+    lea r12, [r12 + rcx + 1]
+    jmp .next
+.right:
+    mov [ks_mb_end], r14d
+    test r13, r13
+    jz .done
+    mov rdx, r13
+    call g_strlen
+    mov eax, ecx
+    shl eax, 3
+    neg eax
+    add eax, [fb_w]
+    sub eax, 12
+    cmp eax, r14d               ; never over the titles
+    jge .rx
+    mov eax, r14d
+    add eax, 8
+    mov ecx, [fb_w]
+    sub ecx, eax
+    sub ecx, 12
+    jle .done
+    shr ecx, 3
+.rx:
+    mov ebx, MENU_TY
+    mov esi, [ks_menu_text]
+    call text_n
+.done:
+    RESTORE
+    mov eax, [ks_mb_end]
+    ret
+; RDX = title at R14D (moved past it), bold if R15D -> ECX = its length
+.title:
+    call g_strlen
+    push rcx
+    push rdx
+    lea r10d, [ecx * 8 + 16]
+    add r10d, r15d
+    mov r8d, r14d
+    xor r9d, r9d
+    mov r11d, TOPBAR_H
+    lea rdi, [ks_mitem]
+    call ks_piece
+    mov esi, [ks_mitem_t]
+    jnc .tc
+    mov esi, [ks_menu_text]
+.tc:
+    pop rdx
+    mov rcx, [rsp]
+    lea eax, [r14d + 8]
+    mov ebx, MENU_TY
+    call text_n
+    test r15d, r15d
+    jz .tn
+    inc eax
+    call text_n
+.tn:
+    add r14d, r10d
+    pop rcx
     ret
 
 ; ---- drawing helpers ---------------------------------------------------------
@@ -11683,6 +12279,27 @@ ks_fix_sample:
     imul ecx, r8d
     add ecx, edx
     mov [rdi + 8 + rcx * 4], eax
+    mov r10d, eax               ; a third sample (menu bars have one), when it
+    mov eax, 'cinf'             ; sits in the tiled middle, not in a corner
+    mov ebx, [rsp + 13 * 8]     ; (the ID, as SAVE kept it)
+    call ks_res
+    jc .done
+    cmp ecx, 18
+    jb .done
+    movzx r11d, byte [rsi]      ; corner
+    BE16S ecx, [rsi + 14]
+    BE16S edx, [rsi + 16]
+    cmp ecx, r9d
+    jae .done
+    cmp edx, r11d
+    jl .done
+    mov eax, r8d
+    sub eax, r11d
+    cmp edx, eax
+    jge .done
+    imul ecx, r8d
+    add ecx, edx
+    mov [rdi + 8 + rcx * 4], r10d
 .done:
     RESTORE
 .r:
@@ -11925,6 +12542,7 @@ ks_build:
     mov ebx, -9791
     call ks_cinf_corner
     mov [ks_plac_c], eax
+    call ks_load_controls       ; push buttons, menu titles, progress bar
 
     ; ---- panel colour
     mov eax, -1
@@ -13441,6 +14059,97 @@ ks_make_msg:
     ret
 
 ; ---- the terminal at boot, in Syzygy ----------------------------------------
+TABS_H      equ 6 + 20 + 4      ; the row of tab buttons under the menu bar
+
+; The tab buttons under the menu bar, right-aligned like qwen's: F2 File
+; Manager, F3 SysMon, F4 Hardware, and the state (READY / RUNNING)
+term_tabs:
+    SAVE
+    xor eax, eax                    ; the desktop pattern under them
+    mov ebx, TOPBAR_H
+    mov ecx, [fb_w]
+    mov edx, TABS_H
+    mov r15, [ks_desk]
+    test r15, r15
+    jz .solid
+    call ks_tile_at
+    jmp .btns
+.solid:
+    mov esi, [ks_desk_col]
+    call fill_rect
+.btns:
+    mov r12d, [fb_w]                ; right edge, moving left
+    shr eax, 5
+    mov eax, [fb_w]
+    shr eax, 5
+    sub r12d, eax
+    lea rdx, [s_tb_ready]
+    cmp byte [term_running], 0
+    je .st
+    lea rdx, [s_tb_run]
+.st:
+    call .measure
+    sub r12d, ecx
+    mov eax, r12d
+    mov ebx, TOPBAR_H + 6
+    xor ecx, ecx
+    xor edi, edi
+    xor esi, esi
+    call ks_button
+    sub r12d, 14
+    lea rdx, [s_tb_hw]
+    call .one
+    lea rdx, [s_tb_sys]
+    call .one
+    lea rdx, [s_tb_files]
+    call .one
+    RESTORE
+    ret
+.one:
+    call .measure
+    sub r12d, ecx
+    mov eax, r12d
+    mov ebx, TOPBAR_H + 6
+    xor ecx, ecx
+    xor edi, edi
+    xor esi, esi
+    call ks_button
+    sub r12d, 4
+    ret
+.measure:                           ; RDX -> ECX = the button's width
+    call g_strlen
+    lea ecx, [ecx * 8 + 28]
+    ret
+
+; AL = 1 while a program runs: the state button says so
+term_state:
+    cmp byte [ks_on], 0
+    je .r
+    mov [term_running], al
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    movzx eax, byte [defer_flush]
+    push rax
+    mov byte [defer_flush], 1
+    call term_tabs
+    xor eax, eax
+    mov ebx, TOPBAR_H
+    mov ecx, [fb_w]
+    mov edx, TABS_H
+    pop r8
+    test r8b, r8b
+    jnz .keep
+    call end_draw
+.keep:
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+.r:
+    ret
+
 ; The scheme's desktop pattern, its menu bar (AsmOS and the status on the
 ; right) and one window with the console in it
 ks_term_desktop:
@@ -13451,34 +14160,10 @@ ks_term_desktop:
     mov eax, [tc_panel]             ; the console on Syzygy's panel colour
     mov [con_bg], eax
     call ks_draw_desktop
-    xor eax, eax
-    mov ecx, [fb_w]
-    xor ebx, ebx
-    mov edx, TOPBAR_H
-    xor r8d, r8d
-    call ks_bar
-    mov eax, 14                 ; the brand in bold
-    mov ebx, 8
-    lea rdx, [s_brand]
-    mov esi, [ks_menu_text]
-    mov ecx, 60
-    call text_n
-    inc eax
-    call text_n
-    lea rdx, [status_str]       ; the status, right-aligned
-    xor ecx, ecx
-.len:
-    cmp byte [rdx + rcx], 0
-    je .len_done
-    inc ecx
-    jmp .len
-.len_done:
-    mov eax, ecx
-    shl eax, 3
-    neg eax
-    add eax, [fb_w]
-    sub eax, 14
-    call text_n
+    lea rsi, [s_mb_term]            ; the menu bar every screen has
+    lea rdx, [status_str]
+    call ks_menubar
+    call term_tabs
 
     mov eax, [fb_w]             ; everything the window covers: margin =
     shr eax, 5                  ; width / 32 below the menu bar
@@ -13487,7 +14172,7 @@ ks_term_desktop:
     sub ecx, eax
     sub ecx, eax
     mov [win_w], ecx
-    lea ebx, [eax + TOPBAR_H]
+    lea ebx, [eax + TOPBAR_H + TABS_H]
     mov [win_y], ebx
     mov edx, [fb_h]
     sub edx, ebx
@@ -13544,26 +14229,9 @@ ks_term_desktop:
 
 ks_topbar:
     SAVE
-    xor eax, eax
-    mov ecx, [fb_w]
-    xor ebx, ebx
-    mov edx, TOPBAR_H
-    xor r8d, r8d
-    call ks_bar
-    mov eax, 14                 ; the brand in bold, then the menu
-    mov ebx, 8
-    lea rdx, [s_g_brand]
-    mov esi, [ks_menu_text]
-    mov ecx, 40
-    call text_n
-    inc eax
-    call text_n
-    mov eax, 70
-    lea rdx, [s_g_menu]
-    mov ecx, [fb_w]
-    sub ecx, 70 + 330
-    shr ecx, 3
-    call text_n
+    lea rsi, [s_mb_gui]
+    xor edx, edx                ; (the clock is drawn on the right by itself)
+    call ks_menubar
     RESTORE
     ret
 
@@ -13636,7 +14304,7 @@ ks_clockbar:
     xor r8d, r8d
     call ks_bar
     mov eax, r14d
-    mov ebx, 8
+    mov ebx, MENU_TY
     lea rdx, [g_dstr]
     mov esi, [ks_menu_text]
     mov ecx, 20
@@ -13776,6 +14444,7 @@ cwd_path     times PATH_MAX db 0
 
 cmd_table:                      ; RVAs of name and handler
     dd s_c_help,     cmd_help
+    dd s_c_sysmon,   cmd_sysmon
     dd s_c_clear,    cmd_clear
     dd s_c_cls,      cmd_clear
     dd s_c_info,     cmd_info
@@ -13813,6 +14482,23 @@ w_no_gop     dw __utf16__(`AsmOS: no graphics output (GOP) found.\r\nPress a key
 w_bad_format dw __utf16__(`AsmOS: unsupported framebuffer pixel format.\r\nPress a key to return to the firmware.\r\n`), 0
 
 s_brand    db 'AsmOS', 0
+s_c_sysmon db 'sysmon', 0
+s_tab_cmd_f2 db 'gui', 0
+s_tab_cmd_f3 db 'sysmon', 0
+s_tab_cmd_f4 db 'sysmon hw', 0
+s_sm_path1 db '/EFI/BOOT/programs/sysmon.bin', 0
+s_sm_path2 db '/programs/sysmon.bin', 0
+s_sm_none  db 'sysmon.bin is not on the stick (put it in /programs).', 10, 0
+s_tb_files db 'F2:FILE MANAGER', 0
+s_tb_sys   db 'F3:SYSMON', 0
+s_tb_hw    db 'F4:HARDWARE', 0
+s_tb_ready db 'READY', 0
+s_tb_run   db 'RUNNING', 0
+s_mb_term  db 'Terminal', 0, 0
+s_mb_gui   db 'File Manager', 0, 'Programs', 0, 'Clock', 0, 0
+sm_cmd     times 256 db 0
+kbd_fkeys  db 0
+term_running db 0
 s_title    db 'Terminal', 0
 s_gop_tag  db ' UEFI GOP', 0
 s_prompt   db 'asmos', 0
@@ -13840,7 +14526,9 @@ s_help     db 'Commands:', 10
            db '  mount N   switch to volume N from "disks"', 10
            db '  asm       live assembler: type x86-64 instructions, run them', 10
            db '  run F     run an assembled program from the disk', 10
-           db '  gui       desktop: file manager, clock, program launcher', 10
+           db '  gui       desktop: file manager, clock, program launcher (F2)', 10
+           db '  sysmon    fans, processor, memory, network, battery, USB (F3;', 10
+           db '            "sysmon hw" or F4: the hardware) - runs sysmon.bin', 10
            db '  clear     clear the terminal', 10
            db '  about     about AsmOS', 10
            db '  reboot    restart the machine', 10
@@ -13970,7 +14658,7 @@ lf_bases     times LF_MAX dq 0
 lf_pages     times LF_MAX dq 0
 run_name     times 256 db 0
 
-api_table    times 32 dq 0
+api_table    times 40 dq 0
 api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_putc, api_puts, api_print_dec, api_print_hex
     dd api_getkey, api_key, api_color, api_pixel
@@ -13978,7 +14666,9 @@ api_rvas:                       ; order = offsets in programs/asmos.inc
     dd api_exit, api_clear_text, api_system_table, api_text_size
     dd api_load_file, api_alloc_dma, api_ui_desktop, api_ui_frame
     dd api_ui_bar, api_ui_text, api_ui_big, api_ui_flush
-    dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply, 0
+    dd api_ui_colors, api_key_full, api_theme_list, api_theme_apply
+    dd api_ui_button, api_ui_progress, api_ui_menubar, api_text_cursor
+    dd api_ui_desk_rect, 0
 
 exc_vectors:
     dd 0, exc_stub_0
@@ -14648,6 +15338,29 @@ ks_split_t   dd 0
 ks_split_b   dd 0
 ks_clip_x0   dd 0
 ks_clip_x1   dd 0
+ks_mb_end    dd 0
+ks_btn_w_arg dd 0
+ks_btn_h_arg dd 0
+ks_btn_st    dd 0
+align 8                         ; pieces: dq image, dd corner, dd text colour
+ks_btn_a     dq 0
+             dd 0
+ks_btn_a_t   dd 0
+ks_btn_p     dq 0
+             dd 0, 0
+ks_btn_i     dq 0
+             dd 0, 0
+ks_mitem     dq 0
+             dd 0
+ks_mitem_t   dd 0
+ks_mitem_s   dq 0
+             dd 0, 0
+ks_pb_frame  dq 0
+             dd 0, 0
+ks_pb_fill   dq 0
+             dd 0, 0
+ks_pb_track  dq 0
+             dd 0, 0
 kf_cx        dd 0
 kf_cy        dd 0
 kf_cw        dd 0
@@ -14688,6 +15401,8 @@ prog_descs:                     ; file name, description
     dd s_gp_cam, s_gd_cam
     dd s_gp_wifi, s_gd_wifi
     dd s_gp_hwinfo, s_gd_hwinfo
+    dd s_gp_sysmon, s_gd_sysmon
+    dd s_gp_qwen, s_gd_qwen
     dd s_gp_hello, s_gd_hello
     dd s_gp_primes, s_gd_primes
     dd s_gp_bounce, s_gd_bounce
@@ -14699,6 +15414,10 @@ s_gp_wifi    db 'wifi.bin', 0
 s_gd_wifi    db 'AR9462 Wi-Fi scanner, join, DHCP, ping', 0
 s_gp_hwinfo  db 'hwinfo.bin', 0
 s_gd_hwinfo  db 'Hardware, drives and file systems report', 0
+s_gp_qwen    db 'qwen.bin', 0
+s_gd_qwen    db 'Qwen3-Coder chat on the CPU (model in \models)', 0
+s_gp_sysmon  db 'sysmon.bin', 0
+s_gd_sysmon  db 'Live fans, CPU, memory, network, USB (F3/F4)', 0
 s_gp_hello   db 'hello.bin', 0
 s_gd_hello   db 'Text and arguments example', 0
 s_gp_primes  db 'primes.bin', 0

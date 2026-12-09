@@ -78,6 +78,24 @@ API_THEME_LIST   equ 208        ; kept for old programs: -> RAX = 0, RDX = 0
                                 ;   (Syzygy is the only look, nothing to list)
 API_THEME_APPLY  equ 216        ; kept for old programs: -> RAX = error text
                                 ;   (the look cannot be changed)
+API_UI_BUTTON    equ 224        ; RDI = x, RSI = y, RDX = text, RCX = width (0 =
+                                ;   fit the text), R8 = 0 normal, 1 pressed /
+                                ;   selected, 2 dimmed, R9 = height (0 = 20)
+                                ;   -> RAX = width. Syzygy's push button
+API_UI_PROGRESS  equ 232        ; RDI = x, RSI = y, RDX = width, RCX = filled
+                                ;   part 0..1000, R8 = height (0 = 14).
+                                ;   Syzygy's progress bar
+API_UI_MENUBAR   equ 240        ; RDI = titles after "AsmOS" (strings one after
+                                ;   the other, an empty one ends them; 0 =
+                                ;   none), RSI = text on the right (0 = none)
+                                ;   -> RAX = bar height, RDX = text colour,
+                                ;   RCX = x after the titles. The menu bar every
+                                ;   AsmOS screen has
+API_UI_DESKTOP_RECT equ 256     ; RDI = x, RSI = y, RDX = w, RCX = h: the
+                                ;   desktop pattern over that rectangle only
+API_TEXT_CURSOR  equ 248        ; -> RAX = x, RDX = y of the text cursor (pixels,
+                                ;   top left of its 8x16 cell), RCX = pixels
+                                ;   left on the line
 
 %macro api 1
     call [r15 + API_%1]
