@@ -1,7 +1,7 @@
 ; =============================================================================
 ;  qwen_ui.inc - qwen.bin's dashboard: a chat window and a panel, drawn in
-;  the desktop's look (AsmOS's own, or a Kaleidoscope scheme: Syzygy at
-;  first, /theme to change), with a status bar on top and the keys at the bottom.
+;  the desktop's look (Syzygy, AsmOS's only theme), with a status bar on top
+;  and the keys at the bottom.
 ;
 ;    top bar   CPU temperature / clock / power, memory, tokens/s, context,
 ;              the panel tabs, which side has the keyboard, what it is doing
@@ -15,8 +15,8 @@
 ;              F4 Hardware temperatures and the fans (qwen_hw.inc): a
 ;                          curve, full, fixed or the firmware's own
 ;
-;  The model can use three tools (Qwen3-Coder's function calling):
-;  list_themes, set_theme and system_status. Their description is a system
+;  The model can use one tool (Qwen3-Coder's function calling):
+;  system_status. Its description is a system
 ;  prompt that is read in the background as soon as the model is loaded.
 ;
 ;  The engine runs one token per pass of the main loop, so the keyboard and
@@ -143,7 +143,7 @@ ui_main:
     jc .nomem
     call sensors_init
     call meminfo
-    call ui_load_cfg            ; the look chosen last time (first run: Syzygy)
+    call ui_load_cfg            ; settings from \qwen.cfg (the fans)
     call fan_init               ; fan control, on laptops whose EC is known
     rdtsc
     shl rdx, 32
@@ -854,9 +854,6 @@ command:
     lea rdi, [c_tools]
     call prefix
     je .tools
-    lea rdi, [c_theme]
-    call prefix
-    je .theme
     lea rdi, [c_save]
     call prefix
     je .save
@@ -916,20 +913,6 @@ command:
     mov ah, K_DIM
     call tr_line
     mov byte [u_top_dirty], 1
-    jmp .r
-.theme:
-    cmp byte [rsi], ' '
-    jne .tlist
-    inc rsi
-    call theme_by_name          ; -> RSI = result text
-    mov ah, K_TOOL
-    call tr_line
-    jmp .r
-.tlist:
-    call themes_text            ; -> u_toolres
-    lea rsi, [u_toolres]
-    mov ah, K_TOOL
-    call tr_line
     jmp .r
 .fan:
     cmp byte [rsi], ' '
@@ -1089,12 +1072,6 @@ run_tool:
     mov byte [rdi + rcx], 0
 .call:
     lea rsi, [u_toolname]
-    lea rdi, [t_set_theme]
-    call str_eq
-    je .set
-    lea rdi, [t_list_themes]
-    call str_eq
-    je .list
     lea rdi, [t_status]
     call str_eq
     je .status
@@ -1104,18 +1081,6 @@ run_tool:
     call strcpy
     mov byte [rdi], 0
     mov r12d, K_ERR
-    jmp .show
-.set:
-    lea rsi, [u_toolarg]
-    call theme_by_name          ; -> RSI = result
-    lea rdi, [u_toolres]
-    call strcpy
-    mov byte [rdi], 0
-    mov r12d, K_TOOL
-    jmp .show
-.list:
-    call themes_text
-    mov r12d, K_TOOL
     jmp .show
 .status:
     call status_text
@@ -1200,139 +1165,6 @@ str_eq:
     pop rsi
     ret
 
-; =============================================================================
-;  Themes
-; =============================================================================
-; Fill u_themes (the scheme files on the stick)
-themes_scan:
-    api THEME_LIST
-    mov [u_th_list], rax
-    mov [u_th_n], edx
-    ret
-
-; RSI = name ("default", a file name, or part of one) -> apply it;
-; RSI = result text
-theme_by_name:
-    push rbx
-    push r12
-    mov r12, rsi
-    lea rdi, [w_dflt]
-    call str_eq
-    je .builtin
-    lea rdi, [w_asmos]
-    call str_eq
-    je .builtin
-    call themes_scan
-    xor ebx, ebx
-.l:
-    cmp ebx, [u_th_n]
-    jae .none
-    call th_name                ; RBX -> RSI = file name without extension
-    mov rdi, r12
-    call contains_ci            ; either way round
-    je .hit
-    xchg rsi, rdi
-    call contains_ci
-    je .hit
-    inc ebx
-    jmp .l
-.hit:
-    mov eax, ebx
-    xor ecx, ecx
-    call theme_apply
-    jmp .r
-.builtin:
-    mov eax, -1
-    xor ecx, ecx
-    call theme_apply
-    jmp .r
-.none:
-    call sb_reset
-    SB 'No theme called "'
-    mov rsi, r12
-    call sb_s
-    SB '". '
-    call themes_text            ; appends the list to u_toolres
-    lea rsi, [u_toolres]
-    call sb_s
-    lea rsi, [u_sb]
-.r:
-    pop r12
-    pop rbx
-    ret
-
-; EAX = theme number (-1 = AsmOS's look), ECX = scheme in the file
-; -> applied, saved; RSI = result text
-theme_apply:
-    push rbx
-    push r12
-    mov ebx, eax
-    mov r12d, ecx
-    xor edi, edi
-    cmp ebx, -1
-    je .go
-    imul rdi, rbx, 320
-    add rdi, [u_th_list]
-.go:
-    mov esi, r12d
-    api THEME_APPLY
-    test rax, rax
-    jnz .err
-    mov [u_th_cur], ebx
-    mov [u_th_sub], r12d
-    call sb_reset
-    SB 'OK, now using '
-    cmp ebx, -1
-    jne .named
-    SB "AsmOS's own look (default)"
-    jmp .done
-.named:
-    mov rsi, rdx                ; "Scheme: name (1 of 3)"
-    call sb_s
-.done:
-    call ui_save_cfg
-    call ui_layout
-    mov byte [u_full], 1
-    lea rsi, [u_sb]
-    pop r12
-    pop rbx
-    clc
-    ret
-.err:
-    mov rsi, rax
-    pop r12
-    pop rbx
-    stc
-    ret
-
-; EBX = theme number -> RSI = its file name, no extension (in u_thname)
-th_name:
-    push rdi
-    push rcx
-    imul rsi, rbx, 320
-    add rsi, [u_th_list]
-    mov eax, [rsi + 264]
-    add rsi, rax
-    lea rdi, [u_thname]
-    xor ecx, ecx
-.c:
-    mov al, [rsi + rcx]
-    test al, al
-    jz .e
-    cmp al, '.'
-    je .e
-    cmp ecx, 60
-    jae .e
-    mov [rdi + rcx], al
-    inc ecx
-    jmp .c
-.e:
-    mov byte [rdi + rcx], 0
-    lea rsi, [u_thname]
-    pop rcx
-    pop rdi
-    ret
-
 ; RSI = text, RDI = word -> ZF=1 if the text contains the word (ignoring
 ; case; an empty word never matches)
 contains_ci:
@@ -1370,47 +1202,6 @@ contains_ci:
     pop rcx
     pop rax
     pop rsi
-    ret
-
-; -> u_toolres = "Themes: default (AsmOS), titanium, xeroxstar, ... In use: x"
-themes_text:
-    push rbx
-    push rdi
-    call themes_scan
-    lea rdi, [u_toolres]
-    lea rsi, [s_th_list]
-    call strcpy
-    xor ebx, ebx
-.l:
-    cmp ebx, [u_th_n]
-    jae .e
-    lea rax, [u_toolres + 900]
-    cmp rdi, rax
-    jae .e
-    mov ax, ', '
-    stosw
-    call th_name
-    call strcpy
-    inc ebx
-    jmp .l
-.e:
-    lea rsi, [s_th_inuse]
-    call strcpy
-    cmp dword [u_th_cur], -1
-    jne .n
-    lea rsi, [w_dflt]
-    call strcpy
-    jmp .z
-.n:
-    mov ebx, [u_th_cur]
-    cmp ebx, [u_th_n]
-    jae .z
-    call th_name
-    call strcpy
-.z:
-    mov byte [rdi], 0
-    pop rdi
-    pop rbx
     ret
 
 ; -> u_toolres = the machine's state, for system_status
@@ -1474,15 +1265,13 @@ status_text:
     mov byte [rdi], 0
     ret
 
-; ---- \qwen.cfg: "theme=PATH" and "scheme=N", or "theme=default" -----------------
+; ---- \qwen.cfg: "fan=curve|max|auto|NN" ----------------------------------------
 ui_load_cfg:
     push rbx
-    mov dword [u_th_cur], -1
-    call themes_scan
     lea r8, [w_cfg]
     mov qword [q_tmp2], 1       ; read
     call cfg_open
-    jc .first
+    jc .r
     mov rbx, [q_tmp]
     mov qword [q_tmp2], 1000
     mov rcx, rbx
@@ -1496,74 +1285,7 @@ ui_load_cfg:
     mov rax, [q_tmp2]
     lea rdi, [u_cfg]
     mov byte [rdi + rax], 0
-    lea rsi, [u_cfg]
-    lea rdi, [w_theme_eq]
-    call find_str
-    jc .first
-    lea rdi, [u_cfgpath]        ; the path, to the end of the line
-    xor ecx, ecx
-.p:
-    mov al, [rsi + rcx]
-    cmp al, 13
-    jbe .pe
-    cmp ecx, 250
-    jae .pe
-    mov [rdi + rcx], al
-    inc ecx
-    jmp .p
-.pe:
-    mov byte [rdi + rcx], 0
-    xor r8d, r8d                ; scheme number
-    lea rsi, [u_cfg]
-    lea rdi, [w_scheme_eq]
-    call find_str
-    jc .find
-    call get_num
-    mov r8d, eax
-.find:
-    push r8
     call cfg_fan                ; fan=curve | max | auto | NN
-    pop r8
-    lea rsi, [u_cfgpath]
-    lea rdi, [w_dflt]
-    call str_eq
-    je .r                       ; the built-in look, as now
-    xor ebx, ebx                ; which file of the list
-.f:
-    cmp ebx, [u_th_n]
-    jae .r                      ; gone from the stick: built-in look
-    imul rsi, rbx, 320
-    add rsi, [u_th_list]
-    lea rdi, [u_cfgpath]
-    call str_eq
-    je .apply
-    inc ebx
-    jmp .f
-.apply:
-    mov eax, ebx
-    mov ecx, r8d
-    call theme_apply
-    jmp .r
-.first:                         ; first run: Syzygy if it is on the stick,
-    xor ebx, ebx                ; else AsmOS's own look; remembered
-.fs:
-    cmp ebx, [u_th_n]
-    jae .fb
-    call th_name                ; -> RSI = file name
-    lea rdi, [w_syzygy]
-    call contains_ci
-    je .fa
-    inc ebx
-    jmp .fs
-.fa:
-    mov eax, ebx
-    xor ecx, ecx
-    call theme_apply
-    jnc .r
-.fb:
-    mov eax, -1
-    xor ecx, ecx
-    call theme_apply
 .r:
     pop rbx
     ret
@@ -1604,27 +1326,6 @@ ui_save_cfg:
     push rdi
     push rsi
     lea rdi, [u_cfg]
-    lea rsi, [w_theme_eq]
-    call strcpy
-    cmp dword [u_th_cur], -1
-    jne .file
-    lea rsi, [w_dflt]
-    call strcpy
-    jmp .nl
-.file:
-    mov esi, [u_th_cur]
-    imul rsi, rsi, 320
-    add rsi, [u_th_list]
-    call strcpy
-.nl:
-    mov al, 10
-    stosb
-    lea rsi, [w_scheme_eq]
-    call strcpy
-    mov eax, [u_th_sub]
-    call str_dec
-    mov al, 10
-    stosb
     lea rsi, [w_fan_eq]         ; fan=curve / max / auto / the fixed %
     call strcpy
     mov eax, [u_fan_mode]
@@ -4661,7 +4362,6 @@ u_ram       dq 0
 u_free      dq 0
 u_dsize     dq 0
 u_dver      dq 0
-u_th_list   dq 0
 u_lang      dq 0
 u_time      times 16 db 0
 u_trlen     dd 0
@@ -4680,9 +4380,6 @@ u_last_rate dd 0
 u_peak      dd 0
 u_panel     dd 0
 u_focus     dd 0
-u_th_n      dd 0
-u_th_cur    dd -1
-u_th_sub    dd 0
 u_cbn       dd 0
 u_cbsel     dd 0
 u_caplen    dd 0
@@ -4760,7 +4457,6 @@ u_toolarg   times 128 db 0
 u_toolres   times 1024 db 0
 u_capbuf    times CAP_MAX db 0
 u_cfg       times 1024 db 0
-u_cfgpath   times 256 db 0
 u_fname     times 64 dw 0
 
 ; K_* -> index into u_col
@@ -4793,7 +4489,7 @@ s_chat_title db 'Chat :: Qwen3-Coder-30B-A3B', 0
 s_focus_chat db 'FOCUS:CHAT', 0
 s_focus_panel db 'FOCUS:PANEL', 0
 s_keys      db 'Tab focus  F1-F4 panels  PgUp/PgDn scroll  Esc stop', 0
-s_cmds      db '/reset /clear /tools /theme /fan /save /help /exit'
+s_cmds      db '/reset /clear /tools /fan /save /help /exit'
 s_cmds_len  equ $ - s_cmds
             db 0
 s_toks      db 'tok/s', 0
@@ -4815,30 +4511,26 @@ s_ctx_full  db 'The context is full: /reset to start again.', 0
 s_busy      db 'Busy answering: Esc stops it first.', 0
 s_reset_done db '(conversation forgotten)', 0
 s_tools_reset db '(conversation restarted)', 0
-s_tools_on  db 'Tools are on: the model can list and set themes and read the system status.', 0
+s_tools_on  db 'Tools are on: the model can read the system status.', 0
 s_tools_off db 'Tools are off.', 0
 s_effort    db 'Qwen3-Coder has no reasoning mode: it always answers directly.', 0
 s_saved_chat db 'Conversation saved to \chat.txt', 0
 s_save_fail db 'Could not write to the stick.', 0
-s_help      db '/reset forget all  /clear clear the screen  /tools on|off  /theme [NAME]  /fan curve|max|auto|20-100  /save  /exit.  F1-F4 panels (F4: fans), Tab moves the keys to the panel (arrows, Enter, Left/Right), PgUp/PgDn scroll, Esc stops an answer.', 0
+s_help      db '/reset forget all  /clear clear the screen  /tools on|off  /fan curve|max|auto|20-100  /save  /exit.  F1-F4 panels (F4: fans), Tab moves the keys to the panel (arrows, Enter, Left/Right), PgUp/PgDn scroll, Esc stops an answer.', 0
 s_welcome1  db 'AsmOS + Qwen3-Coder-30B-A3B, running on the CPU in ring 0.', 0
-s_welcome2  db 'Type a message and press Enter. Code blocks collect in F2, fans are in F4, /theme lists the looks.', 0
-s_welcome3  db 'Tools are on: try "list the themes" or "switch to a dark theme". (/tools off to skip them.)', 0
+s_welcome2  db 'Type a message and press Enter. Code blocks collect in F2, fans are in F4.', 0
+s_welcome3  db 'Tools are on: try "how hot is the CPU?". (/tools off to skip them.)', 0
 s_tool_unknown db 'Error: unknown function', 0
-s_th_list   db 'Themes: default (AsmOS)', 0
 s_th_inuse  db '. In use: ', 0
 s_tr_open   db '<|im_start|>user', 10, '<tool_response>', 10, 0
 s_tr_close  db 10, '</tool_response><|im_end|>', 10, '<|im_start|>assistant', 10, 0
 s_fn_tag    db '<function=', 0
 s_par_tag   db '<parameter=', 0
-t_set_theme db 'set_theme', 0
-t_list_themes db 'list_themes', 0
 t_status    db 'system_status', 0
 s_tc_open   db '<tool_call>', 0
 s_tc_close  db '</tool_call>', 0
 c_clear     db '/clear', 0
 c_tools     db '/tools', 0
-c_theme     db '/theme', 0
 c_save      db '/save', 0
 c_fan       db '/fan', 0
 c_effort    db '/effort', 0
@@ -4848,11 +4540,7 @@ w_on_u      db 'ON', 0
 w_off_u     db 'OFF', 0
 w_greedy_u  db 'GREEDY', 0
 w_sample_u  db 'T0.7', 0
-w_dflt   db 'default', 0
-w_syzygy db 'syzygy', 0
 w_asmos     db 'asmos', 0
-w_theme_eq  db 'theme=', 0
-w_scheme_eq db 'scheme=', 0
 w_mwait     db 'idle cores sleep (MWAIT)', 0
 w_spin      db 'idle cores spin', 0
 w_bsp       db 'boot CPU, runs the chat too', 0
@@ -4887,18 +4575,6 @@ s_sys_tools:
     db 'written in x86-64 assembly that boots from a USB stick. You run on the '
     db "computer's CPU, in ring 0, with no other operating system.", 10, 10
     db 'You have access to the following functions:', 10, 10, '<tools>', 10
-    db '<function>', 10, '<name>list_themes</name>', 10
-    db '<description>List the Kaleidoscope themes (Mac OS 7-9 desktop schemes) on the '
-    db 'USB stick, and the one in use</description>', 10
-    db '<parameters>', 10, '</parameters>', 10, '</function>', 10
-    db '<function>', 10, '<name>set_theme</name>', 10
-    db '<description>Change the look of the AsmOS desktop and this chat to a theme '
-    db 'from list_themes</description>', 10
-    db '<parameters>', 10, '<parameter>', 10, '<name>name</name>', 10
-    db '<type>string</type>', 10
-    db '<description>A theme name from list_themes, or default for AsmOS', 39, 's own '
-    db 'look</description>', 10, '</parameter>', 10, '<required>[`name`]</required>', 10
-    db '</parameters>', 10, '</function>', 10
     db '<function>', 10, '<name>system_status</name>', 10
     db '<description>The CPU, its temperature, clock and power, memory use, generation '
     db 'speed and context use of this computer</description>', 10

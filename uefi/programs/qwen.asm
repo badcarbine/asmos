@@ -653,6 +653,7 @@ find_model:
     mov rcx, [q_root]
     mov rax, [rcx + F_CLOSE]
     call efi
+    mov qword [q_root], 0       ; closed: close_root must not close it again
 .next:
     inc r14
     jmp .h

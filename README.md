@@ -30,14 +30,13 @@ Type `gui` (or `desktop`) for a graphical desktop with three panels:
 - **Programs**: every AsmOS program found in `/EFI/BOOT/programs`,
   `/programs`, `/EFI/BOOT` and the root (only files that start with
   `ASMOSPRG`), with a short description. Programs run from their own folder,
-  so `hwinfo` finds `pci.ids` there. Kaleidoscope scheme files found in the
-  same folders are listed after them (see below).
+  so `hwinfo` finds `pci.ids` there.
 
 | Key | |
 |---|---|
 | Tab | switch between File Manager and Programs |
 | arrows, PgUp, PgDn, Home, End | move the selection (scroll in the viewer) |
-| Enter | open a folder, view a file, run a program, apply a scheme |
+| Enter | open a folder, view a file, run a program |
 | A | run the selected program with arguments |
 | Backspace | parent folder (closes the viewer) |
 | D | rescan disks |
@@ -51,32 +50,23 @@ controller back. If the firmware offers a mouse (UEFI Simple Pointer, usually
 USB mice; laptop touchpads often aren't supported by firmware), a click
 selects and a second click opens or runs.
 
-The look is an original industrial theme (riveted steel plates, copper and
-steel pipes, a brass gauge, green indicator lamps), all drawn in code. It is
-inspired by **"BoilerPlate", a Kaleidoscope scheme by timechanic industries
-(1998)** for Mac OS 7-9. See it on
-[Mac Themes Garden](https://macthemes.garden/themes/95a85cd284c4-BoilerPlate).
+### The look: Syzygy
 
-### Kaleidoscope schemes (`theme`)
+AsmOS has exactly one theme: **Syzygy**, a **Kaleidoscope scheme** (the Mac
+OS 7-9 theme format behind sites such as
+[masswerk's schemes](https://www.masswerk.at/schemes.php) and the
+[Mac Themes Garden](https://macthemes.garden/)). The scheme file
+(`uefi/syzygy.sit`) is built into `BOOTX64.EFI`, so nothing needs to be on the
+stick. AsmOS unpacks it at boot, and from the first screen everything wears it:
+the terminal window, the desktop, the bars, and the windows of programs that
+draw with the `UI_*` calls. The look can't be changed: there is no `theme`
+command any more, and scheme files on the stick are ignored. AsmOS's old
+built-in look is only drawn if Syzygy can't be unpacked at all, for example
+with too little memory.
 
-The desktop can also wear a **Kaleidoscope scheme**, the Mac OS 7-9 theme
-format behind sites such as [masswerk's schemes](https://www.masswerk.at/schemes.php)
-and the [Mac Themes Garden](https://macthemes.garden/). Put the scheme files
-in a program folder (`/EFI/BOOT/programs`, `/programs`, or a `schemes`
-folder inside either) and they show up in the **Programs** list after the
-programs, together with a "BoilerPlate (built-in)" entry to go back. Enter
-applies a scheme; Enter again on the same file moves to its next scheme
-(archives often hold several). Enter on a scheme file in the File Manager
-works too, and from the terminal:
+![The AsmOS desktop in Syzygy](screenshots/uefi-syzygy-desktop.png)
 
-```
-theme /programs/xeroxstar.sit      use the first scheme in the file
-theme /programs/macsolaris.sit 2   use the second one
-theme                              show what is in use
-theme off                          back to the built-in look
-```
-
-AsmOS reads the files itself:
+AsmOS unpacks the scheme itself:
 
 - **StuffIt** 1.5-4 (`SIT!`) and StuffIt 5 archives, with their compression
   methods 13 (LZ77 + Huffman) and 15 ("Arsenic": arithmetic coding,
@@ -86,8 +76,8 @@ AsmOS reads the files itself:
   forks (`.rsrc`), nested in any order (for example a `.sit.hqx`).
 
 From the scheme it takes the window frames, the menu bar, the status bar
-(placard), the desktop pattern and the colours, and redraws the desktop with
-them. Kaleidoscope 2 schemes (window pictures plus a `wnd#` layout) are drawn
+(placard), the desktop pattern and the colours, and draws the screen with
+them. The terminal's text sits on the scheme's panel colour. Kaleidoscope 2 schemes (window pictures plus a `wnd#` layout) are drawn
 piece by piece, with the title-bar and side pieces tiled to each window's size.
 Older 1.x schemes (close box and title-bar "racing stripes") get a frame built
 around those pieces. The few schemes that draw windows with their own 68k code
@@ -99,12 +89,10 @@ look in use (the window picture around its content area, less any edges
 that are see-through) and lays the windows out by their outer edges: there are
 always exactly 10 pixels between windows and they never overlap.
 
-Tested against every scheme archive from masswerk and the Mac Themes Garden
-(about 4,100 archives and 4,600 schemes): the unpacked resource forks match
-The Unarchiver byte for byte. The only exception is one archive that is
-damaged and that The Unarchiver can't open either.
-
-![AsmOS desktop with the masswerk Titanium scheme](screenshots/uefi-kaleidoscope.png)
+The unpacker was tested, when AsmOS still loaded any scheme, against every
+scheme archive from masswerk and the Mac Themes Garden (about 4,100 archives
+and 4,600 schemes): the unpacked resource forks matched The Unarchiver byte
+for byte.
 
 The StuffIt tables (fixed Huffman code lengths of method 13 and the Arsenic
 randomisation table) are generated by `uefi/tools/gen-sit-tables.py` from
@@ -195,15 +183,15 @@ registers except `RAX`:
 | `TEXT_SIZE` | returns terminal columns in `RAX`, rows in `RDX` |
 | `LOAD_FILE` | `RDI` = path; returns the whole file in memory in `RAX` (zero-terminated, freed when the program ends) and its size in `RDX`, or `RAX` = 0 |
 | `ALLOC_DMA` | `RDI` = bytes; returns page-aligned memory below 4 GB for device DMA in `RAX` (never freed, so a device still writing to it is harmless) |
-| `UI_DESKTOP` | draws the desktop background of the current Kaleidoscope scheme (or AsmOS's own look) |
+| `UI_DESKTOP` | draws the desktop background (Syzygy's desktop pattern) |
 | `UI_FRAME` | `RDI` = frame struct: x, y, w, h (dwords), title (qword), focus flag (dword); draws a themed window and writes its content area (x, y, w, h) back at +28 |
 | `UI_BAR` | `RDI` = y, `RSI` = height, `RDX` = 0 top / 1 bottom; draws a menu or status bar, returns its text colour |
 | `UI_TEXT`, `UI_BIG` | `RDI` = x, `RSI` = y, `RDX` = string, `RCX` = max chars (`UI_BIG`: scale), `R8` = colour, `R9` = background or -1 |
 | `UI_FLUSH` | copies the back buffer to the screen (all `UI_*` drawing goes to the back buffer) |
-| `UI_COLORS` | `RDI` = 64-byte buffer; fills in the scheme's colours (text, highlight, dim, ...) |
+| `UI_COLORS` | `RDI` = 64-byte buffer; fills in Syzygy's colours (text, highlight, dim, ...) |
 | `KEY_FULL` | like `KEY`, but returns scan code << 16 | character, so F1-F12, arrows and PgUp/PgDn can be told apart |
-| `THEME_LIST` | returns the schemes in `\programs\schemes` (`RAX` = entries of 320 bytes, path at 0, name at offset 264; `RDX` = count) |
-| `THEME_APPLY` | `RDI` = scheme path or 0 for AsmOS's look, `RSI` = scheme index (-1 = next); `RAX` = 0 and `RDX` = message, or `RAX` = error text |
+| `THEME_LIST` | kept for old programs: always returns `RAX` = 0, `RDX` = 0 (no schemes to choose) |
+| `THEME_APPLY` | kept for old programs: always fails, `RAX` = error text (the look is fixed) |
 
 Examples in `uefi/programs/`: `hello` (text and arguments), `primes`
 (arithmetic), `bounce` (animation; any key stops it), `crash` (divides by
@@ -341,12 +329,8 @@ The stick needs about 20 GB free, and `programs/qwen.bin` on it too.
 ![qwen dashboard: code blocks and tool calls](screenshots/uefi-qwen-code.png)
 
 The chat opens in a dashboard modelled on the one of
-[llm.asm](https://github.com/alesha-pro/llm.asm), drawn with the
-Kaleidoscope schemes: windows, bars and colours come from whichever scheme is
-in use. On the first run it picks **Syzygy** (`uefi/programs/schemes/syzygy.sit`,
-copy it to `\programs\schemes` on the stick; without it, AsmOS's own look)
-and remembers it; a scheme chosen later is restored on the next run
-(`\qwen.cfg`).
+[llm.asm](https://github.com/alesha-pro/llm.asm), drawn in
+Syzygy, like the rest of AsmOS: windows, bars and colours all come from it.
 
 **Starting by itself:** AsmOS boots to the terminal; type
 `run /programs/qwen.bin` to start the chat. To have it start at boot, put that
@@ -381,13 +365,13 @@ you can see how much is left.
   [Acer-Nitro-Perfect-Fan](https://github.com/Kaspral1/Acer-Nitro-Perfect-Fan),
   tested there on the AN515-54); on any other computer it only shows the
   temperatures and writes nothing.
-- **Tool calls:** the model can call `list_themes`, `set_theme` and
-  `system_status` itself (Qwen3-Coder's own tool-call format), so "switch to a
-  dark theme" works. `/tools off` turns them off.
+- **Tool calls:** the model can call `system_status` itself (Qwen3-Coder's
+  own tool-call format), so "how hot is the CPU?" works. `/tools off` turns
+  it off.
 
 Keys: type and press Enter to send; Esc stops an answer; Tab moves the focus between the chat and the
 panel; F1-F4 pick the panel; PgUp/PgDn and the arrows scroll the side that has
-the focus. The system prompt (it describes the tools, about 450 tokens) is
+the focus. The system prompt (it describes the tool) is
 processed in the background while the dashboard is already up; once done,
 its KV cache is saved to `\qwen.kv` (about 45 MB) and loaded in a moment on
 later runs and after `/reset`, so only the first run waits for it. Delete the
@@ -395,8 +379,7 @@ file to make it start over. Prompt tokens skip the output layer, except the
 last one.
 
 Commands: `/reset` forgets the conversation, `/clear` clears the screen,
-`/tools on|off`, `/theme` lists the looks and `/theme NAME` (or `default`)
-applies one, `/fan curve|max|auto|20-100` sets the fans, `/save` writes the transcript to
+`/tools on|off`, `/fan curve|max|auto|20-100` sets the fans, `/save` writes the transcript to
 `\chat.txt`, `/help`, `/exit`.
 
 Not carried over from llm.asm: the GPU figures (there is no NVIDIA driver),

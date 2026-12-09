@@ -225,6 +225,7 @@ entry:
     call mem_init
     call fs_init
     call exec_init
+    call ks_apply_syzygy        ; the look: Syzygy, built in, the only one
     call draw_desktop
     call con_clear
     call print_banner
@@ -558,6 +559,8 @@ draw_string:
 ;  Desktop
 ; -----------------------------------------------------------------------------
 draw_desktop:
+    cmp byte [ks_on], 0
+    jne ks_term_desktop
     SAVE
     xor ebx, ebx                ; vertical gradient 0x0F2027 -> 0x2C5364
 .bg_row:
@@ -3563,67 +3566,18 @@ api_key_full:
     call gui_readkey
     ret
 
-; -> RAX = the scheme files on the stick (in /programs, /programs/schemes,
-; /EFI/BOOT...), RDX = how many. Each entry is 320 bytes: +0 full path,
-; +264 offset of the file name in the path (dd).
+; THEME_LIST and THEME_APPLY stay in the table for old programs, but there is
+; nothing to choose: Syzygy is the only look.
+; -> RAX = 0, RDX = 0 (no scheme files to offer)
 api_theme_list:
-    SAVE
-    mov qword [ui_ret], 0
-    mov qword [ui_ret64], 0
-    cmp byte [mounted], 0
-    je .r
-    call gui_init
-    jc .r
-    call gui_scan_programs
-    mov eax, [g_nsch]
-    mov [ui_ret64], rax
-    mov rax, [g_schs]
-    mov [ui_ret], rax
-.r:
-    RESTORE
-    mov rax, [ui_ret]
-    mov rdx, [ui_ret64]
+    xor eax, eax
+    xor edx, edx
     ret
 
-; RDI = path of a scheme file (0 = AsmOS's built-in look), RSI = which
-; scheme in the file (0 = first, -1 = the next one after the one in use)
-; -> RAX = 0 and RDX = "Scheme: name (2 of 5)" on success, or RAX = error
-; message
+; -> RAX = error message: the look cannot be changed
 api_theme_apply:
-    SAVE
-    mov r13, rsi
-    test rdi, rdi
-    jnz .file
-    call ks_reset
-    lea rax, [s_ks_builtin_name]
-    mov [ui_ret64], rax
-    xor eax, eax
-    jmp .ret
-.file:
-    cmp byte [mounted], 0
-    je .fail
-    mov rsi, rdi
-    cmp r13d, -1
-    je .cycle
-    mov [ks_want], r13d
-    call ks_apply_skip
-    jmp .done
-.cycle:
-    call ks_cycle_path
-.done:
-    jc .ret
-    call ks_make_msg
-    lea rax, [ks_msg]
-    mov [ui_ret64], rax
-    xor eax, eax
-    jmp .ret
-.fail:
-    lea rax, [s_ks_notfound_ui]
-.ret:
-    mov [ui_ret], rax
-    RESTORE
-    mov rax, [ui_ret]
-    mov rdx, [ui_ret64]
+    lea rax, [s_ks_fixed]
+    xor edx, edx
     ret
 
 ; Free everything LOAD_FILE handed out
@@ -5743,8 +5697,6 @@ G_PMAX      equ 160             ; launcher entries: programs and schemes
 G_PENT      equ 320             ; path[256], size @256, name offset @264, kind @268
 G_PKIND     equ 268
 PK_PROG     equ 0               ; kinds of launcher entry
-PK_SCHEME   equ 1               ; a file with Kaleidoscope schemes in it
-PK_BUILTIN  equ 2               ; the built-in look
 G_BUF_SIZE  equ G_MAX * G_ENT + G_MAX * 4 + 2 * G_PMAX * G_PENT
 G_VIEW_MAX  equ 256 * 1024      ; the viewer shows the first 256 KB
 G_ROW       equ 20              ; file list row height
@@ -8424,7 +8376,7 @@ gui_scan_programs:
 .validate:
     xor r13d, r13d              ; read index
     xor r14d, r14d              ; write index
-    mov dword [g_nsch], 0
+
 .v:
     cmp r13d, [g_pcount]
     jae .vdone
@@ -8460,51 +8412,9 @@ gui_scan_programs:
 .drop:
     inc r13d
     jmp .v
-.scheme:                        ; something a scheme may be in?
-    mov rsi, [clus_buf]
-    call ks_sniff
-    jc .drop
-    mov byte [r15 + G_PKIND], PK_SCHEME
-    mov eax, [g_nsch]
-    imul rdi, rax, G_PENT
-    add rdi, [g_schs]
-    mov rsi, r15
-    mov ecx, G_PENT
-    rep movsb
-    inc dword [g_nsch]
+.scheme:
     jmp .drop
 .vdone:
-    mov ecx, [g_nsch]           ; schemes found: offer the built-in look too
-    test ecx, ecx
-    jnz .builtin
-    cmp byte [ks_on], 0
-    je .count
-.builtin:
-    cmp r14d, G_PMAX
-    jae .count
-    imul rdi, r14, G_PENT
-    add rdi, [g_progs]
-    lea rsi, [s_ks_builtin_name]
-    mov ecx, 32
-    rep movsb
-    imul rdi, r14, G_PENT
-    add rdi, [g_progs]
-    mov qword [rdi + 256], 0
-    mov dword [rdi + 264], 0
-    mov byte [rdi + G_PKIND], PK_BUILTIN
-    inc r14d
-    mov ecx, G_PMAX             ; then the scheme files
-    sub ecx, r14d
-    cmp ecx, [g_nsch]
-    jbe .copy
-    mov ecx, [g_nsch]
-.copy:
-    imul rdi, r14, G_PENT
-    add rdi, [g_progs]
-    add r14d, ecx
-    imul ecx, ecx, G_PENT
-    mov rsi, [g_schs]
-    rep movsb
 .count:
     mov [g_pcount], r14d
 .done:
@@ -8516,18 +8426,9 @@ gui_cb_prog:
     test dword [ent_attr], 0x10
     jnz .ret
     lea rsi, [ent_name]
-    mov r9d, PK_PROG            ; .bin: a program, or a scheme in MacBinary
+    mov r9d, PK_PROG            ; .bin files
     xor r10d, r10d
     call is_bin
-    je .take
-    mov r9d, PK_SCHEME
-    cmp word [rsi], '._'        ; AppleDouble: resource fork of NAME
-    jne .ext
-    mov r10d, 2
-    cmp byte [rsi + 2], 0
-    jne .take
-.ext:
-    call ks_scheme_ext
     jne .ret
 .take:
     mov eax, [g_pcount]
@@ -8671,13 +8572,7 @@ gui_draw_progs:
     add eax, 6
     lea ebx, [r12d + 9]
     mov ecx, 2
-    cmp byte [r10 + G_PKIND], PK_PROG
-    je .icon
-    call ks_icon
-    jmp .icon_done
-.icon:
     call icon
-.icon_done:
     mov eax, [r10 + 264]
     lea r11, [r10 + rax]        ; file name
     mov eax, [g_plx]
@@ -8696,21 +8591,13 @@ gui_draw_progs:
     shr ecx, 3
     call text_sh
     mov rsi, r11
-    cmp byte [r10 + G_PKIND], PK_PROG
-    je .pdesc
-    call ks_entry_desc
-    jmp .desc
-.pdesc:
     call prog_desc
-.desc:
     add ebx, 17
     mov esi, [tc_dim]
     mov ecx, [g_plw]
     sub ecx, 32
     shr ecx, 3
     call text_sh
-    cmp byte [r10 + G_PKIND], PK_BUILTIN
-    je .row_next
     lea rdi, [g_numstr]
     mov rax, [r10 + 256]
     call fmt_size
@@ -8814,7 +8701,7 @@ gui_run_prog:
     imul r12, rax, G_PENT
     add r12, [g_progs]
     cmp byte [r12 + G_PKIND], PK_PROG
-    jne ks_gui_entry
+    jne .ret
     lea rsi, [cwd_path]
     lea rdi, [g_saved_cwd]
     mov ecx, PATH_MAX
@@ -9181,8 +9068,6 @@ gui_open_sel:
     jz .dir
     cmp ecx, 2
     je .prog
-    call ks_scheme_ext          ; (RSI = the entry's name)
-    je ks_gui_entry.file
     jmp gui_view_open
 .dir:
     lea rdi, [cwd_path]
@@ -13355,137 +13240,15 @@ ks_tile_alpha:
     ret
 
 ; =============================================================================
-;  Kaleidoscope schemes, part 4: loading a scheme file, the "theme" command,
-;  and the desktop parts drawn with a scheme
+;  Kaleidoscope schemes, part 4: putting Syzygy (built in) in use, and the
+;  desktop parts drawn with it
 ; =============================================================================
 
-; RSI = name (ASCII, zero-terminated) -> ZF=1 if it ends in .sit, .hqx,
-; .sea or .rsrc (files that may hold Kaleidoscope schemes)
-ks_scheme_ext:
-    push rax
-    push rcx
-    xor ecx, ecx
-.l:
-    cmp byte [rsi + rcx], 0
-    je .e
-    inc ecx
-    jmp .l
-.e:
-    cmp ecx, 5
-    jb .no
-    mov eax, [rsi + rcx - 4]
-    or eax, 0x20202000
-    cmp eax, '.sit'
-    je .r
-    cmp eax, '.hqx'
-    je .r
-    cmp eax, '.sea'
-    je .r
-    cmp eax, 'rsrc'
-    jne .no
-    cmp byte [rsi + rcx - 5], '.'
-    jmp .r
-.no:
-    or ecx, 1                   ; ZF=0
-.r:
-    pop rcx
-    pop rax
-    ret
-
-; RSI = the first bytes of a file, RCX = how many -> CF=1 unless it looks
-; like something a scheme can be in (StuffIt, BinHex, MacBinary,
-; AppleSingle / AppleDouble with a resource fork, a plain resource fork)
-ks_sniff:
+; Syzygy, the one look AsmOS has, is built into the image (syzygy.sit). This
+; unpacks it and puts it in use; it runs once, at boot, and nothing changes it
+; afterwards. CF=0: in use. CF=1: RAX = why not.
+ks_apply_syzygy:
     SAVE
-    cmp rcx, 16
-    jb .no
-    cmp dword [rsi], 'SIT!'
-    je .yes
-    cmp dword [rsi], 'Stuf'
-    jne .n5
-    cmp dword [rsi + 4], 'fIt '
-    je .yes
-.n5:
-    BE32 eax, [rsi]
-    cmp eax, 0x00051600
-    je .apple
-    cmp eax, 0x00051607
-    je .apple
-    cmp eax, 256                ; plain resource fork: data at 256
-    jne .nfork
-    BE32 eax, [rsi + 4]
-    cmp eax, 256
-    ja .yes
-.nfork:
-    cmp rcx, 128
-    jb .hqx
-    cmp byte [rsi], 0           ; MacBinary
-    jne .hqx
-    movzx eax, byte [rsi + 1]
-    test eax, eax
-    jz .hqx
-    cmp eax, 63
-    ja .hqx
-    cmp byte [rsi + 74], 0
-    jne .hqx
-    cmp byte [rsi + 82], 0
-    je .yes
-.hqx:                           ; "(This file must be converted with BinHex"
-    mov rdx, rcx
-    cmp rdx, 2048
-    jbe .h
-    mov edx, 2048
-.h:
-    sub rdx, 10
-    jbe .no
-    xor ebx, ebx
-.hl:
-    cmp dword [rsi + rbx], '(Thi'
-    jne .hn
-    cmp dword [rsi + rbx + 4], 's fi'
-    je .yes
-.hn:
-    inc rbx
-    cmp rbx, rdx
-    jb .hl
-    jmp .no
-.apple:                         ; needs a resource fork with something in it
-    BE16 edx, [rsi + 24]
-    lea rbx, [rsi + 26]
-    lea r8, [rsi + rcx]
-.ae:
-    test edx, edx
-    jz .no
-    lea rax, [rbx + 12]
-    cmp rax, r8
-    ja .no
-    BE32 eax, [rbx]
-    cmp eax, 1                  ; a data fork can hold an archive
-    je .yes
-    cmp eax, 2
-    jne .an
-    BE32 eax, [rbx + 8]
-    cmp eax, 512                ; empty forks are 286 bytes
-    ja .yes
-.an:
-    add rbx, 12
-    dec edx
-    jmp .ae
-.yes:
-    RESTORE
-    clc
-    ret
-.no:
-    RESTORE
-    stc
-    ret
-
-; RSI = full path of a scheme file, ks_want = which scheme in it (0 = first).
-; CF=0: the scheme is in use; RAX = message ("Scheme: NAME (2 of 7)").
-; CF=1: RAX = why not. The look in use stays as it was.
-ks_apply_path:
-    SAVE
-    mov r12, rsi
     call ks_need_ws
     jc .nomem
     cmp qword [ks_pool], 0
@@ -13496,49 +13259,26 @@ ks_apply_path:
     test rax, rax
     jz .nomem
 .pool:
-    mov rsi, r12
-    call resolve_path
-    jc .notfound
-    test dword [res_attr], 0x10
-    jnz .notscheme
-    lea rsi, [canon_buf]
+    lea rsi, [s_ks_syz_path]
     lea rdi, [ks_new_path]
-    mov ecx, PATH_MAX - 1
-    rep movsb
-    mov byte [rdi], 0
-    mov rcx, [res_size]
-    cmp rcx, 16
-    jb .notscheme
-    cmp rcx, KS_MAX_FILE
-    ja .toobig
+.cpn:
+    lodsb
+    stosb
+    test al, al
+    jnz .cpn
+    mov dword [ks_want], 0
+.try:                           ; archives can hold extras: the first scheme
+    mov ecx, syzygy_end - syzygy_sit
     mov [ks_filecap], rcx
     mov [ks_filelen], rcx
-    call ks_alloc
+    call ks_alloc               ; the decoders get a copy of their own
     test rax, rax
     jz .nomem
     mov [ks_file], rax
     mov rdi, rax
-    mov r13, [ks_filelen]       ; bytes still to read
-    mov eax, [res_cluster]
-    mov rdx, [res_size]
-    call stream_start
-.read:
-    test r13, r13
-    jz .loaded
-    call stream_next
-    jc .io
-    test rcx, rcx
-    jz .loaded
-    cmp rcx, r13
-    jbe .cp
-    mov rcx, r13
-.cp:
-    sub r13, rcx
-    mov rsi, [clus_buf]
+    lea rsi, [syzygy_sit]
+    mov ecx, syzygy_end - syzygy_sit
     rep movsb
-    jmp .read
-.loaded:
-    sub [ks_filelen], r13
     call .default_name
     mov rsi, [ks_file]
     mov rcx, [ks_filelen]
@@ -13547,8 +13287,8 @@ ks_apply_path:
     mov r14, rax
     call .free_file
     test r15b, r15b
-    jnz .fail
-    mov rbx, [ks_fork]          ; try the new fork, keep the old one for now
+    jnz .unwrap_fail
+    mov rbx, [ks_fork]
     mov r13, [ks_flen]
     mov rax, [ks_newfork]
     mov [ks_fork], rax
@@ -13572,7 +13312,18 @@ ks_apply_path:
     call ks_free
     mov [ks_fork], rbx
     mov [ks_flen], r13
-    jmp .notscheme
+    jmp .next
+.unwrap_fail:
+    lea rax, [s_ks_notscheme]
+    cmp r14, rax
+    jne .fail
+.next:
+    mov eax, [ks_want]
+    inc eax
+    cmp eax, [ks_nfound]
+    jae .notscheme
+    mov [ks_want], eax
+    jmp .try
 .is_scheme:
     mov rax, rbx
     mov rcx, r13
@@ -13583,7 +13334,7 @@ ks_apply_path:
     lea rdi, [ks_cur_path]
     mov ecx, PATH_MAX
     rep movsb
-    lea rsi, [ks_name]          ; what is in use, kept apart from later tries
+    lea rsi, [ks_name]
     lea rdi, [ks_cur_name]
     mov ecx, 64
     rep movsb
@@ -13596,16 +13347,6 @@ ks_apply_path:
     lea rax, [ks_msg]
     clc
     ret
-.io:
-    call .free_file
-    lea r14, [s_ks_io]
-    jmp .fail
-.notfound:
-    lea r14, [s_ks_notfound]
-    jmp .fail
-.toobig:
-    lea r14, [s_ks_toobig]
-    jmp .fail
 .nomem:
     lea r14, [s_ks_nomem]
     jmp .fail
@@ -13699,160 +13440,104 @@ ks_make_msg:
 .c_end:
     ret
 
-; Back to AsmOS's own look
-ks_reset:
-    push rcx
-    push rsi
-    push rdi
-    lea rsi, [tc_defaults]
-    lea rdi, [tc_first]
-    mov ecx, tc_last - tc_first
-    rep movsb
-    mov byte [ks_on], 0
-    pop rdi
-    pop rsi
-    pop rcx
-    ret
-
-; Same as ks_apply_path, but entries of an archive that are not schemes
-; (folder icons, add-ons) are passed over for the next one
-ks_apply_skip:
-    push rsi
-.try:
-    mov rsi, [rsp]
-    call ks_apply_path
-    jnc .r
-    lea rsi, [s_ks_notscheme]
-    cmp rax, rsi
-    jne .fail
-    mov esi, [ks_want]
-    inc esi
-    cmp esi, [ks_nfound]
-    jae .fail
-    mov [ks_want], esi
-    jmp .try
-.fail:
-    stc
-.r:
-    pop rsi
-    ret
-
-; RSI = full path: apply the next scheme of that file if it is the one in
-; use, else its first. Same results as ks_apply_path.
-ks_cycle_path:
-    push rdi
-    mov dword [ks_want], 0
-    cmp byte [ks_on], 0
-    je .go
-    lea rdi, [ks_cur_path]
-    call str_icmp
-    jne .go
-    mov edi, [ks_want_cur]
-    inc edi
-    mov [ks_want], edi
-.go:
-    pop rdi
-    call ks_apply_skip
-.r:
-    ret
-
-; ---- "theme" command ---------------------------------------------------------
-;   theme              what is in use
-;   theme FILE [N]     use the first (or Nth) scheme in FILE
-;   theme off          back to the built-in look
-cmd_theme:
-    cmp byte [rsi], 0
-    je .status
-    lea rdi, [ks_arg]
+; ---- the terminal at boot, in Syzygy ----------------------------------------
+; The scheme's desktop pattern, its menu bar (AsmOS and the status on the
+; right) and one window with the console in it
+ks_term_desktop:
+    SAVE
+    movzx eax, byte [defer_flush]   ; the scheme draws into the back buffer:
+    push rax                        ; copy it all to the screen at the end
+    mov byte [defer_flush], 1
+    mov eax, [tc_panel]             ; the console on Syzygy's panel colour
+    mov [con_bg], eax
+    call ks_draw_desktop
+    xor eax, eax
+    mov ecx, [fb_w]
+    xor ebx, ebx
+    mov edx, TOPBAR_H
+    xor r8d, r8d
+    call ks_bar
+    mov eax, 14                 ; the brand in bold
+    mov ebx, 8
+    lea rdx, [s_brand]
+    mov esi, [ks_menu_text]
+    mov ecx, 60
+    call text_n
+    inc eax
+    call text_n
+    lea rdx, [status_str]       ; the status, right-aligned
     xor ecx, ecx
-.w:
-    mov al, [rsi]
-    test al, al
-    jz .wd
-    cmp al, ' '
-    je .wd
-    cmp ecx, PATH_MAX - 1
-    jae .ws
-    mov [rdi + rcx], al
+.len:
+    cmp byte [rdx + rcx], 0
+    je .len_done
     inc ecx
-.ws:
-    inc rsi
-    jmp .w
-.wd:
-    mov byte [rdi + rcx], 0
-.sp:
-    cmp byte [rsi], ' '
-    jne .num
-    inc rsi
-    jmp .sp
-.num:
-    xor edx, edx                ; optional number, counting from 1
-.nd:
-    movzx eax, byte [rsi]
-    sub eax, '0'
-    cmp eax, 9
-    ja .nend
-    imul edx, 10
-    add edx, eax
-    inc rsi
-    jmp .nd
-.nend:
-    test edx, edx
-    jz .n0
-    dec edx
-.n0:
-    mov [ks_want], edx
-    lea rsi, [ks_arg]
-    lea rdi, [s_ks_off]
-    call str_icmp
-    je .off
-    lea rdi, [s_ks_default]
-    call str_icmp
-    je .off
-    call need_mount
-    jc .ret
-    lea rsi, [ks_arg]
-    call make_path
-    lea rsi, [path_buf]
-    call ks_apply_skip
-    mov rsi, rax
-    jc .err
-    call con_puts
-    mov al, 10
-    call con_putc
-    lea rsi, [s_ks_seegui]
-    jmp con_puts
-.err:
-    mov eax, 0xFF7070
-    call con_puts_color
-    mov al, 10
-    jmp con_putc
-.off:
-    call ks_reset
-    lea rsi, [s_ks_builtin_on]
-    call con_puts
-    mov al, 10
-    jmp con_putc
-.status:
-    cmp byte [ks_on], 0
-    je .st_builtin
-    call ks_make_msg
-    lea rsi, [ks_msg]
-    call con_puts
-    lea rsi, [s_ks_from]
-    call con_puts
-    lea rsi, [ks_cur_path]
-    call con_puts
-    mov al, 10
-    call con_putc
-    jmp .usage
-.st_builtin:
-    lea rsi, [s_ks_builtin]
-    call con_puts
-.usage:
-    lea rsi, [s_ks_usage]
-    jmp con_puts
-.ret:
+    jmp .len
+.len_done:
+    mov eax, ecx
+    shl eax, 3
+    neg eax
+    add eax, [fb_w]
+    sub eax, 14
+    call text_n
+
+    mov eax, [fb_w]             ; everything the window covers: margin =
+    shr eax, 5                  ; width / 32 below the menu bar
+    mov [win_x], eax
+    mov ecx, [fb_w]
+    sub ecx, eax
+    sub ecx, eax
+    mov [win_w], ecx
+    lea ebx, [eax + TOPBAR_H]
+    mov [win_y], ebx
+    mov edx, [fb_h]
+    sub edx, ebx
+    sub edx, eax
+    mov [win_h], edx
+    call win_insets             ; content area inside the scheme's frame
+    mov r8d, [win_x]
+    add r8d, [win_il]
+    mov r9d, [win_y]
+    add r9d, [win_it]
+    mov r10d, [win_w]
+    sub r10d, [win_il]
+    sub r10d, [win_ir]
+    mov r11d, [win_h]
+    sub r11d, [win_it]
+    sub r11d, [win_ib]
+    lea eax, [r8d - 6]          ; frame() puts the content at (x + 6, y + 30)
+    lea ebx, [r9d - 30]
+    lea ecx, [r10d + 12]
+    lea edx, [r11d + 38]
+    lea rsi, [s_title]
+    mov edi, 1
+    call frame
+    mov eax, r8d                ; the console's own background
+    mov ebx, r9d
+    mov ecx, r10d
+    mov edx, r11d
+    mov esi, [con_bg]
+    call fill_rect
+
+    lea eax, [r8d + 4]          ; console area
+    mov [con_x], eax
+    lea eax, [r9d + 3]
+    mov [con_y], eax
+    lea eax, [r10d - 8]
+    shr eax, 3
+    mov [con_cols], eax
+    lea eax, [r11d - 6]
+    shr eax, 4
+    mov [con_rows], eax
+    pop rax
+    test al, al                     ; the caller was deferring: it copies
+    jnz .r
+    xor eax, eax
+    xor ebx, ebx
+    mov ecx, [fb_w]
+    mov edx, [fb_h]
+    call end_draw
+.r:
+    RESTORE
     ret
 
 ; ---- desktop parts drawn with the scheme ----------------------------------------
@@ -13969,561 +13654,6 @@ ks_clockbar:
     RESTORE
     ret
 
-; ---- launcher entries for schemes ------------------------------------------------
-
-; The selected launcher entry is a scheme file (or the built-in look):
-; Enter applies it, Enter again goes to the next scheme in the same file.
-ks_gui_entry:
-    SAVE
-    mov eax, [g_psel]
-    imul r12, rax, G_PENT
-    add r12, [g_progs]
-    cmp byte [r12 + G_PKIND], PK_BUILTIN
-    je .builtin
-    call .loading
-    mov rsi, r12
-    jmp .apply
-; RSI = name of a scheme file in the current folder (from the file list)
-.file:
-    SAVE
-    call make_path
-    call .loading
-    lea rsi, [path_buf]
-    jmp .apply
-.loading:
-    lea rax, [s_ks_loading]     ; this can take a moment
-    mov [g_msg], rax
-    call begin_draw
-    call draw_bottombar
-    xor eax, eax
-    mov ebx, [fb_h]
-    sub ebx, BOTBAR_H
-    mov ecx, [fb_w]
-    mov edx, BOTBAR_H
-    call end_draw
-    ret
-.apply:
-    call ks_cycle_path
-    mov [g_msg], rax
-    jmp .relayout
-.builtin:
-    call ks_reset
-    lea rax, [s_ks_builtin_on]
-    mov [g_msg], rax
-.relayout:
-    call gui_layout
-    mov eax, [g_flrows]         ; keep the selections in view
-    mov ecx, [g_sel]
-    sub ecx, eax
-    inc ecx
-    cmp ecx, [g_top]
-    jle .f_ok
-    mov [g_top], ecx
-.f_ok:
-    mov eax, [g_plrows]
-    mov ecx, [g_psel]
-    sub ecx, eax
-    inc ecx
-    cmp ecx, [g_ptop]
-    jle .p_ok
-    mov [g_ptop], ecx
-.p_ok:
-    mov byte [g_redraw], 2
-    RESTORE
-    ret
-
-; R10 = launcher entry -> RDX = its description
-ks_entry_desc:
-    cmp byte [r10 + G_PKIND], PK_BUILTIN
-    je .builtin
-    cmp byte [ks_on], 0
-    je .other
-    push rsi
-    push rdi
-    mov rsi, r10
-    lea rdi, [ks_cur_path]
-    call str_icmp
-    pop rdi
-    pop rsi
-    jne .other
-    lea rdx, [s_ks_d_current]
-    cmp dword [ks_nfound_cur], 1
-    jbe .r
-    lea rdx, [s_ks_d_current_n]
-    ret
-.other:
-    lea rdx, [s_ks_d_scheme]
-    ret
-.builtin:
-    lea rdx, [s_ks_d_builtin]
-    cmp byte [ks_on], 0
-    jne .r
-    lea rdx, [s_ks_d_builtin_on]
-.r:
-    ret
-
-; A colour swatch icon for scheme entries: EAX x, EBX y
-ks_icon:
-    SAVE
-    mov r8d, eax
-    mov r9d, ebx
-    mov ecx, 15
-    mov edx, 15
-    mov esi, 0x101010
-    call fill_rect
-    lea eax, [r8d + 1]
-    lea ebx, [r9d + 1]
-    mov ecx, 6
-    mov edx, 6
-    mov esi, 0xE04A3C
-    call fill_rect
-    add eax, 7
-    mov esi, 0xF2C230
-    call fill_rect
-    add ebx, 7
-    mov esi, 0x3C78D8
-    call fill_rect
-    sub eax, 7
-    mov esi, 0x5CB848
-    call fill_rect
-    RESTORE
-    ret
-
-%ifdef KS_TEST
-; ---- "kstest FOLDER": load every scheme in every file of a folder and report
-; on the serial port (name, size and CRC-32 of the unpacked resource fork,
-; kind of look), drawing each one. For checking the decoders against a corpus.
-KST_MAX equ 8192
-
-cmd_kstest:
-    call need_mount
-    jc .ret
-    cmp byte [rsi], 0
-    je .ret
-    call resolve_arg
-    jc .ret
-    test dword [res_attr], 0x10
-    jz .ret
-    lea rsi, [canon_buf]
-    lea rdi, [kst_folder]
-    mov ecx, PATH_MAX
-    rep movsb
-    mov ecx, KST_MAX * 256
-    call ks_alloc
-    mov [kst_names], rax
-    test rax, rax
-    jz .ret
-    mov dword [kst_n], 0
-    mov eax, [res_cluster]
-    mov rdx, [res_size]
-    lea r15, [kst_cb]
-    call dir_iter
-    call crc_init
-    mov byte [defer_flush], 0
-    call ks_reset               ; the built-in look first
-    lea rsi, [s_kst_builtin]
-    call ser_puts
-    call kst_fit
-    mov al, 10
-    call ser_putc
-    xor r12d, r12d
-.file:
-    cmp r12d, [kst_n]
-    jae .done
-    mov dword [ks_want], 0
-.scheme:
-    imul r13, r12, 256
-    add r13, [kst_names]
-    mov rsi, r13
-    call ks_apply_path
-    setc bl
-    mov r14, rax
-    lea rsi, [s_kst_tag]
-    call ser_puts
-    mov rsi, r13
-    call ser_puts
-    mov al, 9
-    call ser_putc
-    mov eax, [ks_want]
-    inc eax
-    call ser_dec
-    mov al, '/'
-    call ser_putc
-    mov eax, [ks_nfound]
-    call ser_dec
-    mov al, 9
-    call ser_putc
-    test bl, bl
-    jnz .err
-    mov rax, [ks_flen]
-    call ser_dec
-    mov al, 9
-    call ser_putc
-    mov rsi, [ks_fork]
-    mov rcx, [ks_flen]
-    call crc32
-    call ser_hex8
-    mov al, 9
-    call ser_putc
-    mov eax, [ks_kind]
-    call ser_dec
-    mov al, 9
-    call ser_putc
-    lea rsi, [ks_name]
-    call ser_puts
-    call kst_draw
-    call kst_fit
-    mov al, 10
-    call ser_putc
-    jmp .next
-.err:
-    lea rsi, [s_kst_err]
-    call ser_puts
-    mov rsi, r14
-    call ser_puts
-    mov al, 10
-    call ser_putc
-.next:
-    mov eax, [ks_want]
-    inc eax
-    cmp eax, [ks_nfound]
-    jae .next_file
-    mov [ks_want], eax
-    jmp .scheme
-.next_file:
-    inc r12d
-    jmp .file
-.done:
-    lea rsi, [s_kst_done]
-    call ser_puts
-    mov rax, [kst_names]
-    mov ecx, KST_MAX * 256
-    call ks_free
-    call ks_reset
-    call draw_desktop
-    call con_clear
-.ret:
-    ret
-
-kst_cb:
-    SAVE
-    test dword [ent_attr], 0x10
-    jnz .r
-    mov eax, [kst_n]
-    cmp eax, KST_MAX
-    jae .stop
-    imul rdi, rax, 256
-    add rdi, [kst_names]
-    lea rsi, [kst_folder]
-    xor ecx, ecx
-.f:
-    lodsb
-    test al, al
-    jz .fe
-    stosb
-    inc ecx
-    jmp .f
-.fe:
-    mov al, '/'
-    stosb
-    inc ecx
-    lea rsi, [ent_name]
-.n:
-    lodsb
-    stosb
-    test al, al
-    jz .ne
-    inc ecx
-    cmp ecx, 254
-    jb .n
-    mov byte [rdi], 0
-.ne:
-    inc dword [kst_n]
-.r:
-    RESTORE
-    clc
-    ret
-.stop:
-    RESTORE
-    stc
-    ret
-
-; Window spacing check: lay the desktop out, draw each window alone on a
-; key colour and find what it really covered. Prints, tab-separated,
-; "FIT", the most any drawing reaches outside its window's outer rectangle
-; (must be 0: windows are G_GAP apart) and the most room left unused on
-; one side (0 = exactly G_GAP between what is drawn).
-KST_KEY equ 0xFE01FE
-kst_fit:
-    SAVE
-    call gui_layout
-    xor r12d, r12d              ; worst overflow
-    xor r13d, r13d              ; worst slack
-    lea rsi, [g_fo]
-    lea rdi, [g_fx]
-    lea rdx, [s_g_files]
-    mov r8d, 1
-    call .one
-    lea rsi, [g_co]
-    lea rdi, [g_cx]
-    lea rdx, [s_g_clock]
-    xor r8d, r8d
-    call .one
-    lea rsi, [g_po]
-    lea rdi, [g_px]
-    lea rdx, [s_g_progs]
-    xor r8d, r8d
-    call .one
-    lea rsi, [s_kst_fit]
-    call ser_puts
-    mov eax, r12d
-    call ser_dec
-    mov al, 9
-    call ser_putc
-    mov eax, r13d
-    call ser_dec
-    RESTORE
-    ret
-; RSI outer rect, RDI frame args, RDX title, R8D focus
-.one:
-    push rsi
-    push rdx
-    push r8
-    xor eax, eax
-    xor ebx, ebx
-    mov ecx, [fb_w]
-    mov edx, [fb_h]
-    mov esi, KST_KEY
-    call fill_rect
-    pop r8
-    pop rdx
-    mov eax, [rdi]
-    mov ebx, [rdi + 4]
-    mov ecx, [rdi + 8]
-    push rdx
-    mov edx, [rdi + 12]
-    pop rsi
-    push rdi
-    mov edi, r8d
-    call frame
-    pop rdi
-    pop rsi
-    mov eax, KST_KEY
-    call conv
-    mov r15d, eax               ; key in screen format
-    mov r8d, [fb_w]             ; bounding box x0, y0, x1, y1
-    mov r9d, [fb_h]
-    mov r10d, -1
-    mov r11d, -1
-    xor ebx, ebx
-.y:
-    cmp ebx, [fb_h]
-    jae .box
-    push rdi
-    xor eax, eax
-    call pixel_addr
-    xor ecx, ecx
-.x:
-    cmp ecx, [fb_w]
-    jae .ny
-    mov eax, [rdi + rcx * 4]
-    and eax, 0xFFFFFF
-    cmp eax, r15d
-    je .nx
-    cmp ecx, r8d
-    jge .a
-    mov r8d, ecx
-.a:
-    cmp ebx, r9d
-    jge .b
-    mov r9d, ebx
-.b:
-    cmp ecx, r10d
-    jle .c
-    mov r10d, ecx
-.c:
-    mov r11d, ebx
-.nx:
-    inc ecx
-    jmp .x
-.ny:
-    pop rdi
-    inc ebx
-    jmp .y
-.box:
-    inc r10d                    ; exclusive right, bottom
-    inc r11d
-    mov eax, [rsi]              ; left: outer x - x0
-    sub eax, r8d
-    call .side
-    mov eax, [rsi + 4]          ; top
-    sub eax, r9d
-    call .side
-    mov eax, r10d               ; right: x1 - (outer x + w)
-    sub eax, [rsi]
-    sub eax, [rsi + 8]
-    call .side
-    mov eax, r11d               ; bottom
-    sub eax, [rsi + 4]
-    sub eax, [rsi + 12]
-.side:                          ; EAX > 0 overflow, < 0 slack
-    test eax, eax
-    js .slack
-    cmp eax, r12d
-    jle .sr
-    mov r12d, eax
-.sr:
-    ret
-.slack:
-    neg eax
-    cmp eax, r13d
-    jle .sr
-    mov r13d, eax
-    ret
-
-; Draw the desktop with the scheme: two windows and both bars
-kst_draw:
-    SAVE
-    call begin_draw
-    call ks_draw_desktop
-    call ks_topbar
-    call ks_botbar
-    mov eax, 40
-    mov ebx, 70
-    mov ecx, 420
-    mov edx, 300
-    lea rsi, [s_g_progs]
-    xor edi, edi
-    call frame
-    mov eax, 260
-    mov ebx, 220
-    mov ecx, 460
-    mov edx, 320
-    lea rsi, [ks_name]
-    mov edi, 1
-    call frame
-    xor eax, eax
-    xor ebx, ebx
-    mov ecx, [fb_w]
-    mov edx, [fb_h]
-    call end_draw
-    RESTORE
-    ret
-
-ser_putc:                       ; AL to COM1
-    push rax
-    push rdx
-    mov ah, al
-    mov dx, 0x3FD
-.wait:
-    in al, dx
-    test al, 0x20
-    jz .wait
-    mov dx, 0x3F8
-    mov al, ah
-    out dx, al
-    pop rdx
-    pop rax
-    ret
-
-ser_puts:
-    push rax
-    push rsi
-.l:
-    lodsb
-    test al, al
-    jz .d
-    call ser_putc
-    jmp .l
-.d:
-    pop rsi
-    pop rax
-    ret
-
-ser_dec:                        ; RAX
-    push rdi
-    push rsi
-    lea rdi, [kst_num]
-    call itoa_dec
-    lea rsi, [kst_num]
-    call ser_puts
-    pop rsi
-    pop rdi
-    ret
-
-ser_hex8:                       ; EAX
-    push rax
-    push rcx
-    push rdx
-    mov edx, eax
-    mov ecx, 8
-.l:
-    rol edx, 4
-    mov eax, edx
-    and eax, 15
-    push rdx
-    lea rdx, [hex_digits]
-    mov al, [rdx + rax]
-    pop rdx
-    call ser_putc
-    loop .l
-    pop rdx
-    pop rcx
-    pop rax
-    ret
-
-crc_init:
-    push rax
-    push rcx
-    push rdx
-    push rdi
-    lea rdi, [kst_crctab]
-    xor ecx, ecx
-.n:
-    mov eax, ecx
-    mov edx, 8
-.b:
-    shr eax, 1
-    jnc .z
-    xor eax, 0xEDB88320
-.z:
-    dec edx
-    jnz .b
-    stosd
-    inc ecx
-    cmp ecx, 256
-    jb .n
-    pop rdi
-    pop rdx
-    pop rcx
-    pop rax
-    ret
-
-crc32:                          ; RSI, RCX -> EAX
-    push rbx
-    push rcx
-    push rdx
-    push rsi
-    lea rbx, [kst_crctab]
-    mov eax, -1
-.l:
-    test rcx, rcx
-    jz .d
-    movzx edx, byte [rsi]
-    xor dl, al
-    shr eax, 8
-    xor eax, [rbx + rdx * 4]
-    inc rsi
-    dec rcx
-    jmp .l
-.d:
-    not eax
-    pop rsi
-    pop rdx
-    pop rcx
-    pop rbx
-    ret
-%endif
 
 
 text_end:
@@ -14671,10 +13801,6 @@ cmd_table:                      ; RVAs of name and handler
     dd s_c_asm,      cmd_asm
     dd s_c_gui,      cmd_gui
     dd s_c_desk,     cmd_gui
-    dd s_c_theme,    cmd_theme
-%ifdef KS_TEST
-    dd s_c_kstest,   cmd_kstest
-%endif
     dd 0
 
 mandel_pal:
@@ -14715,7 +13841,6 @@ s_help     db 'Commands:', 10
            db '  asm       live assembler: type x86-64 instructions, run them', 10
            db '  run F     run an assembled program from the disk', 10
            db '  gui       desktop: file manager, clock, program launcher', 10
-           db '  theme F   use a Kaleidoscope scheme (Mac OS 7-9) from file F', 10
            db '  clear     clear the terminal', 10
            db '  about     about AsmOS', 10
            db '  reboot    restart the machine', 10
@@ -14726,8 +13851,8 @@ s_about    db 'AsmOS for UEFI: a PE32+ UEFI application written entirely in', 10
            db 'Output Protocol framebuffer with a RAM back buffer. Its own', 10
            db 'read-only FAT32 driver (long file names included) on top of', 10
            db 'UEFI Block I/O. No C, no libraries, no linker.', 10
-           db 'Desktop theme inspired by "BoilerPlate", a Kaleidoscope', 10
-           db 'scheme by timechanic industries (1998).', 10, 0
+           db 'Its look is Syzygy, a Kaleidoscope scheme (Mac OS 7-9),', 10
+           db 'built in; it is the only theme.', 10, 0
 s_i_driver db 'Display driver : UEFI GOP linear framebuffer', 10, 0
 s_i_mode   db 'GOP mode       : ', 0
 s_of       db ' of ', 0
@@ -15141,9 +14266,7 @@ cursor_bits:                    ; 0 = clear, 1 = outline, 2 = brass
     db 0, 0, 0, 0, 0, 0, 1, 2, 2, 1, 0
     db 0, 0, 0, 0, 0, 0, 1, 1, 1, 0, 0
 
-g_prog_dirs  dd s_g_pd1, s_g_pd5, s_g_pd2, s_g_pd6, s_g_pd3, s_g_pd4, 0
-s_g_pd5      db '/EFI/BOOT/programs/schemes', 0
-s_g_pd6      db '/programs/schemes', 0
+g_prog_dirs  dd s_g_pd1, s_g_pd2, s_g_pd3, s_g_pd4, 0
 s_g_pd1      db '/EFI/BOOT/programs', 0
 s_g_pd2      db '/programs', 0
 s_g_pd3      db '/EFI/BOOT', 0
@@ -15551,49 +14674,15 @@ ks_new_path  times PATH_MAX db 0
 ks_cur_path  times PATH_MAX db 0
 ar_mtf_models db 2,3,8, 4,7,4, 8,15,4, 16,31,4, 32,63,2, 64,127,2, 128,255,1
 hqx_chars    db '!"#$%&', "'", '()*+,-012345689@ABCDEFGHIJKLMNPQRSTUVXYZ[`abcdefhijklmpqr'
-%ifdef KS_TEST
-kst_names    dq 0
-kst_n        dd 0
-kst_folder   times PATH_MAX db 0
-kst_num      times 24 db 0
-align 4
-kst_crctab   times 256 dd 0
-s_kst_tag    db 'KS', 9, 0
-s_kst_err    db 'ERR', 9, 0
-s_kst_done   db 'KS DONE', 10, 0
-s_kst_fit    db 9, 'FIT', 9, 0
-s_kst_builtin db 'KS', 9, 'built-in', 0
-%endif
 
 s_ks_hqx        db '(This file must be converted with BinHex', 0
 s_ks_scheme     db 'Scheme: ', 0
+s_ks_syz_path   db '/syzygy.sit', 0
+s_ks_fixed      db 'The look is fixed: Syzygy is the only theme', 0
 s_ks_method     db 'Scheme is packed with a method AsmOS does not know', 0
 s_ks_damaged    db 'Scheme archive is damaged', 0
 s_ks_nomem      db 'Not enough memory for the scheme', 0
 s_ks_notscheme  db 'No Kaleidoscope scheme in that file', 0
-s_ks_notfound   db 'File not found', 0
-s_ks_toobig     db 'File too big for a scheme', 0
-s_ks_io         db 'Disk read error', 0
-s_ks_loading    db 'Loading scheme...', 0
-s_ks_off        db 'off', 0
-s_ks_default    db 'default', 0
-s_ks_from       db ' from ', 0
-s_ks_seegui     db 'Type "gui" to see it on the desktop.', 10, 0
-s_ks_builtin    db 'Look in use: AsmOS built-in (BoilerPlate)', 10, 0
-s_ks_builtin_on db 'Look: AsmOS built-in (BoilerPlate)', 0
-s_ks_usage      db 'theme FILE [N]  use the first (or Nth) Kaleidoscope scheme in FILE', 10
-                db '                (.sit, .hqx, .bin, .rsrc, AppleDouble "._" files)', 10
-                db 'theme off       back to the built-in look', 10, 0
-s_ks_d_scheme   db 'Kaleidoscope scheme file - Enter applies it', 0
-s_ks_d_current  db 'Scheme in use', 0
-s_ks_d_current_n db 'In use - Enter again for its next scheme', 0
-s_ks_d_builtin  db 'Enter goes back to AsmOS', "'", 's own look', 0
-s_ks_d_builtin_on db 'In use: AsmOS', "'", 's own look', 0
-s_ks_builtin_name db 'BoilerPlate (built-in)', 0
-s_c_theme       db 'theme', 0
-%ifdef KS_TEST
-s_c_kstest      db 'kstest', 0
-%endif
 
 prog_descs:                     ; file name, description
     dd s_gp_cam, s_gd_cam
@@ -15621,7 +14710,6 @@ s_gd_crash   db 'Divides by zero on purpose', 0
 s_g_generic  db 'AsmOS program', 0
 
 s_g_brand    db 'AsmOS', 0
-s_ks_notfound_ui db 'No disk is mounted', 0
 s_g_menu     db 'File Manager  -  Programs  -  Clock', 0
 s_g_files    db 'File Manager', 0
 s_g_viewer   db 'Viewer', 0
@@ -15757,6 +14845,14 @@ font:
     db 0x00,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x08,0x00  ; |
     db 0x00,0x70,0x18,0x18,0x18,0x08,0x08,0x0E,0x08,0x08,0x18,0x18,0x18,0x70,0x00,0x00  ; }
     db 0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x71,0x0E,0x00,0x00,0x00,0x00,0x00,0x00,0x00  ; ~
+
+; Syzygy, the Kaleidoscope scheme that is AsmOS's look (see ks_apply_syzygy)
+syzygy_sit:
+%strlen SYZ_L __FILE__           ; syzygy.sit sits next to this file, from
+%substr SYZ_DIR __FILE__ 1, SYZ_L - 14   ; wherever nasm is run
+%strcat SYZ_PATH SYZ_DIR, "syzygy.sit"
+    incbin SYZ_PATH
+syzygy_end:
 
     align 0x1000, db 0
 data_end:

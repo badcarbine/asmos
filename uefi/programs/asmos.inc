@@ -74,11 +74,10 @@ API_UI_COLORS    equ 192        ; RDI = 64-byte buffer <- the look's colours
 API_KEY_FULL     equ 200        ; -> RAX = 0 (no key) or scan code << 16 | char
                                 ;   (F1-F10 = scan 11-20, Esc 23, arrows 1-4,
                                 ;   PgUp 9, PgDn 10; Tab = char 9, Enter 13)
-API_THEME_LIST   equ 208        ; -> RAX = scheme files found, RDX = count;
-                                ;   320 bytes each: +0 path, +264 name offset
-API_THEME_APPLY  equ 216        ; RDI = scheme file path (0 = built-in look),
-                                ;   RSI = scheme number in it (-1 = next)
-                                ;   -> RAX = 0, RDX = its name; or RAX = error
+API_THEME_LIST   equ 208        ; kept for old programs: -> RAX = 0, RDX = 0
+                                ;   (Syzygy is the only look, nothing to list)
+API_THEME_APPLY  equ 216        ; kept for old programs: -> RAX = error text
+                                ;   (the look cannot be changed)
 
 %macro api 1
     call [r15 + API_%1]
