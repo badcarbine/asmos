@@ -8,7 +8,9 @@
 ;  4 GB, so a big model is split into parts that are read back to back:
 ;      \models\qwen3coder.gguf.000, .001, .002, ...
 ;  (tools/split-model.sh makes them). A model small enough for one file can
-;  be used as it is: run qwen.bin \models\small.gguf
+;  be used as it is. With no model named, every drive's \models folder is
+;  scanned and, if it holds several models, a numbered list is offered;
+;  run qwen.bin \models\small.gguf names one and skips the list.
 ;
 ;  The whole file is read into memory once, then every processor core runs
 ;  the engine in llm.inc (AVX2): the boot processor here, the others started
@@ -136,6 +138,11 @@ start:
 
     call parse_args
     jc .fail
+    cmp byte [q_named], 0       ; no model named: offer the ones on the stick
+    jne .find
+    call pick_model
+    jc .fail
+.find:
 
     ; ---- find and measure the model file(s) ----
     call find_model
@@ -492,6 +499,7 @@ parse_args:
     jmp .p
 .pend:
     mov word [rdi], 0
+    mov byte [q_named], 1
     jmp .word
 .ok:
     clc
@@ -537,6 +545,487 @@ get_num:
     inc rsi
     jmp .l
 .r:
+    ret
+
+; ---- the models on the stick: a list to pick from ---------------------------------------
+; Every drive's \models folder: NAME.gguf files, and models split into
+; NAME.gguf.000, .001, ... (shown once, with their total size). One model:
+; it is used. Several: a numbered list, the user picks. None: the default
+; name, so the usual "Model not found" help appears. -> CF=1 to quit (Esc).
+ME_NAME     equ 0               ; UTF-16, without the .NNN of a split model
+ME_SIZE     equ 256             ; bytes, all parts together
+ME_VOL      equ 264             ; which drive (index into the handle list)
+ME_PARTS    equ 268             ; 0 = one file, else how many parts
+ME_LEN      equ 272
+ME_MAX      equ 40
+ME_CHARS    equ 120             ; longest name kept
+
+pick_model:                     ; (R15 is the API table: left alone)
+    push rbx
+    push r12
+    push r13
+    push r14
+    mov dword [q_nmodels], 0
+    mov ecx, 2                  ; ByProtocol: every file system
+    lea rdx, [guid_sfs]
+    xor r8d, r8d
+    lea r9, [q_tmp]
+    lea r10, [q_tmp2]
+    mov rax, [q_bs]
+    mov rax, [rax + BS_LOCATE_HBUF]
+    call efi
+    test rax, rax
+    jnz .listed
+    mov r12, [q_tmp2]
+    mov r13, [q_tmp]
+    xor r14d, r14d
+.vol:
+    cmp r14, r13
+    jae .vols_done
+    mov rcx, [r12 + r14 * 8]
+    lea rdx, [guid_sfs]
+    lea r8, [q_tmp]
+    mov rax, [q_bs]
+    mov rax, [rax + BS_HANDLE_PROT]
+    call efi
+    test rax, rax
+    jnz .vnext
+    mov rcx, [q_tmp]            ; OpenVolume
+    lea rdx, [q_proot]
+    mov rax, [rcx + 8]
+    call efi
+    test rax, rax
+    jnz .vnext
+    mov rcx, [q_proot]          ; \models
+    lea rdx, [q_pdir]
+    lea r8, [w_models]
+    mov r9d, 1
+    xor r10d, r10d
+    mov rax, [rcx + F_OPEN]
+    call efi
+    test rax, rax
+    jnz .vclose
+.ent:
+    mov qword [q_tmp2], PI_BUF  ; one EFI_FILE_INFO per read
+    mov rcx, [q_pdir]
+    lea rdx, [q_tmp2]
+    lea r8, [q_pinfo]
+    mov rax, [rcx + F_READ]
+    call efi
+    test rax, rax
+    jnz .dclose
+    cmp qword [q_tmp2], 0       ; the end of the folder
+    je .dclose
+    test byte [q_pinfo + 72], 0x10
+    jnz .ent
+    call pm_add
+    jmp .ent
+.dclose:
+    mov rcx, [q_pdir]
+    mov rax, [rcx + F_CLOSE]
+    call efi
+.vclose:
+    mov rcx, [q_proot]
+    mov rax, [rcx + F_CLOSE]
+    call efi
+.vnext:
+    inc r14
+    jmp .vol
+.vols_done:
+    mov rcx, r12
+    mov rax, [q_bs]
+    mov rax, [rax + BS_FREE_POOL]
+    call efi
+.listed:
+    mov eax, [q_nmodels]
+    test eax, eax
+    jz .ok                      ; none: the default name, and its help
+    xor ebx, ebx
+    cmp eax, 1
+    je .use
+    ; ---- several: list them ----
+    mov dword [q_pdef], 0       ; the default: qwen3coder if it is there
+    xor ebx, ebx
+.fd:
+    cmp ebx, [q_nmodels]
+    jae .show
+    imul rsi, rbx, ME_LEN
+    lea rax, [q_models]
+    add rsi, rax
+    lea rdi, [w_defname]
+    call wstr_ieq
+    jne .fd_n
+    mov [q_pdef], ebx
+    jmp .show
+.fd_n:
+    inc ebx
+    jmp .fd
+.show:
+    call pm_multi_vol           ; -> AL = 1 if the models are on several drives
+    mov [q_pmulti], al
+    COLOR C_TITLE
+    PR {'Models on the stick (\models):', 10}
+    xor ebx, ebx
+.row:
+    cmp ebx, [q_nmodels]
+    jae .ask
+    imul r13, rbx, ME_LEN
+    lea rax, [q_models]
+    add r13, rax
+    COLOR C_USER
+    PR '  '
+    lea eax, [ebx + 1]
+    cmp eax, 10
+    jae .r2
+    push rax
+    mov al, ' '
+    call out_c
+    pop rax
+.r2:
+    call out_dec
+    PR '  '
+    COLOR C_TEXT
+    mov rsi, r13
+    call out_w
+    COLOR C_INFO
+    PR '  '
+    mov rax, [r13 + ME_SIZE]
+    call out_size
+    mov eax, [r13 + ME_PARTS]
+    test eax, eax
+    jz .r3
+    PR ' in '
+    call out_dec
+    PR ' parts'
+.r3:
+    cmp byte [q_pmulti], 0
+    je .r4
+    PR ', drive '
+    mov eax, [r13 + ME_VOL]
+    inc eax
+    call out_dec
+.r4:
+    cmp ebx, [q_pdef]
+    jne .r5
+    PR '  (Enter)'
+.r5:
+    call nl
+    inc ebx
+    jmp .row
+.ask:
+    COLOR C_USER
+    PR 'Load which one? Type its number and press Enter (Esc quits): '
+    COLOR C_TEXT
+    xor ebx, ebx                ; the number typed
+    xor r14d, r14d              ; digits typed
+.key:
+    api KEY_FULL
+    test rax, rax
+    jnz .gotkey
+    push rdi
+    mov edi, 10
+    api SLEEP
+    pop rdi
+    jmp .key
+.gotkey:
+    mov ecx, eax
+    shr ecx, 16
+    cmp ecx, 23                 ; Esc
+    je .quit
+    and eax, 0xFFFF
+    cmp eax, 13
+    je .enter
+    cmp eax, 10
+    je .enter
+    cmp eax, 8
+    je .bs
+    cmp eax, '0'
+    jb .key
+    cmp eax, '9'
+    ja .key
+    cmp r14d, 3
+    jae .key
+    call out_c
+    sub eax, '0'
+    imul ebx, ebx, 10
+    add ebx, eax
+    inc r14d
+    jmp .key
+.bs:
+    test r14d, r14d
+    jz .key
+    dec r14d
+    mov eax, ebx
+    xor edx, edx
+    mov ecx, 10
+    div ecx
+    mov ebx, eax
+    mov al, 8                   ; erase it on the screen
+    call out_c
+    dec dword [q_col]
+    dec dword [q_col]
+    jmp .key
+.enter:
+    test r14d, r14d
+    jnz .num
+    mov ebx, [q_pdef]
+    jmp .chosen
+.num:
+    test ebx, ebx
+    jz .again
+    cmp ebx, [q_nmodels]
+    ja .again
+    dec ebx
+.chosen:
+    call nl
+    jmp .use
+.again:
+    call nl
+    COLOR C_ERR
+    PR 'No model has that number.'
+    call nl
+    jmp .ask
+.use:                           ; EBX = the model: its path and its drive
+    imul rsi, rbx, ME_LEN
+    lea rax, [q_models]
+    add rsi, rax
+    mov eax, [rsi + ME_VOL]
+    mov [q_pick_vol], eax
+    lea rdi, [q_name]
+    push rsi
+    lea rsi, [w_models]
+.c1:
+    lodsw
+    test ax, ax
+    jz .c1e
+    stosw
+    jmp .c1
+.c1e:
+    mov ax, '\'
+    stosw
+    pop rsi
+.c2:
+    lodsw
+    stosw
+    test ax, ax
+    jnz .c2
+.ok:
+    clc
+    jmp .r
+.quit:
+    call nl
+    stc
+.r:
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+; q_pinfo = a file of drive R14: add it if it is a model (or a part of one)
+pm_add:
+    push rbx
+    push rsi
+    push rdi
+    lea rsi, [q_pinfo + 80]     ; the name
+    xor ecx, ecx
+.len:
+    cmp word [rsi + rcx * 2], 0
+    je .lend
+    inc ecx
+    jmp .len
+.lend:
+    cmp ecx, ME_CHARS
+    ja .r
+    lea rdi, [w_gguf]           ; NAME.gguf
+    mov edx, 5
+    call w_ends
+    je .single
+    cmp ecx, 9                  ; NAME.gguf.NNN
+    jb .r
+    lea rax, [rsi + rcx * 2 - 8]
+    cmp word [rax], '.'
+    jne .r
+    mov edx, 1
+.dg:
+    movzx ebx, word [rax + rdx * 2]
+    sub ebx, '0'
+    cmp ebx, 9
+    ja .r
+    inc edx
+    cmp edx, 4
+    jb .dg
+    sub ecx, 4                  ; the name without .NNN
+    lea rdi, [w_gguf]
+    mov edx, 5
+    call w_ends
+    jne .r
+    xor ebx, ebx                ; already listed (another part)?
+.find:
+    cmp ebx, [q_nmodels]
+    jae .new_split
+    imul rdi, rbx, ME_LEN
+    lea rax, [q_models]
+    add rdi, rax
+    cmp dword [rdi + ME_PARTS], 0
+    je .fnext
+    cmp [rdi + ME_VOL], r14d
+    jne .fnext
+    call wn_ieq                 ; RSI (ECX chars) = RDI's name?
+    je .more
+.fnext:
+    inc ebx
+    jmp .find
+.more:
+    mov rax, [q_pinfo + 8]
+    add [rdi + ME_SIZE], rax
+    inc dword [rdi + ME_PARTS]
+    jmp .r
+.new_split:
+    mov ebx, 1
+    jmp .new
+.single:
+    xor ebx, ebx
+.new:
+    mov eax, [q_nmodels]
+    cmp eax, ME_MAX
+    jae .r
+    imul rdi, rax, ME_LEN
+    lea rax, [q_models]
+    add rdi, rax
+    mov [rdi + ME_PARTS], ebx
+    mov [rdi + ME_VOL], r14d
+    mov rax, [q_pinfo + 8]
+    mov [rdi + ME_SIZE], rax
+    push rdi
+    rep movsw
+    mov word [rdi], 0
+    pop rdi
+    inc dword [q_nmodels]
+.r:
+    pop rdi
+    pop rsi
+    pop rbx
+    ret
+
+; RSI = UTF-16 name of ECX characters, RDI = ASCII ending of EDX characters
+; (lower case) -> ZF=1 if the name ends so, ignoring case
+w_ends:
+    push rax
+    push rbx
+    push rcx
+    cmp ecx, edx
+    jb .no
+    sub ecx, edx
+    lea rbx, [rsi + rcx * 2]
+.l:
+    movzx eax, word [rbx]
+    cmp eax, 'A'
+    jb .c
+    cmp eax, 'Z'
+    ja .c
+    or eax, 0x20
+.c:
+    movzx ecx, byte [rdi]
+    cmp eax, ecx
+    jne .no
+    add rbx, 2
+    inc rdi
+    dec edx
+    jnz .l
+    xor eax, eax                ; ZF=1
+    jmp .r
+.no:
+    or eax, 1                   ; ZF=0
+.r:
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+; RSI = UTF-16 name of ECX characters, RDI = zero-terminated UTF-16 name
+; -> ZF=1 if they are the same, ignoring case
+wn_ieq:
+    push rax
+    push rbx
+    push rcx
+    push rdx
+    xor ebx, ebx
+.l:
+    cmp ebx, ecx
+    je .end
+    movzx eax, word [rsi + rbx * 2]
+    movzx edx, word [rdi + rbx * 2]
+    call w_lo2
+    cmp eax, edx
+    jne .no
+    inc ebx
+    jmp .l
+.end:
+    cmp word [rdi + rbx * 2], 0
+    jmp .r
+.no:
+    or eax, 1
+.r:
+    pop rdx
+    pop rcx
+    pop rbx
+    pop rax
+    ret
+
+; RSI, RDI = zero-terminated UTF-16 names -> ZF=1 if the same, ignoring case
+wstr_ieq:
+    push rcx
+    xor ecx, ecx
+.l:
+    cmp word [rsi + rcx * 2], 0
+    je .e
+    inc ecx
+    jmp .l
+.e:
+    call wn_ieq
+    pop rcx
+    ret
+
+; EAX, EDX = characters -> both in lower case (ASCII letters)
+w_lo2:
+    cmp eax, 'A'
+    jb .d
+    cmp eax, 'Z'
+    ja .d
+    or eax, 0x20
+.d:
+    cmp edx, 'A'
+    jb .r
+    cmp edx, 'Z'
+    ja .r
+    or edx, 0x20
+.r:
+    ret
+
+; -> AL = 1 if the listed models are on more than one drive
+pm_multi_vol:
+    push rbx
+    push rcx
+    mov ecx, [q_models + ME_VOL]
+    mov ebx, 1
+.l:
+    cmp ebx, [q_nmodels]
+    jae .one
+    imul rax, rbx, ME_LEN
+    lea rdx, [q_models]
+    cmp [rdx + rax + ME_VOL], ecx
+    jne .several
+    inc ebx
+    jmp .l
+.one:
+    xor eax, eax
+    jmp .r
+.several:
+    mov eax, 1
+.r:
+    pop rcx
+    pop rbx
     ret
 
 ; ---- UEFI calls ---------------------------------------------------------------------
@@ -634,6 +1123,12 @@ find_model:
 .h:
     cmp r14, r13
     jae .notfound
+    mov eax, [q_pick_vol]       ; a model picked from the list: its drive only
+    cmp eax, -1
+    je .any
+    cmp r14d, eax
+    jne .next
+.any:
     mov rcx, [r12 + r14 * 8]
     lea rdx, [guid_sfs]
     lea r8, [q_tmp]
@@ -1643,6 +2138,20 @@ q_name      times 260 dw 0
 q_part      times 270 dw 0
 
 w_default   dw __utf16__('\models\qwen3coder.gguf'), 0
+w_models    dw __utf16__('\models'), 0
+w_defname   dw __utf16__('qwen3coder.gguf'), 0
+w_gguf      db '.gguf'
+PI_BUF      equ 80 + 2 * 256    ; EFI_FILE_INFO with a name of up to 255 characters
+q_proot     dq 0
+q_pdir      dq 0
+q_nmodels   dd 0
+q_pdef      dd 0
+q_pick_vol  dd -1
+q_named     db 0
+q_pmulti    db 0
+align 8
+q_pinfo     times PI_BUF db 0
+q_models    times ME_MAX * ME_LEN db 0
 s_imend     db '<|im_end|>', 0
 s_nl        db 10, 0
 s_user      db '<|im_start|>user', 10, 0

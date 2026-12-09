@@ -322,6 +322,15 @@ Ollama (`ollama pull qwen3-coder:30b`) is the largest file in
 `~/.ollama/models/blobs`; copy it rather than moving it, or Ollama will lose it.
 The stick needs about 20 GB free, and `programs/qwen.bin` on it too.
 
+**Choosing a model:** started without a model path, qwen.bin looks in the
+`\models` folder of every drive for `NAME.gguf` files and split models
+(`NAME.gguf.000`, `.001`, ..., listed once with their total size). With one
+model it loads it straight away. With several it shows a numbered list:
+type a number and press Enter, or just Enter for the one marked `(Enter)`
+(`qwen3coder.gguf` if it is there, else the first); Esc quits. A path on the
+command line (`run /programs/qwen.bin /models/small.gguf`) skips the list.
+Only models of the Qwen3 family load; others are listed but refused.
+
 #### The dashboard
 
 ![qwen dashboard: HUD](screenshots/uefi-qwen-hud.png)
