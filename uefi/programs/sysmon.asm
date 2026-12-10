@@ -849,7 +849,7 @@ page_sysmon:
     METER s_l_power
 .cores:
     call sb_reset
-    SB 'AsmOS runs on one core'
+    SB 'Programs run on core 0'
     mov eax, [cpus]
     cmp eax, 1
     jbe .c1
@@ -857,7 +857,7 @@ page_sysmon:
     mov eax, [cpus]
     dec eax
     call sb_dec
-    SB ' are parked by the firmware'
+    SB ' are idle now (qwen.bin puts them all to work)'
 .c1:
     SB '. Busy is the share of time core 0 is not resting.'
     call note_line

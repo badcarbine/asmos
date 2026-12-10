@@ -235,8 +235,9 @@ page refreshes every second.
 - **Processor:** how busy core 0 is (the share of time it isn't resting,
   from the APERF/MPERF counters; sysmon itself halts between refreshes, so
   this shows what really runs), the actual clock, the temperature (Intel's
-  digital sensor, or the embedded controller) and package power (Intel). AsmOS
-  runs on one core; the others stay parked by the firmware.
+  digital sensor, or the embedded controller) and package power (Intel).
+  Programs run on core 0; the other cores sit idle unless a program starts
+  them, as qwen.bin does for its engine.
 - **Fans:** CPU and GPU fan speed in RPM and who controls them, read (never
   written) from the embedded controller of the Acer Nitro
   AN515-46/-54/-56/-57/-58 and AN517-55. On other computers it says which
